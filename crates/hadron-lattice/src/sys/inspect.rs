@@ -19,8 +19,8 @@ pub fn is_process_alive(pid: u32, expected_name: &str) -> bool {
     {
         use windows_sys::Win32::Foundation::{CloseHandle, FALSE, STILL_ACTIVE};
         use windows_sys::Win32::System::Threading::{
-            GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW,
-            PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+            GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_INFORMATION,
+            PROCESS_QUERY_LIMITED_INFORMATION,
         };
 
         unsafe {
@@ -37,7 +37,8 @@ pub fn is_process_alive(pid: u32, expected_name: &str) -> bool {
             }
 
             let mut exit_code: u32 = 0;
-            let active = GetExitCodeProcess(handle, &mut exit_code) != 0 && exit_code == STILL_ACTIVE as u32;
+            let active =
+                GetExitCodeProcess(handle, &mut exit_code) != 0 && exit_code == STILL_ACTIVE as u32;
             if !active {
                 CloseHandle(handle);
                 return false;
@@ -50,7 +51,9 @@ pub fn is_process_alive(pid: u32, expected_name: &str) -> bool {
 
             if success != 0 {
                 let path_str = String::from_utf16_lossy(&buf[..size as usize]);
-                let clean_path = path_str.trim_start_matches("\\?\\").trim_start_matches("//?/");
+                let clean_path = path_str
+                    .trim_start_matches("\\?\\")
+                    .trim_start_matches("//?/");
                 return matches_process_image_name(clean_path, expected_name);
             }
             false
@@ -93,18 +96,25 @@ pub fn is_process_alive_named_in_dir(pid: u32, dir: &std::path::Path, expected_n
     false
 }
 
-/// Check if `pid` of `hadron-gluon` is currently alive in the context of `dir`.
+/// Image names the gluon daemon may be published under.
+///
+/// Upstream ships `hadron-gluon.exe`; downstream products that embed the
+/// lattice (e.g. my-workbench) ship the same daemon as `wb-gluon.exe`.
+/// Both must be recognised: otherwise a live daemon is reported as stopped
+/// and can never be terminated or restarted, leaving stray processes behind.
+const GLUON_IMAGE_NAMES: [&str; 2] = ["hadron-gluon", "wb-gluon"];
+
+/// Check if `pid` of the gluon daemon is currently alive in the context of `dir`.
 pub fn is_process_alive_in_dir(pid: u32, dir: &std::path::Path) -> bool {
-    is_process_alive_named_in_dir(pid, dir, "hadron-gluon")
+    GLUON_IMAGE_NAMES
+        .iter()
+        .any(|name| is_process_alive_named_in_dir(pid, dir, name))
 }
 
 /// Match a process image path against `expected_name`, accounting for `.exe` and
 /// in-place Windows update `.old` / `.old.<pid>` rename suffixes on running binaries.
 pub fn matches_process_image_name(clean_path: &str, expected_name: &str) -> bool {
-    let file_name = clean_path
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(clean_path);
+    let file_name = clean_path.rsplit(['\\', '/']).next().unwrap_or(clean_path);
     let expected_stem = expected_name.strip_suffix(".exe").unwrap_or(expected_name);
     let actual_stem = file_name
         .split(".exe")
@@ -251,9 +261,12 @@ fn parse_proc_pid_dir(proc_base: &std::path::Path, pid: u32) -> Option<ProcessIn
 #[cfg(windows)]
 fn inspect_windows_process(pid: u32) -> Option<ProcessInfo> {
     use windows_sys::Win32::Foundation::{CloseHandle, FALSE};
-    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_INFORMATION,
+        PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
     unsafe {
@@ -275,7 +288,8 @@ fn inspect_windows_process(pid: u32) -> Option<ProcessInfo> {
             handle,
             &mut pmc,
             std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ) != 0 {
+        ) != 0
+        {
             Some(pmc.WorkingSetSize as u64)
         } else {
             None
@@ -288,8 +302,14 @@ fn inspect_windows_process(pid: u32) -> Option<ProcessInfo> {
 
         if success != 0 {
             let path_str = String::from_utf16_lossy(&buf[..size as usize]);
-            let clean = path_str.trim_start_matches(r"\\?\").trim_start_matches("//?/");
-            let name = clean.rsplit(['\\', '/']).next().unwrap_or(clean).to_string();
+            let clean = path_str
+                .trim_start_matches(r"\\?\")
+                .trim_start_matches("//?/");
+            let name = clean
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(clean)
+                .to_string();
             return Some(ProcessInfo {
                 pid,
                 ppid: 0,
@@ -386,7 +406,8 @@ pub fn collect_process_tree(root_pids: &[u32], dir: &std::path::Path) -> Vec<Pro
         }
     }
 
-    let mut children_map: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    let mut children_map: std::collections::HashMap<u32, Vec<u32>> =
+        std::collections::HashMap::new();
     for p in &all_procs {
         children_map.entry(p.ppid).or_default().push(p.pid);
     }
@@ -437,21 +458,51 @@ mod tests {
 
     #[test]
     fn cmdline_matches_quark_id_requires_a_boundary_after_the_id() {
-        assert!(cmdline_matches_quark_id("agy --cwd /home/j/repo/.hadron/trees/cli-agy/src", "cli-agy"));
-        assert!(cmdline_matches_quark_id(r"agy.exe C:\repo\.hadron\trees\cli-agy", "cli-agy"));
-        assert!(cmdline_matches_quark_id("bash HADRON_WSL_TAG=hadron:cli-agy", "cli-agy"));
+        assert!(cmdline_matches_quark_id(
+            "agy --cwd /home/j/repo/.hadron/trees/cli-agy/src",
+            "cli-agy"
+        ));
+        assert!(cmdline_matches_quark_id(
+            r"agy.exe C:\repo\.hadron\trees\cli-agy",
+            "cli-agy"
+        ));
+        assert!(cmdline_matches_quark_id(
+            "bash HADRON_WSL_TAG=hadron:cli-agy",
+            "cli-agy"
+        ));
         assert!(cmdline_matches_quark_id("x \"trees/cli-agy\" y", "cli-agy"));
-        assert!(cmdline_matches_quark_id("agy chat [trees/cli-agy]", "cli-agy"));
+        assert!(cmdline_matches_quark_id(
+            "agy chat [trees/cli-agy]",
+            "cli-agy"
+        ));
         // A later exact occurrence still counts after an earlier prefix collision.
-        assert!(cmdline_matches_quark_id("trees/cli-agy-2/a trees/cli-agy/b", "cli-agy"));
+        assert!(cmdline_matches_quark_id(
+            "trees/cli-agy-2/a trees/cli-agy/b",
+            "cli-agy"
+        ));
 
-        assert!(!cmdline_matches_quark_id("agy --cwd /home/j/repo/.hadron/trees/cli-agy-2/src", "cli-agy"));
+        assert!(!cmdline_matches_quark_id(
+            "agy --cwd /home/j/repo/.hadron/trees/cli-agy-2/src",
+            "cli-agy"
+        ));
         assert!(!cmdline_matches_quark_id("trees/cli-agy_worker", "cli-agy"));
         assert!(!cmdline_matches_quark_id("trees/cli-agy.bak", "cli-agy"));
-        assert!(!cmdline_matches_quark_id(r"C:\repo\.hadron\trees\cli-agy-2\x", "cli-agy"));
-        assert!(!cmdline_matches_quark_id("HADRON_WSL_TAG=hadron:cli-agy-2", "cli-agy"));
-        assert!(!cmdline_matches_quark_id("cli-agy", "cli-agy"), "bare id is not a quark marker");
-        assert!(!cmdline_matches_quark_id("trees/cli-agy", ""), "empty id never matches");
+        assert!(!cmdline_matches_quark_id(
+            r"C:\repo\.hadron\trees\cli-agy-2\x",
+            "cli-agy"
+        ));
+        assert!(!cmdline_matches_quark_id(
+            "HADRON_WSL_TAG=hadron:cli-agy-2",
+            "cli-agy"
+        ));
+        assert!(
+            !cmdline_matches_quark_id("cli-agy", "cli-agy"),
+            "bare id is not a quark marker"
+        );
+        assert!(
+            !cmdline_matches_quark_id("trees/cli-agy", ""),
+            "empty id never matches"
+        );
     }
 
     #[test]
@@ -513,18 +564,24 @@ mod tests {
             }
         }
         // Non-existent PID should always be false
-        assert!(!is_process_alive_named_in_dir(999_999_999, &local_dir, "hadron-gluon"));
+        assert!(!is_process_alive_named_in_dir(
+            999_999_999,
+            &local_dir,
+            "hadron-gluon"
+        ));
     }
 
     #[test]
     fn enrich_cmdline_with_worktree_and_env_extracts_from_cwd_and_env() {
         let cmd = "hadron-gluon --daemon";
-        let cwd_path = std::path::PathBuf::from("/home/user/.hadron/trees/acp-agy/crates/hadron-lattice");
+        let cwd_path =
+            std::path::PathBuf::from("/home/user/.hadron/trees/acp-agy/crates/hadron-lattice");
         let enriched = enrich_cmdline_with_worktree_and_env(cmd, Some(&cwd_path), None);
         assert_eq!(enriched, "hadron-gluon --daemon [trees/acp-agy]");
 
         // Idempotency check: if cmdline already has trees/acp-agy, return unchanged
-        let already_enriched = enrich_cmdline_with_worktree_and_env(&enriched, Some(&cwd_path), None);
+        let already_enriched =
+            enrich_cmdline_with_worktree_and_env(&enriched, Some(&cwd_path), None);
         assert_eq!(already_enriched, "hadron-gluon --daemon [trees/acp-agy]");
 
         // Windows backslash cwd check
@@ -534,11 +591,15 @@ mod tests {
 
         // Environment fallback check
         let env_bytes = b"FOO=bar\0HADRON_WSL_TAG=hadron:cli-agy\0BAR=baz\0";
-        let enriched_env = enrich_cmdline_with_worktree_and_env("python test.py", None, Some(env_bytes));
+        let enriched_env =
+            enrich_cmdline_with_worktree_and_env("python test.py", None, Some(env_bytes));
         assert_eq!(enriched_env, "python test.py [trees/cli-agy]");
 
         // Unmatched path returns unchanged
         let plain_cwd = std::path::PathBuf::from("/home/user/project");
-        assert_eq!(enrich_cmdline_with_worktree_and_env("cargo test", Some(&plain_cwd), None), "cargo test");
+        assert_eq!(
+            enrich_cmdline_with_worktree_and_env("cargo test", Some(&plain_cwd), None),
+            "cargo test"
+        );
     }
 }
