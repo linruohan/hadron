@@ -78,6 +78,7 @@ pub(super) fn menu_button(chamber: &Entity<Chamber>) -> impl IntoElement {
             let check_update = view.clone();
             let update_label = match &view.read(cx).update_state {
                 crate::app::UpdateState::Available { version, .. } => format!("Update to v{}…", version),
+                crate::app::UpdateState::PendingBuild { version } => format!("Building v{}…", version),
                 crate::app::UpdateState::Installing { version } => format!("Installing v{}…", version),
                 crate::app::UpdateState::Installed { version } => format!("v{} installed — restarting…", version),
                 crate::app::UpdateState::Checking => "Checking for Updates…".to_string(),
@@ -2268,6 +2269,7 @@ mod tests {
             legacy_used_tokens: None,
             turn: None,
             severity: None,
+            receipt: None,
         };
         let font = gpui::SharedString::from("monospace");
         let from_id = ResolvedIdentity {

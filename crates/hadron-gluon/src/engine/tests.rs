@@ -7488,6 +7488,692 @@ fn projection_for_populates_gate_baseline_turn_outcome_and_one_shot_handoff() {
     );
 }
 
+#[tokio::test]
+async fn slim_broadcast_omits_skill_catalog_and_filters_building_context_placeholder() {
+    let repo = git_init_repo();
+    let root = repo.path().to_path_buf();
+    let hadron_dir = root.join(".hadron");
+    std::fs::create_dir_all(&hadron_dir).unwrap();
+    let field = hadron_dir.join("field.jsonl");
+    let live_dir = hadron_lattice::live::live_dir(&field);
+    std::fs::create_dir_all(&live_dir).unwrap();
+
+    let w1 = QuarkId::new("worker-1");
+    let w2 = QuarkId::new("worker-2");
+    let w3 = QuarkId::new("worker-3");
+
+    // w2 is still in transient "building context…" with no touched files -> must be hidden.
+    hadron_lattice::live::publish(
+        &live_dir,
+        &hadron_lattice::Activity::new(
+            w2.clone(),
+            hadron_lattice::live::Doing::Thinking,
+            "building context…",
+        ),
+    )
+    .unwrap();
+    // w3 has real active tool progress -> must remain visible.
+    hadron_lattice::live::publish(
+        &live_dir,
+        &hadron_lattice::Activity::new(
+            w3.clone(),
+            hadron_lattice::live::Doing::Working,
+            "running cargo test",
+        ),
+    )
+    .unwrap();
+
+    let mut engine = Engine::new(field.clone(), vec![], 4).with_git(root.clone());
+    for id in [&w1, &w2, &w3] {
+        engine.roster.push(hadron_lattice::QuarkCard {
+            id: id.clone(),
+            display_name: None,
+            flavor: Flavor::Worker,
+            energy: hadron_lattice::EnergyState::Available,
+            provider: String::new(),
+            model: String::new(),
+            commands: Default::default(),
+            energy_limit: None,
+            deny_skills: vec![],
+            has_forge_tools: false,
+        });
+    }
+
+    let broadcast_driver = Driver {
+        assignment: ulid::Ulid::new(),
+        task: "@team what do you think?".into(),
+        invariants: vec![],
+    };
+    let proj = engine.projection_for(&[], &w1, Some(&broadcast_driver), String::new(), None);
+    assert!(
+        !proj.invariants.contains("# Your skills"),
+        "slim broadcast must omit the full skill catalog"
+    );
+    assert!(
+        !proj.live_activities.iter().any(|a| a.quark == w2),
+        "generic 'building context…' placeholder with no files must be filtered out"
+    );
+    assert!(
+        proj.live_activities
+            .iter()
+            .any(|a| a.quark == w3 && a.detail.contains("running cargo test")),
+        "real sibling activity must remain visible"
+    );
+}
+
+#[tokio::test]
+async fn state_io_warning_emits_non_waking_gluon_warning_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let field = dir.path().join(".hadron").join("field.jsonl");
+    std::fs::create_dir_all(field.parent().unwrap()).unwrap();
+    let engine = Engine::new(field.clone(), vec![], 4);
+
+    engine
+        .warn_state_io_failure("saving turn outcome for worker failed (non-fatal): permission denied")
+        .await;
+
+    let events = read_events(&field).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].from, Actor::Gluon);
+    assert_eq!(events[0].to, None);
+    assert_eq!(events[0].severity, Some(hadron_lattice::Severity::Warning));
+    match &events[0].kind {
+        Kind::Message { body } => {
+            assert!(body.contains("state-file warning:"));
+            assert!(body.contains("saving turn outcome for worker failed"));
+            assert!(!body.starts_with('@'), "warning event must not wake any quark");
+        }
+        other => panic!("expected Kind::Message warning event, got {other:?}"),
+    }
+}
+
+#[test]
+fn driver_for_surfaces_structured_receipt_for_single_and_coalesced_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    let field = dir.path().join(".hadron").join("field.jsonl");
+    let engine = Engine::new(field, vec![], 4);
+    let orch = QuarkId::new("orch");
+    let w1 = QuarkId::new("w1");
+    let w2 = QuarkId::new("w2");
+
+    let e1 = Event::new(
+        Actor::Quark(w1),
+        Some(orch.clone()),
+        Kind::Message { body: "@orchestrator Task 1 complete".into() },
+    )
+    .with_receipt("branch: `quark/w1/01` | head: `11111111` | gate: `passed`".into());
+
+    let single = engine
+        .driver_for(std::slice::from_ref(&e1), &orch, None)
+        .expect("single report driver");
+    assert!(single.task.contains("@orchestrator Task 1 complete"));
+    assert!(
+        single.task.contains("[Engine Receipt] branch: `quark/w1/01` | head: `11111111` | gate: `passed`"),
+        "single driver task must include structured receipt: {}",
+        single.task
+    );
+
+    let e2 = Event::new(
+        Actor::Quark(w2),
+        Some(orch.clone()),
+        Kind::Message { body: "@orchestrator Task 2 complete".into() },
+    )
+    .with_receipt("branch: `quark/w2/02` | head: `22222222` | gate: `passed`".into());
+
+    let coalesced = engine
+        .driver_for(&[e1, e2], &orch, None)
+        .expect("coalesced report driver");
+    assert!(
+        coalesced.task.contains("[Engine Receipt] branch: `quark/w1/01` | head: `11111111` | gate: `passed`"),
+        "coalesced driver task must include first receipt: {}",
+        coalesced.task
+    );
+    assert!(
+        coalesced.task.contains("[Engine Receipt] branch: `quark/w2/02` | head: `22222222` | gate: `passed`"),
+        "coalesced driver task must include second receipt: {}",
+        coalesced.task
+    );
+}
+
+/// Regression (Task 5b.1): queued worker `to: orchestrator` replies AND unaddressed
+/// (`to: None`) human messages (with or without `@mention`) must all be merged into the
+/// orchestrator's task / `## New message` projection rather than omitted behind worker replies.
+#[tokio::test]
+async fn orchestrator_merges_queued_worker_replies_and_unaddressed_human_messages_into_task() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    // Part A: Idle orchestrator with queued worker reply + two `to: None` human messages.
+    {
+        struct RecordingOrch {
+            id: QuarkId,
+            tasks: Arc<Mutex<Vec<String>>>,
+        }
+        #[async_trait::async_trait]
+        impl crate::quark::Quark for RecordingOrch {
+            fn id(&self) -> QuarkId { self.id.clone() }
+            fn flavor(&self) -> Flavor { Flavor::Orchestrator }
+            fn energy(&self) -> EnergyState { EnergyState::Available }
+            async fn excite(&mut self, turn: Projection) -> anyhow::Result<TurnOutcome> {
+                self.tasks.lock().unwrap().push(turn.task.clone());
+                Ok(TurnOutcome { message: Some("handled all".into()), ..Default::default() })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("field.jsonl");
+        let orch = QuarkId::new("orch");
+        let w1 = QuarkId::new("worker1");
+
+        append_event(
+            &path,
+            &Event::new(
+                Actor::Quark(w1.clone()),
+                Some(orch.clone()),
+                Kind::Message { body: "@orchestrator Worker 1 report".into() },
+            )
+            .with_receipt("branch: `quark/w1/01` | head: `11111111` | gate: `passed`".into()),
+        )
+        .unwrap();
+        append_event(
+            &path,
+            &Event::new(
+                Actor::Human,
+                None,
+                Kind::Message { body: "@orch please decide on Track A".into() },
+            ),
+        )
+        .unwrap();
+        append_event(
+            &path,
+            &Event::new(
+                Actor::Human,
+                None,
+                Kind::Message { body: "also check the logs without mention".into() },
+            ),
+        )
+        .unwrap();
+
+        let tasks = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = Engine::new(
+            path.clone(),
+            vec![
+                Box::new(RecordingOrch { id: orch.clone(), tasks: tasks.clone() }),
+                Box::new(MockQuark::repeating(w1, Flavor::Worker, "ok")),
+            ],
+            10,
+        );
+        engine.run_until_quiesce().await.unwrap();
+
+        let seen = tasks.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "merged messages must run in one orchestrator turn: {seen:?}");
+        assert!(seen[0].contains("Worker 1 report"), "worker reply omitted: {}", seen[0]);
+        assert!(seen[0].contains("please decide on Track A"), "mentioned human msg omitted: {}", seen[0]);
+        assert!(seen[0].contains("also check the logs without mention"), "unmentioned human msg omitted: {}", seen[0]);
+
+        let events = read_events(&path).unwrap();
+        assert!(
+            engine.pending_targets(&events).is_empty(),
+            "all merged messages must be marked answered after the turn"
+        );
+    }
+
+    // Part B: In-flight orchestrator interrupted while worker reply + `to: None` human messages arrive.
+    {
+        struct InterruptibleOrch {
+            id: QuarkId,
+            cancelled: Arc<AtomicBool>,
+            excite_count: Arc<AtomicUsize>,
+            tasks: Arc<Mutex<Vec<String>>>,
+            hold: Duration,
+        }
+        #[async_trait::async_trait]
+        impl crate::quark::Quark for InterruptibleOrch {
+            fn id(&self) -> QuarkId { self.id.clone() }
+            fn flavor(&self) -> Flavor { Flavor::Orchestrator }
+            fn energy(&self) -> EnergyState { EnergyState::Available }
+            fn attach_cancel_slot(&mut self, slot: crate::quark::CancelSlot) {
+                let cancelled = self.cancelled.clone();
+                slot.set(Some(Arc::new(move || {
+                    cancelled.store(true, Ordering::SeqCst);
+                    true
+                })));
+            }
+            async fn excite(&mut self, turn: Projection) -> anyhow::Result<TurnOutcome> {
+                let n = self.excite_count.fetch_add(1, Ordering::SeqCst) + 1;
+                self.tasks.lock().unwrap().push(turn.task.clone());
+                if n > 1 {
+                    return Ok(TurnOutcome { message: Some("merged handled".into()), ..Default::default() });
+                }
+                self.cancelled.store(false, Ordering::SeqCst);
+                let deadline = tokio::time::Instant::now() + self.hold;
+                loop {
+                    if self.cancelled.load(Ordering::SeqCst) {
+                        return Ok(TurnOutcome { message: None, cancelled: true, ..Default::default() });
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Ok(TurnOutcome { message: Some("initial done".into()), ..Default::default() });
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("field.jsonl");
+        let orch = QuarkId::new("orch");
+        let w1 = QuarkId::new("worker1");
+
+        append_event(
+            &path,
+            &Event::new(
+                Actor::Human,
+                None,
+                Kind::Message { body: "@orch initial long task".into() },
+            ),
+        )
+        .unwrap();
+
+        let excite_count = Arc::new(AtomicUsize::new(0));
+        let tasks = Arc::new(Mutex::new(Vec::new()));
+        let mid_flight = {
+            let path = path.clone();
+            let excite_count = excite_count.clone();
+            let orch = orch.clone();
+            let w1 = w1.clone();
+            tokio::spawn(async move {
+                for _ in 0..200 {
+                    if excite_count.load(Ordering::SeqCst) >= 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                // Queue a worker `to: orch` message AND two `to: None` human messages together.
+                append_event(
+                    &path,
+                    &Event::new(
+                        Actor::Quark(w1),
+                        Some(orch),
+                        Kind::Message { body: "@orchestrator worker escalation question?".into() },
+                    ),
+                )
+                .unwrap();
+                append_event(
+                    &path,
+                    &Event::new(
+                        Actor::Human,
+                        None,
+                        Kind::Message { body: "@orch decide option 1".into() },
+                    ),
+                )
+                .unwrap();
+                append_event(
+                    &path,
+                    &Event::new(
+                        Actor::Human,
+                        None,
+                        Kind::Message { body: "unmentioned human follow-up".into() },
+                    ),
+                )
+                .unwrap();
+            })
+        };
+
+        let mut engine = Engine::new(
+            path.clone(),
+            vec![
+                Box::new(InterruptibleOrch {
+                    id: orch.clone(),
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    excite_count: excite_count.clone(),
+                    tasks: tasks.clone(),
+                    hold: Duration::from_millis(1500),
+                }),
+                Box::new(MockQuark::repeating(w1, Flavor::Worker, "ok")),
+            ],
+            10,
+        );
+        tokio::time::timeout(Duration::from_secs(8), engine.run_until_quiesce())
+            .await
+            .expect("interrupted orchestrator must finish well within 8s")
+            .unwrap();
+        mid_flight.await.unwrap();
+
+        let recorded = tasks.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2, "expected initial + 1 merged resumption turn: {recorded:?}");
+        let resumed = &recorded[1];
+        assert!(resumed.contains("## New message"), "expected interrupted resumption framing: {resumed}");
+        let new_msg_part = resumed.split("## Interrupted task").next().unwrap();
+        assert!(new_msg_part.contains("worker escalation question?"), "worker msg missing from ## New message: {resumed}");
+        assert!(new_msg_part.contains("decide option 1"), "mentioned human msg missing from ## New message: {resumed}");
+        assert!(new_msg_part.contains("unmentioned human follow-up"), "unmentioned human msg missing from ## New message: {resumed}");
+        assert!(resumed.contains("initial long task"), "interrupted task missing: {resumed}");
+    }
+}
+
+/// Regression (Task 5b.2a): human messages (even WITHOUT `@mention`) MUST interrupt an
+/// in-flight orchestrator immediately, even when slow sibling workers are active.
+#[tokio::test]
+async fn human_message_without_mention_interrupts_in_flight_orchestrator_even_with_active_siblings() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct SlowSibling {
+        id: QuarkId,
+        running: Arc<AtomicBool>,
+        finished_at: Arc<Mutex<Option<std::time::Instant>>>,
+        hold: Duration,
+    }
+    #[async_trait::async_trait]
+    impl crate::quark::Quark for SlowSibling {
+        fn id(&self) -> QuarkId { self.id.clone() }
+        fn flavor(&self) -> Flavor { Flavor::Worker }
+        fn energy(&self) -> EnergyState { EnergyState::Available }
+        async fn excite(&mut self, _turn: Projection) -> anyhow::Result<TurnOutcome> {
+            self.running.store(true, Ordering::SeqCst);
+            tokio::time::sleep(self.hold).await;
+            *self.finished_at.lock().unwrap() = Some(std::time::Instant::now());
+            Ok(TurnOutcome { message: Some("@orchestrator sibling done".into()), ..Default::default() })
+        }
+    }
+
+    struct OrchQuark {
+        id: QuarkId,
+        cancelled: Arc<AtomicBool>,
+        cancel_at: Arc<Mutex<Option<std::time::Instant>>>,
+        excite_count: Arc<AtomicUsize>,
+        second_task: Arc<Mutex<Option<String>>>,
+        hold: Duration,
+    }
+    #[async_trait::async_trait]
+    impl crate::quark::Quark for OrchQuark {
+        fn id(&self) -> QuarkId { self.id.clone() }
+        fn flavor(&self) -> Flavor { Flavor::Orchestrator }
+        fn energy(&self) -> EnergyState { EnergyState::Available }
+        fn attach_cancel_slot(&mut self, slot: crate::quark::CancelSlot) {
+            let cancelled = self.cancelled.clone();
+            let cancel_at = self.cancel_at.clone();
+            slot.set(Some(Arc::new(move || {
+                *cancel_at.lock().unwrap() = Some(std::time::Instant::now());
+                cancelled.store(true, Ordering::SeqCst);
+                true
+            })));
+        }
+        async fn excite(&mut self, turn: Projection) -> anyhow::Result<TurnOutcome> {
+            let n = self.excite_count.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 2 {
+                *self.second_task.lock().unwrap() = Some(turn.task.clone());
+                return Ok(TurnOutcome { message: Some("pivoted".into()), ..Default::default() });
+            }
+            if n > 2 {
+                return Ok(TurnOutcome { message: Some("final synthesis".into()), ..Default::default() });
+            }
+            self.cancelled.store(false, Ordering::SeqCst);
+            let deadline = tokio::time::Instant::now() + self.hold;
+            loop {
+                if self.cancelled.load(Ordering::SeqCst) {
+                    return Ok(TurnOutcome { message: None, cancelled: true, ..Default::default() });
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Ok(TurnOutcome { message: Some("finished".into()), ..Default::default() });
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("field.jsonl");
+    append_event(
+        &path,
+        &Event::new(
+            Actor::Human,
+            None,
+            Kind::Message { body: "@orch start work and @slow_w grind".into() },
+        ),
+    )
+    .unwrap();
+
+    let sibling_running = Arc::new(AtomicBool::new(false));
+    let sibling_finished_at = Arc::new(Mutex::new(None));
+    let orch_cancel_at = Arc::new(Mutex::new(None));
+    let excite_count = Arc::new(AtomicUsize::new(0));
+    let second_task = Arc::new(Mutex::new(None));
+
+    let mid_flight = {
+        let path = path.clone();
+        let sibling_running = sibling_running.clone();
+        let excite_count = excite_count.clone();
+        tokio::spawn(async move {
+            for _ in 0..200 {
+                if sibling_running.load(Ordering::SeqCst) && excite_count.load(Ordering::SeqCst) >= 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            // Unmentioned (`to: None`, no `@`) human message!
+            append_event(
+                &path,
+                &Event::new(
+                    Actor::Human,
+                    None,
+                    Kind::Message { body: "stop and pivot now".into() },
+                ),
+            )
+            .unwrap();
+        })
+    };
+
+    let mut engine = Engine::new(
+        path.clone(),
+        vec![
+            Box::new(OrchQuark {
+                id: QuarkId::new("orch"),
+                cancelled: Arc::new(AtomicBool::new(false)),
+                cancel_at: orch_cancel_at.clone(),
+                excite_count: excite_count.clone(),
+                second_task: second_task.clone(),
+                hold: Duration::from_millis(2000),
+            }),
+            Box::new(SlowSibling {
+                id: QuarkId::new("slow_w"),
+                running: sibling_running,
+                finished_at: sibling_finished_at.clone(),
+                hold: Duration::from_millis(900),
+            }),
+        ],
+        10,
+    );
+
+    tokio::time::timeout(Duration::from_secs(8), engine.run_until_quiesce())
+        .await
+        .expect("engine must finish within 8s")
+        .unwrap();
+    mid_flight.await.unwrap();
+
+    let cancelled_at = orch_cancel_at
+        .lock()
+        .unwrap()
+        .expect("unmentioned human message must cancel in-flight orchestrator");
+    let sibling_done = sibling_finished_at
+        .lock()
+        .unwrap()
+        .expect("slow sibling must finish");
+    assert!(
+        cancelled_at < sibling_done,
+        "human message without @mention must interrupt orchestrator immediately BEFORE slow sibling completes"
+    );
+    let resumed = second_task.lock().unwrap().clone().expect("orchestrator must resume");
+    assert!(resumed.contains("stop and pivot now"), "resumed task missing human message: {resumed}");
+}
+
+/// Regression (Task 5b.2b): a worker question/escalation (no commits / waiting on a
+/// decision) must NOT be starved behind slow sibling workers in `defer_interrupt`.
+#[tokio::test]
+async fn worker_escalation_interrupts_in_flight_orchestrator_despite_slow_sibling() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct SlowSibling {
+        id: QuarkId,
+        running: Arc<AtomicBool>,
+        finished_at: Arc<Mutex<Option<std::time::Instant>>>,
+        hold: Duration,
+    }
+    #[async_trait::async_trait]
+    impl crate::quark::Quark for SlowSibling {
+        fn id(&self) -> QuarkId { self.id.clone() }
+        fn flavor(&self) -> Flavor { Flavor::Worker }
+        fn energy(&self) -> EnergyState { EnergyState::Available }
+        async fn excite(&mut self, _turn: Projection) -> anyhow::Result<TurnOutcome> {
+            self.running.store(true, Ordering::SeqCst);
+            tokio::time::sleep(self.hold).await;
+            *self.finished_at.lock().unwrap() = Some(std::time::Instant::now());
+            Ok(TurnOutcome { message: Some("@orchestrator sibling done".into()), ..Default::default() })
+        }
+    }
+
+    struct OrchQuark {
+        id: QuarkId,
+        cancelled: Arc<AtomicBool>,
+        cancel_at: Arc<Mutex<Option<std::time::Instant>>>,
+        excite_count: Arc<AtomicUsize>,
+        second_task: Arc<Mutex<Option<String>>>,
+        hold: Duration,
+    }
+    #[async_trait::async_trait]
+    impl crate::quark::Quark for OrchQuark {
+        fn id(&self) -> QuarkId { self.id.clone() }
+        fn flavor(&self) -> Flavor { Flavor::Orchestrator }
+        fn energy(&self) -> EnergyState { EnergyState::Available }
+        fn attach_cancel_slot(&mut self, slot: crate::quark::CancelSlot) {
+            let cancelled = self.cancelled.clone();
+            let cancel_at = self.cancel_at.clone();
+            slot.set(Some(Arc::new(move || {
+                *cancel_at.lock().unwrap() = Some(std::time::Instant::now());
+                cancelled.store(true, Ordering::SeqCst);
+                true
+            })));
+        }
+        async fn excite(&mut self, turn: Projection) -> anyhow::Result<TurnOutcome> {
+            let n = self.excite_count.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 2 {
+                *self.second_task.lock().unwrap() = Some(turn.task.clone());
+                return Ok(TurnOutcome { message: Some("decided option 1".into()), ..Default::default() });
+            }
+            if n > 2 {
+                return Ok(TurnOutcome { message: Some("final synthesis".into()), ..Default::default() });
+            }
+            self.cancelled.store(false, Ordering::SeqCst);
+            let deadline = tokio::time::Instant::now() + self.hold;
+            loop {
+                if self.cancelled.load(Ordering::SeqCst) {
+                    return Ok(TurnOutcome { message: None, cancelled: true, ..Default::default() });
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Ok(TurnOutcome { message: Some("finished".into()), ..Default::default() });
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("field.jsonl");
+    let orch = QuarkId::new("orch");
+    let ask_w = QuarkId::new("ask_w");
+    append_event(
+        &path,
+        &Event::new(
+            Actor::Human,
+            None,
+            Kind::Message { body: "@orch coordinate and @slow_w run long build".into() },
+        ),
+    )
+    .unwrap();
+
+    let sibling_running = Arc::new(AtomicBool::new(false));
+    let sibling_finished_at = Arc::new(Mutex::new(None));
+    let orch_cancel_at = Arc::new(Mutex::new(None));
+    let excite_count = Arc::new(AtomicUsize::new(0));
+    let second_task = Arc::new(Mutex::new(None));
+
+    let mid_flight = {
+        let path = path.clone();
+        let sibling_running = sibling_running.clone();
+        let excite_count = excite_count.clone();
+        let orch = orch.clone();
+        let ask_w = ask_w.clone();
+        tokio::spawn(async move {
+            for _ in 0..200 {
+                if sibling_running.load(Ordering::SeqCst) && excite_count.load(Ordering::SeqCst) >= 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            append_event(
+                &path,
+                &Event::new(
+                    Actor::Quark(ask_w),
+                    Some(orch),
+                    Kind::Message {
+                        body: "@orchestrator For Track A, how should silent polls work?\n- [1] Option A".into(),
+                    },
+                )
+                .with_receipt("branch: `quark/ask_w/01` | head: `2a1d0409` | changes: `none` | gate: `no commits`".into()),
+            )
+            .unwrap();
+        })
+    };
+
+    let mut engine = Engine::new(
+        path.clone(),
+        vec![
+            Box::new(OrchQuark {
+                id: orch,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                cancel_at: orch_cancel_at.clone(),
+                excite_count: excite_count.clone(),
+                second_task: second_task.clone(),
+                hold: Duration::from_millis(2000),
+            }),
+            Box::new(SlowSibling {
+                id: QuarkId::new("slow_w"),
+                running: sibling_running,
+                finished_at: sibling_finished_at.clone(),
+                hold: Duration::from_millis(900),
+            }),
+            Box::new(MockQuark::repeating(ask_w, Flavor::Worker, "ok")),
+        ],
+        10,
+    );
+
+    tokio::time::timeout(Duration::from_secs(8), engine.run_until_quiesce())
+        .await
+        .expect("engine must finish within 8s")
+        .unwrap();
+    mid_flight.await.unwrap();
+
+    let cancelled_at = orch_cancel_at
+        .lock()
+        .unwrap()
+        .expect("worker escalation must cancel in-flight orchestrator");
+    let sibling_done = sibling_finished_at
+        .lock()
+        .unwrap()
+        .expect("slow sibling must finish");
+    assert!(
+        cancelled_at < sibling_done,
+        "worker escalation must interrupt orchestrator immediately BEFORE slow sibling completes"
+    );
+    let resumed = second_task.lock().unwrap().clone().expect("orchestrator must resume");
+    assert!(
+        resumed.contains("how should silent polls work?"),
+        "resumed task missing worker escalation: {resumed}"
+    );
+}
+
+
 
 
 

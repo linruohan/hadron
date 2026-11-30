@@ -20,6 +20,54 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.59",
+        date: Some("2026-11-29"),
+        added: &[
+            "/eval Command & Swarm Eval + DreamDaemon Health Dashboard (hadron-chamber, hadron-lattice, hadron-gluon): Added schema-v1 DreamSummary (.hadron/nucleus/dream_summary.json) persistence and rate-limited non-waking field advisories in DreamDaemon, registered /eval for off-thread trajectory summaries, and rendered a compact Swarm Eval & Health card in ChatTab::Stats",
+            "UpdateState::PendingBuild Titlebar Status (hadron-chamber): Added PendingBuild { version } so the titlebar pill and menu show Building vX.Y.Z... during the CI release asset build window instead of Up to date",
+        ],
+        changed: &[
+            "Semantic Index Fast-Path, Polyglot AST Callers, Async Liveness Audit & Dead-Code Pruning (hadron-forge-mcp, hadron-forge, hadron-gluon, hadron-lattice): Raised MAX_INDEXED_FILES to 2000 prioritizing source over tests/docs, added (mtime_secs, len) skip before file reads and spawn_blocking sync, extended AST REFERENCE_PARENTS for TS/JS/Python/Java/C#, offloaded audit_diff_liveness via spawn_blocking, added eval baseline schema_version guard, and pruned dead NucleusVectorIndex and GrillInterviewState",
+        ],
+        fixed: &[
+            "Wired swarm/turn/dispatch & Expanded Sandbox RW .hadron/ Subdirs (hadron-gluon, hadron-gatekeeper): Appended validated Kind::Message events to field.jsonl and woke Engine::serve on swarm/turn/dispatch and hadron_swarm_dispatch, and shared SANDBOX_RW_HADRON_SUBDIRS across all 9 RW .hadron subdirs in Linux bwrap and macOS Seatbelt",
+            "Eliminated Remaining Chamber UI/Render-Thread Disk & Git I/O (hadron-chamber): Fixed ScheduleRegistry path, moved schedule and artifact scans into background WorkspaceScan::gather, and offloaded schedule mutations, research-title reads, git branch/commit diffs (with sequence guards), init-git, and nucleus HUD refresh onto background_executor()",
+            "Gate-Stream Vanished-Heartbeat Reconciliation & Markdown Identity Cache Invalidation (hadron-chamber): Reconciled cleared live/gates heartbeats in Mission > Gate so streams transition active=false cleanly after missed GateUpdated pushes, and fingerprinted ParsedMarkdownCache by roster/human display names so renames update immediately in chat",
+        ],
+    },
+    Release {
+        version: "0.33.58",
+        date: Some("2026-11-29"),
+        added: &[
+            "Typed Event.skill, team-brainstorm & grill-me Skills & Prompt Contradiction Suite (hadron-lattice, hadron-gluon, hadron-chamber): Stamped Event.skill from Chamber slash commands, added dedicated read-only team-brainstorm and grill-me skills (31 bundled), routed select_for_turn_with_explicit before prose heuristics, and added Prompt Archetype Snapshot & Contradiction Linter tests",
+            "Pure-Rust Hybrid BM25 + Vector Semantic Index & Nucleus Scoring (hadron-lattice, hadron-forge-mcp, hadron-gluon): Added 128-d hybrid BM25+vector SemanticGraphIndex with atomic schema-v1 persistence, hadron_forge_semantic_index_status MCP tool, and hybrid semantic blending in nucleus::rank_lessons",
+            "Deterministic Trajectory Eval Harness (hadron-gluon): Added hadron-gluon eval <field.jsonl> [--json] [--baseline] [--team] computing double-wakes, skill misfires, cache hit ratio, and gate pass rate with EvalDelta::diff",
+            "Periodic Background Update Polling & Fail-Closed SHA-256 Verification (hadron-chamber, install.sh, install.ps1): Added generation-guarded 15m/60s background update polling, 5m focus-gated silent re-checks, tag-pinned v{clean} installer fetches, and fail-closed SHA-256 checksum verification with HADRON_SKIP_CHECKSUM=1 / -SkipChecksum opt-out",
+            "AST-Backed Rule 1 Liveness Audit (hadron-gatekeeper, hadron-gluon, hadron-forge): Wired audit_diff_liveness in the merge gate to ast_symbols::find_callers_in_source so comment/string mentions no longer mask unwired pub symbols",
+        ],
+        changed: &[
+            "Prompt Deduplication, Static Prefix Cache Stability & Skill Hygiene (hadron-gluon, hadron-chamber): Moved Your authority to the dynamic suffix for stable provider prefix caching, collapsed 3x repeated worker directives to 1x, tightened hair-trigger skill keywords, cleaned skill contradictions, and hid alias commands (/commands, /simplify, /triage)",
+        ],
+        fixed: &[
+            "Broadcast Fan-In Single-Wake, Orchestrator Human-Message Coalescing & Escalation Interrupts (hadron-gluon): Stopped double-waking @orchestrator on @team broadcasts, coalesced unaddressed human messages with queued worker replies, and ensured human messages and worker questions/escalations interrupt immediately without starving behind slow siblings",
+            "AST Qualified-Path Caller Detection (hadron-forge): Fixed ast_symbols::walk_callers missing qualified paths (a::b::f(), a::T, T { .. }) and macro arguments",
+        ],
+    },
+    Release {
+        version: "0.33.57",
+        date: Some("2026-11-29"),
+        added: &[
+            "Structured Event.receipt Metadata & Hoverable Chat receipt Badge (hadron-lattice, hadron-gluon, hadron-chamber): Moved machine-verified Engine Receipts onto additive schema-v1 Event.receipt (with legacy footer splitting), projected receipts into orchestrator prompts via append_structured_receipt, and rendered a compact gate-tinted hoverable receipt badge with full GPUI tooltip next to thought duration in chat",
+            "Daemon Version/SHA Prompt Stamp & State-I/O Field Warnings (hadron-gluon): Added build.rs HADRON_GLUON_BUILD_SHA stamped into # Who you are and surfaced .hadron/{gates,state,evidence} persistence I/O failures as non-waking Actor::Gluon Severity::Warning field events",
+        ],
+        changed: &[
+            "Prompt Deduplication, Historical Gate-Dump Compaction & Broadcast Orchestrator Deferral (hadron-gluon): Collapsed old merge-gate failure logs in # Recent field, deduplicated # Response Format and Rule-9 index guidance, omitted the 29-skill catalog and aligned read-only authority on slim broadcasts, filtered building context sibling noise from # Live Activity, and deferred @orchestrator wakeups on @team broadcasts until workers settle",
+        ],
+        fixed: &[
+            "Honest WSL ACP hadron-forge-mcp Attachment & Hub-and-Spoke Skill Cleanup (hadron-gluon): Required an in-distro Linux hadron-forge-mcp binary and ACP stdio MCP capability before advertising Forge tools in WSL, omitted peer-handoff hints for Hub-and-Spoke workers, and prevented casual @team broadcasts from activating the debate ADR skill",
+        ],
+    },
+    Release {
         version: "0.33.56",
         date: Some("2026-11-28"),
         added: &[

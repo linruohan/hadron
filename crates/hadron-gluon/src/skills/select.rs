@@ -108,38 +108,90 @@ pub fn is_implementation_gated_skill(skill_id: &str) -> bool {
     )
 }
 
-/// Pick the skill for `target` within `task`, accounting for turn posture:
-/// - Casual conversational human greetings receive no skill (`None`).
-/// - Broadcast turns (`!named_specifically`, e.g. `@team ...`) suppress implementation/spec
-///   hard-gate skills; a broadcast `"brainstorm"` maps to read-only `"debate"` when available
-///   in `skills`, else `None`.
+/// Pick the skill for `target` within `task` from its prose alone — no explicit
+/// skill, not a fan-in. See [`select_for_turn_with_explicit`] for the posture rules.
 pub fn select_for_turn(
     task: &str,
     target: &QuarkId,
     roster: &[QuarkCard],
     skills: &[ResolvedSkill],
-    _named_specifically: bool,
+    named_specifically: bool,
     from_human_directly: bool,
 ) -> Option<Match> {
-    if from_human_directly && hadron_lattice::is_conversational_human_turn(task) {
-        return None;
-    }
-    let is_broadcast = crate::router::is_broadcast_turn(task);
-    let matched = select_for_target(task, target, roster, skills)?;
-    if is_broadcast && is_implementation_gated_skill(&matched.id) {
-        if matched.id == "brainstorming" {
-            if let Some(debate) = skills.iter().find(|s| s.id == "debate") {
-                return Some(Match {
-                    id: debate.id.clone(),
-                    body: debate.body.clone(),
-                    trigger: format!("broadcast:{}", matched.trigger),
-                    min_mode: debate.min_mode,
-                });
+    select_for_turn_with_explicit(
+        task,
+        target,
+        roster,
+        skills,
+        named_specifically,
+        TurnPosture { from_human_directly, ..TurnPosture::default() },
+    )
+}
+
+/// The facts about a turn, beyond its text, that decide which skill it may run.
+/// Resolved by the engine from the field (`Engine::turn_posture`), never by the model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TurnPosture<'a> {
+    /// The driving event was written by the human.
+    pub from_human_directly: bool,
+    /// The skill the human explicitly requested (`Event::skill`, stamped by a skill
+    /// slash command). Selected deterministically, ahead of any prose trigger.
+    pub explicit_skill: Option<&'a str>,
+    /// The orchestrator is synthesizing worker replies to a `@team` broadcast: the
+    /// turn inherits the broadcast's think-not-do posture, so the workers' audit
+    /// prose ("brainstorm", "write a plan") cannot select an implementation skill.
+    pub broadcast_fan_in: bool,
+}
+
+/// [`select_for_turn`] with the engine-resolved [`TurnPosture`].
+///
+/// Order of precedence:
+/// 1. `explicit_skill`, when it names a skill in `skills` — the human typed the command.
+/// 2. Casual human greetings receive no skill.
+/// 3. Prose triggers ([`select_for_target`]).
+///
+/// On a broadcast or broadcast fan-in, implementation-gated skills are suppressed
+/// whichever way they were reached — except that `brainstorming` becomes the read-only
+/// `team-brainstorm` procedure when that skill is available, so "@team let's
+/// brainstorm" gets an ideation procedure instead of none.
+pub fn select_for_turn_with_explicit(
+    task: &str,
+    target: &QuarkId,
+    roster: &[QuarkCard],
+    skills: &[ResolvedSkill],
+    _named_specifically: bool,
+    posture: TurnPosture<'_>,
+) -> Option<Match> {
+    let think_not_do = posture.broadcast_fan_in || crate::router::is_broadcast_turn(task);
+    let matched = match posture
+        .explicit_skill
+        .and_then(|id| skills.iter().find(|s| s.id.eq_ignore_ascii_case(id)))
+    {
+        Some(skill) => Match {
+            id: skill.id.clone(),
+            body: skill.body.clone(),
+            trigger: format!("/{}", skill.id),
+            min_mode: skill.min_mode,
+        },
+        None => {
+            if posture.from_human_directly && hadron_lattice::is_conversational_human_turn(task) {
+                return None;
             }
+            select_for_target(task, target, roster, skills)?
         }
+    };
+    if !think_not_do || !is_implementation_gated_skill(&matched.id) {
+        return Some(matched);
+    }
+    if matched.id != "brainstorming" {
         return None;
     }
-    Some(matched)
+    skills.iter().find(|s| s.id == "team-brainstorm").map(|s| Match {
+        id: s.id.clone(),
+        body: s.body.clone(),
+        trigger: matched.trigger,
+        min_mode: s.min_mode,
+    })
 }
 
 /// Pick the skill for `target` within `task`: when `task` addresses multiple quarks,
@@ -306,35 +358,25 @@ pub fn render(m: &Match, self_id: &QuarkId, handoff: &Handoff, include_body: boo
     ));
 
     // Who can take the next step. A named peer is a handoff; "@<quark-id>" is a wish.
-    out.push_str("\n## Who can take the next step\n\n");
-    if handoff.peers.is_empty() {
-        out.push_str(
-            "**Nobody. You are the only quark that can take a turn right now** — every \
-             other seat is disabled, depleted, or absent. Do the work, and say plainly in \
-             your report that it has NOT been independently reviewed and by whom it still \
-             should be. Do not invent a reviewer: a line addressed to a disabled quark \
-             excites nobody and the work stops dead in the field.\n",
-        );
-    } else {
-        let named = handoff
-            .peers
-            .iter()
-            .map(|p| format!("`@{}`", p.as_str()))
-            .collect::<Vec<_>>()
-            .join(", ");
-        if handoff.report_via_orchestrator {
-            out.push_str(&format!(
-                "These quarks can take a turn right now: {named}. They are enabled and not \
-                 depleted — the engine checked at dispatch.\n\n\
-                 You are a worker in a hub-and-spoke swarm: **report to `@orchestrator`**, \
-                 starting the line with `@orchestrator`, and recommend one of these peers \
-                 **by name** for the next step, saying what you want checked — the \
-                 orchestrator dispatches them. Do not address a peer worker directly. Do not \
-                 carry the whole cycle yourself: the failure this swarm keeps repeating is \
-                 one quark writing, executing, and grading its own work, and reporting it \
-                 green.\n"
-            ));
+    // Hub-and-Spoke workers (`report_via_orchestrator == true`) cannot dispatch peers directly,
+    // so omit the peer-delegation listing to avoid contradicting worker addressing rules.
+    if !handoff.report_via_orchestrator {
+        out.push_str("\n## Who can take the next step\n\n");
+        if handoff.peers.is_empty() {
+            out.push_str(
+                "**Nobody. You are the only quark that can take a turn right now** — every \
+                 other seat is disabled, depleted, or absent. Do the work, and say plainly in \
+                 your report that it has NOT been independently reviewed and by whom it still \
+                 should be. Do not invent a reviewer: a line addressed to a disabled quark \
+                 excites nobody and the work stops dead in the field.\n",
+            );
         } else {
+            let named = handoff
+                .peers
+                .iter()
+                .map(|p| format!("`@{}`", p.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ");
             out.push_str(&format!(
                 "These quarks can take a turn right now: {named}. They are enabled and not \
                  depleted — the engine checked at dispatch, so a line starting with one of \
@@ -366,10 +408,16 @@ pub fn render(m: &Match, self_id: &QuarkId, handoff: &Handoff, include_body: boo
                      therefore unreviewed.\n",
                 );
             } else if handoff.report_via_orchestrator {
-                out.push_str(
-                    "Ask `@orchestrator` to hand the verification to one of the peers named \
-                     above, by name, and say what they should check.\n",
-                );
+                let named = handoff
+                    .peers
+                    .iter()
+                    .map(|p| format!("`@{}`", p.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push_str(&format!(
+                    "Ask `@orchestrator` to hand the verification to an eligible peer ({named}) \
+                     and say what they should check.\n",
+                ));
             } else {
                 out.push_str(
                     "Hand the verification to one of the peers named above, by name, and \

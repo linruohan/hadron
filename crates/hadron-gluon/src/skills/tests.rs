@@ -408,9 +408,9 @@ fn a_plan_written_by_a_peer_is_not_a_conflict() {
     assert!(out.contains("independent pair of eyes"));
 }
 
-/// Hub-and-spoke: a worker under a live orchestrator is told to report to
-/// `@orchestrator` and RECOMMEND a peer — not to address the peer directly, which
-/// the prompt's worker addressing rules forbid.
+/// Hub-and-spoke: a worker under a live orchestrator omits the peer-delegation
+/// `## Who can take the next step` listing while keeping plan-author separation of duties
+/// and recommending the eligible peer via `@orchestrator`.
 #[test]
 fn a_worker_under_an_orchestrator_recommends_a_peer_via_the_orchestrator() {
     let me = QuarkId::new("opus");
@@ -422,16 +422,19 @@ fn a_worker_under_an_orchestrator_recommends_a_peer_via_the_orchestrator() {
     };
 
     let out = render(&m, &me, &handoff, true);
-    assert!(out.contains("report to `@orchestrator`"), "{out}");
+    assert!(
+        !out.contains("## Who can take the next step"),
+        "Hub-and-Spoke worker must not receive peer-delegation listing:\n{out}"
+    );
+    assert!(out.contains("you wrote this plan"), "must keep separation of duties:\n{out}");
     assert!(out.contains("`@agy`"), "still names the eligible peer:\n{out}");
-    assert!(out.contains("Do not address a peer worker directly"));
-    assert!(!out.contains("a line starting with one of these names will actually reach them"));
     assert!(out.contains("Ask `@orchestrator` to hand the verification"));
 
     // Without an orchestrator the direct handoff wording is unchanged.
     let direct = render(&m, &me, &Handoff { report_via_orchestrator: false, ..handoff }, true);
+    assert!(direct.contains("## Who can take the next step"));
     assert!(direct.contains("a line starting with one of these names will actually reach them"));
-    assert!(!direct.contains("report to `@orchestrator`"));
+    assert!(!direct.contains("Ask `@orchestrator`"));
 }
 
 /// Live state, not a hypothetical: opus is disabled and acp-agy cannot boot, so a
@@ -787,7 +790,7 @@ fn custom_skill_omitting_triggers_defaults_to_name_and_slash_command() {
 }
 
 #[test]
-fn select_for_turn_maps_broadcast_brainstorm_to_debate_and_suppresses_casual() {
+fn select_for_turn_maps_broadcast_brainstorm_to_team_brainstorm_while_honoring_explicit_debate() {
     use hadron_lattice::{EnergyState, Flavor, QuarkCard};
     let builtins = builtins();
     let roster = vec![
@@ -817,28 +820,43 @@ fn select_for_turn_maps_broadcast_brainstorm_to_debate_and_suppresses_casual() {
         },
     ];
 
-    // `@team brainstorm` must NOT select coding/spec hard-gate `brainstorming`; maps to `debate`.
-    let m_worker = select_for_turn(
-        "@team Let's brainstorm what you need",
+    // `@team brainstorm` never gets `brainstorming`'s spec-and-plan hard gate (nor
+    // `debate`'s ADR gate): it gets the read-only `team-brainstorm` procedure.
+    for seat in ["opus", "agy"] {
+        let m = select_for_turn(
+            "@team Let's brainstorm what you need",
+            &QuarkId::new(seat),
+            &roster,
+            &builtins,
+            false,
+            true,
+        )
+        .expect("broadcast brainstorm selects the read-only team procedure");
+        assert_eq!(m.id, "team-brainstorm", "seat {seat}");
+        assert_eq!(m.min_mode, hadron_lattice::Mode::Ask);
+    }
+    // Other implementation-gated skills are still suppressed outright on a broadcast.
+    assert!(select_for_turn(
+        "@team write a plan for the poller",
         &QuarkId::new("opus"),
         &roster,
         &builtins,
         false,
         true,
     )
-    .expect("broadcast brainstorm should map to debate");
-    assert_eq!(m_worker.id, "debate");
+    .is_none());
 
-    let m_orch = select_for_turn(
-        "@team Let's brainstorm what you need",
-        &QuarkId::new("agy"),
+    // Explicit `/debate` or `team debate` on `@team` still selects `debate`.
+    let m_debate = select_for_turn(
+        "@team team debate on database architecture",
+        &QuarkId::new("opus"),
         &roster,
         &builtins,
         false,
         true,
     )
-    .expect("orchestrator on @team brainstorm should also map to debate");
-    assert_eq!(m_orch.id, "debate");
+    .expect("explicit debate broadcast must select debate");
+    assert_eq!(m_debate.id, "debate");
 
     // Direct non-broadcast orchestrator request still selects `brainstorming`.
     let m_direct = select_for_turn(
@@ -890,3 +908,91 @@ fn select_matches_whole_words_and_ignores_code_and_gate_handbacks() {
     assert_eq!(select("please run release now", &builtins).unwrap().id, "release");
 }
 
+
+#[test]
+fn hair_trigger_words_no_longer_select_a_skill() {
+    let builtins = builtins();
+    for task in [
+        "check the update button: it does not show the new release until restart",
+        "the debug build is slow on WSL",
+        "think about some new AI technology for Hadron",
+        "the database migration ran fine",
+        "the benchmark numbers look good",
+    ] {
+        assert_eq!(select(task, &builtins).map(|m| m.id), None, "{task}");
+    }
+    // The deliberate phrasings still select.
+    for (task, id) in [
+        ("please run the release now", "release"),
+        ("/release v0.34.0", "release"),
+        ("debug this panic in the router", "systematic-debugging"),
+        ("plan the api migration for sessions", "migration-deprecation"),
+        ("run benchmarks on the parser", "benchmarking"),
+    ] {
+        assert_eq!(select(task, &builtins).map(|m| m.id).as_deref(), Some(id), "{task}");
+    }
+}
+
+#[test]
+fn an_explicit_skill_beats_prose_and_quotes_the_command() {
+    let builtins = builtins();
+    let me = QuarkId::new("opus");
+    let posture = TurnPosture {
+        from_human_directly: true,
+        explicit_skill: Some("security-review"),
+        ..TurnPosture::default()
+    };
+    // The prose says "write a plan", which alone selects writing-plans.
+    let m = select_for_turn_with_explicit("write a plan for the login form", &me, &[], &builtins, true, posture)
+        .expect("explicit skill selected");
+    assert_eq!(m.id, "security-review");
+    assert_eq!(m.trigger, "/security-review");
+
+    // Even a message that is otherwise a casual greeting runs the command typed.
+    let m = select_for_turn_with_explicit("thanks", &me, &[], &builtins, true, posture).unwrap();
+    assert_eq!(m.id, "security-review");
+
+    // An unknown explicit id falls back to the prose.
+    let unknown = TurnPosture { explicit_skill: Some("no-such-skill"), ..posture };
+    let m = select_for_turn_with_explicit("write a plan for X", &me, &[], &builtins, true, unknown).unwrap();
+    assert_eq!(m.id, "writing-plans");
+
+    // On a broadcast, an explicit implementation-gated skill is still think-not-do.
+    let gated = TurnPosture { explicit_skill: Some("writing-plans"), ..posture };
+    assert!(select_for_turn_with_explicit("@team the poller", &me, &[], &builtins, false, gated).is_none());
+    let brainstorm = TurnPosture { explicit_skill: Some("brainstorming"), ..posture };
+    let m = select_for_turn_with_explicit("@team the poller", &me, &[], &builtins, false, brainstorm).unwrap();
+    assert_eq!(m.id, "team-brainstorm");
+}
+
+#[test]
+fn team_brainstorm_and_grill_me_are_read_only_built_ins() {
+    let builtins = builtins();
+    for id in ["team-brainstorm", "grill-me"] {
+        let s = builtins.iter().find(|s| s.id == id).unwrap_or_else(|| panic!("{id} is built in"));
+        assert_eq!(s.min_mode, hadron_lattice::Mode::Ask, "{id}");
+        assert!(!is_implementation_gated_skill(id), "{id}");
+        assert!(s.body.contains("<HARD-GATE>"), "{id} states its gate");
+    }
+}
+
+/// Phrases that contradict the Standard Model or the swarm's protocol wherever they
+/// appear in a built-in skill: `.hadron/` is untracked, review bases are recorded
+/// (not `HEAD~1`), skill selection is engine-driven, and the human is "the human".
+#[test]
+fn no_built_in_skill_carries_a_known_contradiction() {
+    const BANNED: &[&str] = &[
+        "Commit design doc to git",
+        "Spec written and committed",
+        "rev-parse HEAD~1",
+        "Before Plan Mode",
+        "human partner",
+        "Human Partner",
+        "Commit skill to git repository",
+    ];
+    for skill in SKILLS {
+        for banned in BANNED {
+            assert!(!skill.body.contains(banned), "skill `{}` contains {banned:?}", skill.id);
+        }
+    }
+}

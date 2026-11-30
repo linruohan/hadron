@@ -56,6 +56,13 @@ pub struct CachedStats {
     pub timeline: crate::model::SpendTimeline,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct CachedEvalReport {
+    pub events_fingerprint: u64,
+    pub roster_fingerprint: u64,
+    pub report: hadron_gluon::eval::TrajectoryEvalReport,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspaceMode {
     Chamber,
@@ -353,11 +360,16 @@ struct Chamber {
     /// its cached diff and per-file open set (like `changes_open_ixs`).
     git_selected_branch: Option<String>,
     git_branch_diff: Option<Vec<crate::vcs::FileDiff>>,
+    git_branch_diff_seq: u64,
+    git_branch_diff_loading: bool,
     git_branch_open_ixs: std::collections::HashSet<usize>,
     pub git_selected_commit: Option<String>,
     pub git_commit_message: Option<String>,
     pub git_commit_diff: Option<Vec<crate::vcs::FileDiff>>,
+    git_commit_diff_seq: u64,
+    git_commit_diff_loading: bool,
     pub git_commit_open_ixs: std::collections::HashSet<usize>,
+    git_initializing: bool,
     pub git_show_snapshots: bool,
     /// The Graph subtab's rows, already parsed, snapshot-filtered and connector-collapsed,
     /// plus the lane count their rail gutter is sized from. Derived state, rebuilt by
@@ -420,14 +432,21 @@ struct Chamber {
     log_kind_filter: model::LogKindFilter,
     /// Scroll position for the Stats tab.
     stats_scroll: ScrollHandle,
-    /// Cache of parsed Markdown to HTML, keyed by message index, storing (raw_body, resolved_content)
-    parsed_markdown: std::cell::RefCell<std::collections::HashMap<usize, (String, String)>>,
+    /// Cache of parsed Markdown to HTML, keyed by message index and invalidated
+    /// automatically when roster/human display names or file-link colors change.
+    parsed_markdown: std::cell::RefCell<render::chat::ParsedMarkdownCache>,
     /// Memoized turn summary (thought duration, tool count) keyed by message index.
     turn_summaries: std::cell::RefCell<std::collections::HashMap<usize, Option<(i64, usize)>>>,
     /// Cached aggregated statistics and spend timeline per time window.
     cached_stats: std::cell::RefCell<std::collections::HashMap<StatsWindow, CachedStats>>,
     /// Which stats windows are currently computing in the background.
     stats_computing: std::cell::RefCell<std::collections::HashSet<StatsWindow>>,
+    /// Cached offline trajectory evaluation report, computed off-thread.
+    cached_eval_report: std::cell::RefCell<Option<CachedEvalReport>>,
+    /// Whether an off-thread `evaluate_field_events` computation is in flight.
+    eval_computing: std::cell::Cell<bool>,
+    /// Latest `DreamDaemon` summary loaded off-thread from `.hadron/nucleus/dream_summary.json`.
+    cached_dream_summary: Option<hadron_lattice::dream::DreamSummary>,
     /// A debounced window-bounds save is already in flight, so a drag (which
     /// re-renders every frame) coalesces into one write instead of one per frame.
     bounds_save_pending: bool,
@@ -539,6 +558,7 @@ struct Chamber {
     /// Keep the input subscriptions alive for the window's lifetime. The last
     /// two repaint the Settings overlay so its live preview tracks typing.
     _input_sub: Subscription,
+    _window_activation_sub: Subscription,
     _settings_subs: Vec<Subscription>,
     providers: Vec<ConfiguredQuark>,
     wizard_state: WizardState,
@@ -658,6 +678,8 @@ struct Chamber {
     git_statuses: std::collections::HashMap<String, crate::vcs::GitStatus>,
     completion_files: std::rc::Rc<std::cell::RefCell<Vec<(String, bool)>>>,
     pub(super) update_state: UpdateState,
+    pub(super) update_poll_generation: u64,
+    pub(super) last_update_check_at: Option<std::time::Instant>,
     file_tree_open: Option<(String, String)>,
     file_tree_expanded: std::collections::HashSet<String>,
     pub(super) file_tree_clipboard: Option<FileTreeClipboard>,
@@ -740,6 +762,12 @@ struct Chamber {
     pub(super) git_ready: bool,
     pub(super) git_ready_verified: bool,
     pub(super) overdue_schedule_jobs: Vec<(String, String, String, String)>,
+    pub(super) cached_schedule_registry: hadron_lattice::ScheduleRegistry,
+    pub(super) cached_schedule_due_statuses:
+        std::collections::HashMap<String, hadron_lattice::DueStatus>,
+    pub(super) cached_artifacts: Vec<hadron_lattice::artifacts::ArtifactMeta>,
+    pub(super) cached_research_titles: std::collections::HashMap<String, Option<String>>,
+    pub(super) pending_research_title_paths: std::collections::HashSet<String>,
     pub(super) visualizer_last_tick: Option<std::time::Instant>,
     pub(super) visualizer_hit_nodes: std::rc::Rc<std::cell::RefCell<Vec<(String, f32, f32)>>>,
 }
@@ -1596,19 +1624,23 @@ impl Chamber {
             if this
                 .update(cx, |chamber, cx| {
                     let mut gate_changed = false;
+                    let mut fresh_gate_output_quarks = Vec::new();
                     for out in gate_outputs {
                         let stream_str = match out.stream {
                             hadron_lattice::wire::GateStream::Stdout => "stdout",
                             hadron_lattice::wire::GateStream::Stderr => "stderr",
                         };
                         chamber.ingest_gate_output_line(&out.quark, stream_str, &out.line);
+                        if !fresh_gate_output_quarks.iter().any(|q| q == &out.quark) {
+                            fresh_gate_output_quarks.push(out.quark);
+                        }
                         gate_changed = true;
                     }
                     for (quark, passed) in gate_updates {
                         chamber.mark_gate_finished(&quark, passed);
                         gate_changed = true;
                     }
-                    chamber.reload_if_changed(poll, cx);
+                    chamber.reload_if_changed(poll, &fresh_gate_output_quarks, cx);
                     if gate_changed {
                         cx.notify();
                     }
@@ -1801,11 +1833,30 @@ impl Chamber {
                 true,
             )
         };
-        let overdue_schedule_jobs = if workspace_mode == WorkspaceMode::Selector || is_wsl {
+        let schedule_snapshot = if workspace_mode == WorkspaceMode::Selector || is_wsl {
+            reload::ScheduleSnapshot::default()
+        } else {
+            reload::gather_schedule_snapshot(&repo_root)
+        };
+        let overdue_schedule_jobs = schedule_snapshot.overdue_jobs;
+        let cached_schedule_registry = schedule_snapshot.registry;
+        let cached_schedule_due_statuses = schedule_snapshot.due_statuses;
+        let cached_artifacts = if workspace_mode == WorkspaceMode::Selector || is_wsl {
             Vec::new()
         } else {
-            reload::gather_overdue_schedule_jobs(&repo_root)
+            hadron_lattice::artifacts::list_artifacts(&repo_root).unwrap_or_default()
         };
+        let cached_dream_summary = if workspace_mode == WorkspaceMode::Selector || is_wsl {
+            None
+        } else {
+            reload::gather_dream_summary(&repo_root)
+        };
+
+        let _window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.recheck_updates_on_focus(cx);
+            }
+        });
 
         let mut chamber = Chamber {
             view,
@@ -1884,11 +1935,16 @@ impl Chamber {
             git_cursor_graph: None,
             git_selected_branch: None,
             git_branch_diff: None,
+            git_branch_diff_seq: 0,
+            git_branch_diff_loading: false,
             git_branch_open_ixs: Default::default(),
             git_selected_commit: None,
             git_commit_message: None,
             git_commit_diff: None,
+            git_commit_diff_seq: 0,
+            git_commit_diff_loading: false,
             git_commit_open_ixs: std::collections::HashSet::new(),
+            git_initializing: false,
             git_show_snapshots: false,
             git_graph_rows: Vec::new(),
             git_graph_max_lanes: 1,
@@ -1925,10 +1981,12 @@ impl Chamber {
             log_search_query: String::new(),
             log_kind_filter: model::LogKindFilter::All,
             stats_scroll,
-            parsed_markdown: std::cell::RefCell::new(std::collections::HashMap::new()),
+            parsed_markdown: std::cell::RefCell::new(render::chat::ParsedMarkdownCache::default()),
             turn_summaries: std::cell::RefCell::new(std::collections::HashMap::new()),
             cached_stats: std::cell::RefCell::new(std::collections::HashMap::new()),
             stats_computing: std::cell::RefCell::new(std::collections::HashSet::new()),
+            cached_eval_report: std::cell::RefCell::new(None),
+            eval_computing: std::cell::Cell::new(false),
             bounds_save_pending: false,
             process_manager_open: false,
             settings_open: false,
@@ -1976,6 +2034,7 @@ impl Chamber {
             color_picker,
             pending_image_pick: None,
             _input_sub,
+            _window_activation_sub,
             _settings_subs,
             providers,
             wizard_state: WizardState::None,
@@ -2099,6 +2158,8 @@ impl Chamber {
             },
             gluon_stopped_notice: false,
             update_state: UpdateState::default(),
+            update_poll_generation: 0,
+            last_update_check_at: None,
             audio_manager,
             workspace_mode,
             selector_search,
@@ -2114,11 +2175,18 @@ impl Chamber {
             git_ready,
             git_ready_verified,
             overdue_schedule_jobs,
+            cached_schedule_registry,
+            cached_schedule_due_statuses,
+            cached_artifacts,
+            cached_dream_summary,
+            cached_research_titles: std::collections::HashMap::new(),
+            pending_research_title_paths: std::collections::HashSet::new(),
             visualizer_last_tick: None,
             visualizer_hit_nodes: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
         };
         if workspace_mode != WorkspaceMode::Selector && !is_wsl {
             chamber.update_active_plan();
+            chamber.fetch_missing_research_titles(cx);
         }
         if workspace_mode != WorkspaceMode::Selector
             && chamber.right_rail_tab == RightRailTab::Visualizer

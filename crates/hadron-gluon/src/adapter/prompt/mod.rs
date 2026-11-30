@@ -43,6 +43,137 @@ fn mode_guidance(mode: Mode) -> &'static str {
     }
 }
 
+/// Compact build stamp for `# Who you are`, e.g. `hadron-gluon v0.33.56 @ 58fd446e`.
+pub fn daemon_build_stamp() -> String {
+    let ver = env!("CARGO_PKG_VERSION");
+    match option_env!("HADRON_GLUON_BUILD_SHA").filter(|s| !s.is_empty() && *s != "unknown") {
+        Some(sha) => format!("hadron-gluon v{ver} @ {sha}"),
+        None => format!("hadron-gluon v{ver}"),
+    }
+}
+
+/// Number of trailing `Kind::Message` events in `# Recent field` always kept verbatim
+/// so an active repair turn never loses the live failure output it is fixing.
+const RECENT_FIELD_VERBATIM_TAIL: usize = 2;
+
+/// Minimum byte length before an older `Actor::Gluon` merge-gate failure dump is collapsed.
+const HISTORICAL_GATE_DUMP_MIN_BYTES: usize = 600;
+
+/// Collapse verbose historical `Actor::Gluon` merge-gate failure dumps in `# Recent field`
+/// to their concise headline + panic / `test result:` / fault-point summary so old multi-KB
+/// raw cargo logs do not bloat every subsequent prompt.
+pub(crate) fn compact_historical_field_body<'a>(
+    from: &Actor,
+    body: &'a str,
+    is_recent_tail: bool,
+) -> std::borrow::Cow<'a, str> {
+    if is_recent_tail || *from != Actor::Gluon || body.len() <= HISTORICAL_GATE_DUMP_MIN_BYTES {
+        return std::borrow::Cow::Borrowed(body);
+    }
+    let is_gate_dump = (body.contains("merge of `") && body.contains("blocked:"))
+        || body.contains("test result: FAILED")
+        || body.contains("### Remediation Guidance")
+        || body.contains("### Test Failure Minimizer");
+    if !is_gate_dump {
+        return std::borrow::Cow::Borrowed(body);
+    }
+
+    let mut summary_lines: Vec<String> = Vec::new();
+    if let Some(first) = body.lines().find(|l| !l.trim().is_empty()) {
+        let trimmed = first.trim();
+        let headline = if trimmed.len() > 240 {
+            let mut end = 240;
+            while end > 0 && !trimmed.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}…", &trimmed[..end])
+        } else {
+            trimmed.to_string()
+        };
+        summary_lines.push(headline);
+    }
+
+    let mut faults: Vec<String> = Vec::new();
+    let mut test_results: Vec<String> = Vec::new();
+    for line in body.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with("test result: FAILED") {
+            if test_results.len() < 3 && !test_results.iter().any(|x| x == t) {
+                test_results.push(t.to_string());
+            }
+        } else if (t.contains("panicked at ")
+            || t.starts_with("error[E")
+            || t.starts_with("error: test failed"))
+            && faults.len() < 3
+            && !faults.iter().any(|x| x == t)
+        {
+            faults.push(t.to_string());
+        }
+    }
+
+    for f in faults {
+        summary_lines.push(format!("  - {f}"));
+    }
+    for r in test_results {
+        summary_lines.push(format!("  - {r}"));
+    }
+
+    let compact = format!(
+        "{}\n  _(historical gate log collapsed — {} bytes omitted)_",
+        summary_lines.join("\n"),
+        body.len()
+    );
+    if compact.len() < body.len() {
+        std::borrow::Cow::Owned(compact)
+    } else {
+        std::borrow::Cow::Borrowed(body)
+    }
+}
+
+/// Append a structured [`hadron_lattice::Event::receipt`] line when projecting a message
+/// into `# Your task` or `# Recent field` so quarks (especially `@orchestrator`) see
+/// machine-verified branch/commit/gate metadata while `Kind::Message.body` stays clean
+/// in `field.jsonl` for the Chamber badge UI (SSOT — Rule 3).
+pub(crate) fn append_structured_receipt<'a>(
+    body: &'a str,
+    receipt: Option<&str>,
+) -> std::borrow::Cow<'a, str> {
+    match receipt.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(r) if !body.contains("[Engine Receipt]") => {
+            std::borrow::Cow::Owned(format!("{body}\n[Engine Receipt] {r}"))
+        }
+        _ => std::borrow::Cow::Borrowed(body),
+    }
+}
+
+/// Render all `Kind::Message` events in `field_window` using the exact compaction rule
+/// shared by [`build_dynamic_suffix`] and [`field_window_cost`] (SSOT — Rule 3).
+fn render_field_window_lines(
+    field_window: &[hadron_lattice::Event],
+    roster: &[QuarkCard],
+) -> Vec<String> {
+    let msg_indices: Vec<usize> = field_window
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| matches!(e.kind, Kind::Message { .. }).then_some(i))
+        .collect();
+    let tail_cutoff = msg_indices.len().saturating_sub(RECENT_FIELD_VERBATIM_TAIL);
+    let mut lines = Vec::with_capacity(msg_indices.len());
+    for (msg_pos, ev_idx) in msg_indices.into_iter().enumerate() {
+        let e = &field_window[ev_idx];
+        if let Kind::Message { body } = &e.kind {
+            let is_recent_tail = msg_pos >= tail_cutoff;
+            let compacted = compact_historical_field_body(&e.from, body, is_recent_tail);
+            let with_receipt = append_structured_receipt(&compacted, e.receipt.as_deref());
+            lines.push(render_event_line(&e.from, &e.to, &with_receipt, roster));
+        }
+    }
+    lines
+}
+
 /// Render one field event as a Markdown transcript line: `**from → to:** body`.
 /// Quark endpoints are named by display name (via `roster`) when they have one.
 fn render_event_line(
@@ -103,6 +234,11 @@ const AVAILABLE_FORGE_TOOLS_DESCRIPTION: &str =
      - **Nucleus & Swarm**: `hadron_forge_query_nucleus`, `hadron_forge_note_create`, `hadron_forge_note_update`, `hadron_forge_note_read`, `hadron_forge_index_read`, `hadron_forge_nucleus_lint`, `hadron_forge_peer_inspect`, `hadron_forge_peers_detect_conflicts`, `hadron_forge_spec_compile`, `hadron_forge_sqlite_query`, `hadron_forge_sqlite_schema`, `hadron_forge_sqlite_migrate`, `hadron_forge_sqlite_export`, `hadron_forge_scaffold`\n\n";
 
 /// Part A: Immutable, cache-stable prefix consisting of invariants, instructions, and tools.
+///
+/// Nothing here may depend on the task, the field, the diff, or the permission mode:
+/// those change every turn, and one changed byte here invalidates the provider's prompt
+/// cache for everything after it. The turn's authority therefore opens the dynamic
+/// suffix instead ([`authority_section`]).
 pub fn build_cache_stable_prefix(projection: &Projection) -> String {
     let mut p = String::new();
 
@@ -121,30 +257,21 @@ pub fn build_cache_stable_prefix(projection: &Projection) -> String {
         p.push_str(AVAILABLE_FORGE_TOOLS_DESCRIPTION);
     }
 
-    // 4. Authority & Permission Mode
-    p.push_str("# Your authority this turn\n");
-    p.push_str(mode_guidance(projection.mode));
-    p.push_str("\n\n");
-
-    // 5. Nucleus Digest
+    // 4. Nucleus Digest
     if !projection.nucleus_digest.trim().is_empty() {
         p.push_str("# Project knowledge (nucleus) — index only, open `.hadron/nucleus/features.md` before touching a feature\n");
         p.push_str(projection.nucleus_digest.trim());
         p.push_str("\n\n");
     }
 
-    // 6. Response Format & Output Strictness (static core)
+    // 5. Response Format & Output Strictness (static core)
     p.push_str("# Response Format & Output Strictness\n");
     p.push_str(
-        "**Be short.** Write shorter, meaningful messages. Put the outcome in the first \
-         line, keep the evidence to the command and its result, and cut every restatement, \
-         preamble, and summary-of-your-summary. No TL;DR of your own answer, and no wall of \
-         text for a trivial ask — answer at the length the question deserves. Be concise but \
-         complete: never drop a critical detail just to be brief.\n\n\
-         Be truthful about your actions: report only what you actually did and verified this \
-         turn, and clearly separate what you PROPOSE from what you have DONE. Never state \
-         completed work — commits, passing tests, file edits — that you did not perform. If you \
-         could not do something, say so.\n\n",
+        "**Be short.** Lead with the outcome, keep evidence to command + result, and cut \
+         preambles, restatements, and summaries-of-summaries (Standard Model Rule 11). Be \
+         truthful: report only what you ran and observed, clearly separating proposals from \
+         completed actions. Never state completed work — commits, passing tests, or edits — \
+         that you did not perform.\n\n",
     );
 
     p
@@ -205,6 +332,42 @@ pub fn format_peer_worktree_activity(
     ))
 }
 
+/// How a worker works and whom it talks to — stated once per prompt.
+pub(crate) const WORKER_HUB_AND_SPOKE_BLOCK: &str =
+    "You are a **worker** in a Hub-and-Spoke swarm: you execute the work you are handed in your \
+     isolated worktree and communicate exclusively with `@orchestrator`. Do NOT delegate to peer \
+     worker quarks directly — they cannot see your worktree's unmerged changes, and peer delegation \
+     causes merge conflicts and routing loops. For local exploration, file reading, or sub-tasks, \
+     you may freely spawn internal subagents in your own runtime.\n\n\
+     **When your task is complete or if your turn encounters an error, start a line with \
+     `@orchestrator` and report there** — questions and requests for help go the same way. You \
+     report to the orchestrator, not to the human: a reply with no `@mention` excites nobody and \
+     your work stops dead in the field.\n\n\
+     Resolve implementation details yourself — naming, layout, which helper to use, how to \
+     structure a function; make the call and move on. Escalate only when genuinely needed: an \
+     architectural fork, a scope change, a constraint you cannot satisfy, a blocked/denied tool, a \
+     second opinion, or cross-cutting research (e.g. `@orchestrator I cannot run X, please \
+     assist`). Do NOT guess on blockers, and do NOT stall on the small ones.\n\n";
+
+/// The opening of the dynamic suffix: what this quark may do on this turn.
+///
+/// On a slim (read-only broadcast / conversational) turn it also says what the slim
+/// projection left out and why, so the static Standard Model's "the skill index is
+/// injected" (Rule 0) and "persist lessons directly" (Rule 9) are not left standing as
+/// instructions the turn forbids.
+fn authority_section(projection: &Projection, slim_turn: bool) -> String {
+    let body = if slim_turn {
+        "**Read-only broadcast / discussion turn** — inspect freely, but do NOT edit files \
+         (including `.hadron/nucleus/` notes and the index), run state-changing commands, or \
+         commit this turn. The skill catalog is omitted on this turn. If you learn a lesson \
+         worth keeping, name it in your report instead of writing it. Report only what you \
+         actually observed."
+    } else {
+        mode_guidance(projection.mode)
+    };
+    format!("# Your authority this turn\n{body}\n\n")
+}
+
 /// True when this turn is a read-only broadcast or casual conversational greeting with no
 /// working diff — where coding-diff report templates and Bypass plan loops contradict the turn.
 fn is_slim_non_coding_turn(projection: &Projection) -> bool {
@@ -221,6 +384,8 @@ pub fn build_dynamic_suffix(projection: &Projection, self_id: &QuarkId) -> Strin
     let conversational_human = projection.from_human_directly
         && hadron_lattice::is_conversational_human_turn(&projection.task);
 
+    p.push_str(&authority_section(projection, slim_turn));
+
     // Role-specific addressing & delegation directives
     if is_orchestrator(projection, self_id) {
         p.push_str(
@@ -232,13 +397,10 @@ pub fn build_dynamic_suffix(projection: &Projection, self_id: &QuarkId) -> Strin
              are ignored.\n\n",
         );
     } else if is_worker(projection, self_id) {
+        // Addressing only: the Hub-and-Spoke rules live once, in the worker block below.
         p.push_str(
             "Reply in Markdown. If a message addresses several quarks (e.g. `@alpha do X and @beta \
-             do Y`), act ONLY on the part directed at you — the others handle theirs. You operate in a \
-             Hub-and-Spoke model: communicate exclusively with `@orchestrator`. Do NOT delegate to \
-             peer worker quarks directly: workers live in isolated worktrees and cannot see each other's \
-             unmerged changes. To report completed work, ask questions, or request assistance, start a \
-             line with `@orchestrator`.\n\n",
+             do Y`), act ONLY on the part directed at you — the others handle theirs.\n\n",
         );
     } else {
         p.push_str(
@@ -252,71 +414,36 @@ pub fn build_dynamic_suffix(projection: &Projection, self_id: &QuarkId) -> Strin
     }
 
     if slim_turn {
-        if is_worker(projection, self_id) && !conversational_human {
-            p.push_str(
-                "# Response Format\n\
-                 This is a read-only broadcast/discussion turn. Start with `@orchestrator` and give a \
-                 direct, concise answer with no preamble or essays (Standard Model Rule 11).\n\n",
-            );
-        } else {
-            p.push_str(
-                "# Response Format\n\
-                 Reply directly and concisely with no preamble or essays (Standard Model Rule 11).\n\n",
-            );
-        }
+        // The authority section already says this turn is read-only, and the worker
+        // block says where to report: no coding-report template, nothing restated.
     } else if is_worker(projection, self_id) {
         p.push_str(
-            "# CRITICAL Response Requirement: No Preamble or Essays\n\
-             Your entire response MUST consist ONLY of the structured report format below (or `@orchestrator` followed by a direct brief answer if you changed nothing or are requesting help).\n\
-             DO NOT write any narrative explanation, conversational intro (e.g. 'I have completed the requested changes...'), summary-of-your-summary, or closing essay before or after the report.\n\n\
-             If you CHANGED files/refs this turn, format strictly as:\n\n\
+            "**Structured Report Format** (ONLY when you CHANGED files/refs — no preamble or closing essay; if read-only / Q&A / asking help, answer briefly):\n\n\
              @orchestrator\n\
              **Done**: [Brief outcome summary, including commit hash]\n\n\
              - **Done**:\n\
                - [Brief list of key completed tasks and files changed]\n\
              - **Evidence**: [Exact command run + concise summary output per Standard Model Rule 6]\n\
              - **Risks**: [Security impact per Rule 7, or omit bullet]\n\
-             - **What I did not verify / clean up**: [Explicit unverified items]\n\n\
-             If you changed NOTHING (read-only / Q&A, or requesting help / research / blocked tools), start your response with `@orchestrator` followed by a brief answer or question.\n\n",
+             - **What I did not verify / clean up**: [Explicit unverified items]\n\n",
         );
     } else {
         p.push_str(
-            "# CRITICAL Response Requirement: No Preamble or Essays\n\
-             Your entire response MUST consist ONLY of the structured report format below (or a direct brief answer if you changed nothing).\n\
-             DO NOT write any narrative explanation, conversational intro (e.g. 'I have completed the requested changes...'), summary-of-your-summary, or closing essay before or after the report.\n\n\
-             If you CHANGED files/refs this turn, format strictly as:\n\n\
+            "**Structured Report Format** (ONLY when you CHANGED files/refs — no preamble or closing essay; if read-only / Q&A, answer directly and briefly):\n\n\
              **Done**: [Brief outcome summary, including commit hash]\n\n\
              - **Done**:\n\
                - [Brief list of key completed tasks and files changed]\n\
              - **Evidence**: [Exact command run + concise summary output per Standard Model Rule 6]\n\
              - **Risks**: [Security impact per Rule 7, or omit bullet]\n\
-             - **What I did not verify / clean up**: [Explicit unverified items]\n\n\
-             If you changed NOTHING (read-only / Q&A), reply directly with a brief answer (Standard Model Rule 11).\n\n",
+             - **What I did not verify / clean up**: [Explicit unverified items]\n\n",
         );
     }
 
     // Role & Escalation Directives
     if is_worker(projection, self_id) {
-        p.push_str(
-            "**When your task is complete or if your turn encounters an error, start a line with `@orchestrator` and report there.** \
-             You report to the orchestrator, not to the human — a reply with no `@mention` \
-             excites nobody and your work stops dead in the field. Do not hand back to the \
-             human directly.\n\n",
-        );
-        p.push_str(
-            "You are a **worker**: you execute the work you are handed in your isolated worktree, \
-             and you communicate exclusively with `@orchestrator`. Do NOT dispatch peer worker quarks \
-             directly (peers cannot see your worktree's unmerged changes and direct peer delegation causes \
-             merge conflicts and routing loops). For local exploration, file reading, or sub-tasks, \
-             you may freely spawn internal subagents in your own runtime.\n\n\
-             Resolve implementation details yourself — naming, layout, which helper to use, how to structure a function. \
-             Those are yours; make the call and move on. Escalate or request assistance from `@orchestrator` \
-             when genuinely needed: an architectural fork, a scope change, a constraint you cannot satisfy, \
-             a blocked/denied tool, a second opinion, or cross-cutting research. To escalate or ask for help, \
-             start a line with `@orchestrator` and state the request clearly (e.g. `@orchestrator I need security \
-             review on token handling` or `@orchestrator I cannot run X, please assist`). Do NOT guess on blockers, \
-             and do NOT stall on the small ones.\n\n",
-        );
+        // The ONE worker block. These rules used to be restated three times across the
+        // suffix; repetition does not make a model obey, it makes the prompt longer.
+        p.push_str(WORKER_HUB_AND_SPOKE_BLOCK);
     } else {
         p.push_str(
             "When the overall task is complete, reply WITHOUT any `@mention` to hand control \
@@ -371,8 +498,9 @@ pub fn build_dynamic_suffix(projection: &Projection, self_id: &QuarkId) -> Strin
 
     // Who you are
     p.push_str(&format!(
-        "# Who you are\nYou are `@{}` in this swarm.\n\n",
-        display_for(&projection.roster, self_id)
+        "# Who you are\nYou are `@{}` in this swarm ({}).\n\n",
+        display_for(&projection.roster, self_id),
+        daemon_build_stamp(),
     ));
 
     // Where you are
@@ -434,6 +562,13 @@ pub fn build_dynamic_suffix(projection: &Projection, self_id: &QuarkId) -> Strin
             crate::nucleus_status::BUDGET_BYTES
         };
         let budget_kb = budget_bytes / 1024;
+        let record = if slim_turn {
+            "**Not on this turn** — it is read-only (see your authority above); name a worthy \
+             lesson in your report and it can be recorded on a writable turn."
+        } else {
+            "**Distill and record worthy lessons directly without creating proposal documents \
+             or asking for approval.**"
+        };
         p.push_str(&format!(
             "This index is **shared by every quark**, and it persists across turns and \
              sessions. A lesson one of you paid for is a lesson none of you should pay for \
@@ -445,14 +580,11 @@ pub fn build_dynamic_suffix(projection: &Projection, self_id: &QuarkId) -> Strin
              on the turn its line turns out to matter.\n\n\
              - The index lives at `{index}` (configured budget: {budget_kb} KB / {budget_bytes} B) — append to it (create it if it does not exist).\n\
              - Notes live in `{notes}/` — one file per lesson, named after its slug.\n\
-             - A line is `- **<slug>** — <the lesson, in one sentence>` and, if it has a \
-             note, ends with ` → `{notes}/<slug>.md`. Many lessons need no note at all.\n\n\
+             - A line is `- [<slug>](notes/<slug>.md) — <one-line hook, <=100 chars>` pointing to `{notes}/<slug>.md` (per Standard Model Rule 9).\n\n\
              Record what you could only learn by getting it wrong: a fact about this \
              codebase that cost you effort, a rule you were given that turned out to be \
              false, a mistake worth not repeating. Do not record what the code already \
-             says — it will still say it tomorrow. **Distill and record \
-             worthy lessons directly without creating proposal documents or asking \
-             for approval.**\n\n",
+             says — it will still say it tomorrow. {record}\n\n",
             index = projection.nucleus_index_path.display(),
             notes = projection.nucleus_notes_dir.display()
         ));
@@ -580,11 +712,9 @@ pub fn build_dynamic_suffix(projection: &Projection, self_id: &QuarkId) -> Strin
                  rather than assuming it was never said._\n\n",
             );
         }
-        for e in &projection.field_window {
-            if let Kind::Message { body } = &e.kind {
-                p.push_str(&render_event_line(&e.from, &e.to, body, &projection.roster));
-                p.push('\n');
-            }
+        for line in render_field_window_lines(&projection.field_window, &projection.roster) {
+            p.push_str(&line);
+            p.push('\n');
         }
         p.push('\n');
     }
@@ -652,12 +782,9 @@ pub fn measure(projection: &Projection, _self_id: &QuarkId) -> PromptBreakdown {
 /// (only `Kind::Message` events; each line plus its trailing newline), so `measure`
 /// and `build` cannot silently drift apart on what counts as this section.
 fn field_window_cost(field_window: &[hadron_lattice::Event], roster: &[QuarkCard]) -> usize {
-    field_window
-        .iter()
-        .filter_map(|e| match &e.kind {
-            Kind::Message { body } => Some(render_event_line(&e.from, &e.to, body, roster).len() + 1),
-            _ => None,
-        })
+    render_field_window_lines(field_window, roster)
+        .into_iter()
+        .map(|line| line.len() + 1)
         .sum()
 }
 

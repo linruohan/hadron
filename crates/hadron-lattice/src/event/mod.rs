@@ -185,6 +185,13 @@ pub struct Event {
     pub full: Option<String>,
     /// Optional notification classification (Info, Warning, Error) for system/gluon events.
     pub severity: Option<Severity>,
+    /// Machine-generated engine receipt (branch, head, files, gate) for a worker report.
+    /// Kept out of the message body so the chat shows it as a badge, not prose.
+    pub receipt: Option<String>,
+    /// The skill the human explicitly asked for (a skill slash command such as
+    /// `/team-brainstorm`). Carried as data so the engine selects the procedure from
+    /// what was typed, not by scraping the prose for a trigger word.
+    pub skill: Option<String>,
 }
 
 impl Event {
@@ -202,6 +209,8 @@ impl Event {
             answers: None,
             full: None,
             severity: None,
+            receipt: None,
+            skill: None,
         }
     }
 
@@ -249,6 +258,18 @@ impl Event {
     /// Attach a severity rating (Info, Warning, Error) to the event.
     pub fn with_severity(mut self, severity: Severity) -> Self {
         self.severity = Some(severity);
+        self
+    }
+
+    /// Attach the engine's verification receipt for this report.
+    pub fn with_receipt(mut self, receipt: String) -> Self {
+        self.receipt = Some(receipt);
+        self
+    }
+
+    /// Record the skill the human explicitly requested (see [`Event::skill`]).
+    pub fn with_skill(mut self, skill: impl Into<String>) -> Self {
+        self.skill = Some(skill.into());
         self
     }
 
@@ -316,6 +337,12 @@ impl Serialize for Event {
         }
         if let Some(severity) = &self.severity {
             m.serialize_entry("severity", severity)?;
+        }
+        if let Some(receipt) = &self.receipt {
+            m.serialize_entry("receipt", receipt)?;
+        }
+        if let Some(skill) = &self.skill {
+            m.serialize_entry("skill", skill)?;
         }
         match &self.kind {
             Kind::Message { body } => {
@@ -455,6 +482,16 @@ impl<'de> Deserialize<'de> for Event {
             None | Some(Value::Null) => None,
             Some(val) => Some(serde_json::from_value(val).map_err(D::Error::custom)?),
         };
+        // Additive, taken before the kind tag like the others.
+        let receipt: Option<String> = match map.remove("receipt") {
+            None | Some(Value::Null) => None,
+            Some(val) => Some(serde_json::from_value(val).map_err(D::Error::custom)?),
+        };
+        // Additive, taken before the kind tag like the others.
+        let skill: Option<String> = match map.remove("skill") {
+            None | Some(Value::Null) => None,
+            Some(val) => Some(serde_json::from_value(val).map_err(D::Error::custom)?),
+        };
         let kind_tag: String = take_field(&mut map, "kind")?;
         let kind = match kind_tag.as_str() {
             "message" => Kind::Message {
@@ -525,8 +562,32 @@ impl<'de> Deserialize<'de> for Event {
                 raw: Value::Object(map.clone()),
             },
         };
-        Ok(Event { v, id, ts, from, to, kind, usage, turn, answers, full, severity })
+        Ok(Event { v, id, ts, from, to, kind, usage, turn, answers, full, severity, receipt, skill })
     }
+}
+
+/// Marker that opens the legacy receipt footer the engine used to append to message
+/// bodies (`\n\n---\n**[Engine Receipt]** <summary>`), before [`Event::receipt`] existed.
+const LEGACY_RECEIPT_FOOTER: &str = "---\n**[Engine Receipt]**";
+
+/// Split a legacy trailing engine-receipt footer off a message body.
+///
+/// Returns `(body, receipt)`: `body` without the footer (trailing whitespace trimmed)
+/// and the single-line receipt summary. Only a footer that ends the body counts, so prose
+/// that merely mentions the marker mid-message is left untouched.
+pub fn split_legacy_engine_receipt(body: &str) -> (&str, Option<&str>) {
+    let Some(at) = body.rfind(LEGACY_RECEIPT_FOOTER) else {
+        return (body, None);
+    };
+    let before = &body[..at];
+    if !(before.is_empty() || before.ends_with('\n')) {
+        return (body, None);
+    }
+    let summary = body[at + LEGACY_RECEIPT_FOOTER.len()..].trim();
+    if summary.is_empty() || summary.contains('\n') {
+        return (body, None);
+    }
+    (before.trim_end(), Some(summary))
 }
 
 #[cfg(test)]

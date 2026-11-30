@@ -68,6 +68,7 @@ impl Chamber {
         self.parsed_markdown.borrow_mut().clear();
         self.turn_summaries.borrow_mut().clear();
         self.cached_stats.borrow_mut().clear();
+        *self.cached_eval_report.borrow_mut() = None;
     }
 
     /// `chat_message_ixs` as the current projection + `chat_search_query` define it —
@@ -248,6 +249,7 @@ impl Chamber {
             let new_log_count = self.view.messages.len();
             if new_log_count > old_log_count {
                 self.cached_stats.borrow_mut().clear();
+                *self.cached_eval_report.borrow_mut() = None;
             }
             self.log_message_ixs = self.filtered_log_ixs();
             let new_log_ix_count = self.log_message_ixs.len();
@@ -501,7 +503,21 @@ impl Chamber {
     /// (via [`Self::sync_view`]) is also the one place that keeps
     /// `chat_message_ixs`/`chat_list_state` in step with it.
     pub(super) fn post_chat_message(&mut self, from: Actor, body: String, cx: &mut Context<Self>) {
-        self.append_and_reload(Event::new(from, None, Kind::Message { body }), cx);
+        self.post_chat_event(Event::new(from, None, Kind::Message { body }), cx);
+    }
+
+    /// A human message posted by a skill slash command, carrying the skill id as data
+    /// (`Event::skill`) so the engine runs the procedure the human chose rather than
+    /// whichever trigger word it finds first in the prose.
+    pub(super) fn post_skill_command_message(&mut self, skill: &str, body: String, cx: &mut Context<Self>) {
+        self.post_chat_event(
+            Event::new(Actor::Human, None, Kind::Message { body }).with_skill(skill),
+            cx,
+        );
+    }
+
+    fn post_chat_event(&mut self, event: Event, cx: &mut Context<Self>) {
+        self.append_and_reload(event, cx);
         self.chat_list_state
             .scroll_to_reveal_item(self.chat_message_ixs.len().saturating_sub(1));
         self.log_list_state
@@ -517,46 +533,160 @@ impl Chamber {
     /// A `/skills` listing that read a different pair would be a confident lie about
     /// what the quarks actually have.
     fn skill_corpus(&self) -> Vec<hadron_gluon::skills::ResolvedSkill> {
-        let repo_dir = crate::vcs::repo_root_of(&self.path)
-            .join(".hadron")
-            .join("skills");
-        let global_dir = hadron_lattice::user_hadron_dir().map(|d| d.join("skills"));
-        let wsl_dir = hadron_lattice::wsl::wsl_skills_dir_for_field(&self.path);
+        resolve_skill_corpus_for_field(&self.path)
+    }
+}
 
-        match (global_dir, wsl_dir) {
-            (Some(g), Some(w)) if g != w => {
-                let mut base = hadron_gluon::skills::load_skills(Some(&g), Some(&w));
-                let mut repo_skill_names = std::collections::HashSet::new();
-                if let Ok(entries) = std::fs::read_dir(&repo_dir) {
-                    for entry in entries.flatten() {
-                        let p = entry.path();
-                        if p.is_file() && p.extension().and_then(|ext| ext.to_str()) == Some("md") {
-                            if let Ok(content) = std::fs::read_to_string(&p) {
-                                let (front, _) = hadron_gluon::skills::split_front_matter(&content);
-                                if let Some(id) = front.and_then(|f| hadron_gluon::skills::front_matter_value(f, "name")) {
-                                    repo_skill_names.insert(id.to_string());
-                                }
+/// Resolve the skill corpus for a field path (built-ins, `~/.hadron/skills`, WSL home
+/// skills when applicable, and `<repo>/.hadron/skills`, last wins by id). Safe to call
+/// from background threads.
+pub(super) fn resolve_skill_corpus_for_field(
+    field_path: &std::path::Path,
+) -> Vec<hadron_gluon::skills::ResolvedSkill> {
+    let repo_dir = crate::vcs::repo_root_of(field_path)
+        .join(".hadron")
+        .join("skills");
+    let global_dir = hadron_lattice::user_hadron_dir().map(|d| d.join("skills"));
+    let wsl_dir = hadron_lattice::wsl::wsl_skills_dir_for_field(field_path);
+
+    match (global_dir, wsl_dir) {
+        (Some(g), Some(w)) if g != w => {
+            let mut base = hadron_gluon::skills::load_skills(Some(&g), Some(&w));
+            let mut repo_skill_names = std::collections::HashSet::new();
+            if let Ok(entries) = std::fs::read_dir(&repo_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_file() && p.extension().and_then(|ext| ext.to_str()) == Some("md") {
+                        if let Ok(content) = std::fs::read_to_string(&p) {
+                            let (front, _) = hadron_gluon::skills::split_front_matter(&content);
+                            if let Some(id) =
+                                front.and_then(|f| hadron_gluon::skills::front_matter_value(f, "name"))
+                            {
+                                repo_skill_names.insert(id.to_string());
                             }
                         }
                     }
                 }
-                let repo_skills = hadron_gluon::skills::load_skills(None, Some(&repo_dir));
-                for s in repo_skills {
-                    if repo_skill_names.contains(&s.id) {
-                        if let Some(pos) = base.iter().position(|existing| existing.id == s.id) {
-                            base[pos] = s;
-                        } else {
-                            base.push(s);
-                        }
+            }
+            let repo_skills = hadron_gluon::skills::load_skills(None, Some(&repo_dir));
+            for s in repo_skills {
+                if repo_skill_names.contains(&s.id) {
+                    if let Some(pos) = base.iter().position(|existing| existing.id == s.id) {
+                        base[pos] = s;
+                    } else {
+                        base.push(s);
                     }
                 }
-                base
             }
-            (Some(g), _) => hadron_gluon::skills::load_skills(Some(&g), Some(&repo_dir)),
-            (None, Some(w)) => hadron_gluon::skills::load_skills(Some(&w), Some(&repo_dir)),
-            (None, None) => hadron_gluon::skills::load_skills(None, Some(&repo_dir)),
+            base
         }
+        (Some(g), _) => hadron_gluon::skills::load_skills(Some(&g), Some(&repo_dir)),
+        (None, Some(w)) => hadron_gluon::skills::load_skills(Some(&w), Some(&repo_dir)),
+        (None, None) => hadron_gluon::skills::load_skills(None, Some(&repo_dir)),
     }
+}
+
+/// Convert a resolved [`Team`] into [`hadron_lattice::QuarkCard`]s for offline evaluation.
+pub(super) fn roster_cards_from_team(team: &Team) -> Vec<hadron_lattice::QuarkCard> {
+    team.quarks
+        .iter()
+        .map(|s| hadron_lattice::QuarkCard {
+            id: s.id.clone(),
+            display_name: s.display_name.clone(),
+            flavor: s.flavor.clone(),
+            energy: hadron_lattice::EnergyState::Available,
+            provider: s.vendor.clone(),
+            model: s.model.clone(),
+            commands: s.commands.clone(),
+            energy_limit: s.energy_limit,
+            deny_skills: s.deny_skills.clone(),
+            has_forge_tools: false,
+        })
+        .collect()
+}
+
+/// Format a concise, non-waking `Actor::Gluon` trajectory summary for `/eval`.
+/// Never begins with `@` and keeps mention-like tokens inside backticks so posting it
+/// to the field wakes no quarks.
+pub(super) fn format_eval_command_summary(
+    report: &hadron_gluon::eval::TrajectoryEvalReport,
+    dream: Option<&hadron_lattice::dream::DreamSummary>,
+) -> String {
+    let gate_rate = report
+        .gate
+        .pass_rate
+        .map(|r| format!("{:.1}%", r * 100.0))
+        .unwrap_or_else(|| "n/a".to_string());
+    let cache_ratio = report
+        .cache_hit_ratio
+        .map(|r| format!("{:.1}%", r * 100.0))
+        .unwrap_or_else(|| "n/a".to_string());
+
+    let mut lines = vec![
+        format!(
+            "Trajectory Evaluation: {} turn(s) · {} event(s) · {} human msg(s) · {} broadcast(s)",
+            report.total_turns, report.total_events, report.human_messages, report.broadcast_count
+        ),
+        format!(
+            "- **Routing & Skills**: {} double-wake(s) · {} skill misfire(s) · {} legacy misfire(s) prevented",
+            report.double_wake_incidents.len(),
+            report.skill_misfires.len(),
+            report.legacy_misfires_prevented
+        ),
+        format!(
+            "- **Merge Gate & Cache**: {}/{} passed ({}) · cache hit ratio {}",
+            report.gate.passed,
+            report.gate.passed + report.gate.blocked,
+            gate_rate,
+            cache_ratio
+        ),
+    ];
+
+    if !report.skill_histogram.is_empty() {
+        let mut sorted: Vec<(&str, usize)> = report
+            .skill_histogram
+            .iter()
+            .map(|(k, v)| (k.as_str(), *v))
+            .collect();
+        sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let top: Vec<String> = sorted
+            .into_iter()
+            .take(5)
+            .map(|(id, count)| format!("`{id}` ({count})"))
+            .collect();
+        lines.push(format!("- **Top skills**: {}", top.join(", ")));
+    }
+
+    for inc in report.double_wake_incidents.iter().take(3) {
+        lines.push(format!(
+            "- **Double-wake**: `{}` — {}",
+            inc.actor.as_str(),
+            inc.reason
+        ));
+    }
+    for mis in report.skill_misfires.iter().take(3) {
+        lines.push(format!(
+            "- **Skill misfire**: `{}` (`{}`) — {}",
+            mis.actor.as_str(),
+            mis.skill_id,
+            mis.reason
+        ));
+    }
+
+    if let Some(d) = dream {
+        lines.push(format!(
+            "- **DreamDaemon**: {} notes scanned · {} dead link(s) · {} duplicate slug(s) · {} stale worktree(s) · {} orphan(s)",
+            d.notes_scanned,
+            d.dead_index_links.len(),
+            d.duplicate_index_slugs.len(),
+            d.stale_worktrees_found,
+            d.orphan_notes.len()
+        ));
+    } else {
+        lines.push("- **DreamDaemon**: no persisted summary yet (run `/dream` to generate)".to_string());
+    }
+
+    lines.join("\n")
 }
 
 /// Build the post-`/clear` seed events (the `/clear` command notice, optional active-plan
@@ -906,9 +1036,9 @@ impl Chamber {
                     );
                 } else {
                     let msg = format!(
-                        "@orchestrator /grill-me /brainstorming Topic: {trimmed}\n\nInitiate interactive requirement alignment interview for `{trimmed}`. Ask 2-4 clarifying questions covering invariants, trade-offs, and non-obvious constraints before synthesizing specification."
+                        "@orchestrator /grill-me Topic: {trimmed}\n\nInitiate interactive requirement alignment interview for `{trimmed}`. Ask 2-4 clarifying questions covering invariants, trade-offs, and non-obvious constraints before synthesizing specification."
                     );
-                    self.post_chat_message(Actor::Human, msg, cx);
+                    self.post_skill_command_message("grill-me", msg, cx);
                 }
                 true
             }
@@ -1287,7 +1417,7 @@ impl Chamber {
                 ) =>
             {
                 let skill_id = match cmd {
-                    "team-brainstorm" | "brainstorm" => "brainstorming",
+                    "brainstorm" => "brainstorming",
                     "team-debate" | "debate" => "debate",
                     "security" => "security-review",
                     "arch" => "architecture-audit",
@@ -1316,19 +1446,10 @@ impl Chamber {
                     let (named, task) = crate::text::split_target(args);
                     (named.unwrap_or(hadron_gluon::router::ORCHESTRATOR_ALIAS), task)
                 };
-                match crate::text::skill_command_body(&trigger, target, task) {
-                    // The human's own words, carrying the trigger the engine matches.
-                    Some(body) => self.post_chat_message(Actor::Human, body, cx),
-                    // No task: there is nothing of the human's to post, and posting
-                    // a sentence composed here would put it under their name AND be
-                    // the task every mentioned seat is dispatched on. Say so from
-                    // `Actor::Gluon` instead, which wakes nobody.
-                    None => self.post_chat_message(
-                        Actor::Gluon,
-                        crate::text::skill_command_needs_a_task(cmd),
-                        cx,
-                    ),
-                }
+                // The human's own words after the skill's trigger, with the skill id
+                // stamped as data so the engine selects it deterministically.
+                let body = crate::text::skill_command_body(&trigger, target, task);
+                self.post_skill_command_message(skill_id, body, cx);
                 true
             }
             // Renders the nucleus file verbatim rather than a table built here.
@@ -2050,6 +2171,28 @@ impl Chamber {
             "stats" => {
                 self.chat_tab = ChatTab::Stats;
                 cx.notify();
+                true
+            }
+            "eval" => {
+                let events = self.events.clone();
+                let field_path = self.path.clone();
+                let resolved_team = resolve_team(&self.team, &self.global);
+                let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+                self.spawn_background_command_notice(
+                    move || {
+                        let skills = resolve_skill_corpus_for_field(&field_path);
+                        let roster = roster_cards_from_team(&resolved_team);
+                        let report =
+                            hadron_gluon::eval::evaluate_field_events(&events, &roster, &skills);
+                        let dream = hadron_lattice::dream::load_dream_summary(
+                            &repo_root.join(".hadron").join("nucleus"),
+                        )
+                        .ok()
+                        .flatten();
+                        format_eval_command_summary(&report, dream.as_ref())
+                    },
+                    cx,
+                );
                 true
             }
             "team" => {
@@ -3249,7 +3392,7 @@ impl Chamber {
                         .get(ix)
                         .map(|branch| branch.name.clone())
                     {
-                        self.select_branch(name);
+                        self.select_branch(name, cx);
                         cx.notify();
                     }
                 }
@@ -3258,7 +3401,7 @@ impl Chamber {
                 if let Some(ix) = self.git_cursor_worktree {
                     if let Some(wt) = self.git_worktrees.as_ref().and_then(|w| w.get(ix)) {
                         if let Some(name) = Self::worktree_selects_branch(wt) {
-                            self.select_branch(name);
+                            self.select_branch(name, cx);
                             cx.notify();
                         }
                     }
@@ -3269,7 +3412,7 @@ impl Chamber {
                     if let Some(row) = self.git_graph_rows.get(ix) {
                         if let Some(hash) = &row.hash {
                             let full_hash = row.full_hash.clone().unwrap_or_else(|| hash.clone());
-                            self.select_commit(full_hash);
+                            self.select_commit(full_hash, cx);
                             cx.notify();
                         }
                     }
@@ -5184,6 +5327,7 @@ mod tests {
             legacy_used_tokens: None,
             turn: None,
             severity: None,
+            receipt: None,
         }
     }
 
@@ -5461,6 +5605,85 @@ mod tests {
         assert_eq!(seats[0].id.as_str(), "cli-gemini");
         assert_eq!(seats[0].flavor, hadron_lattice::Flavor::Orchestrator);
         assert_eq!(seats[0].secret_env, vec!["GEMINI_API_KEY".to_string()]);
+    }
+
+    #[test]
+    fn format_eval_command_summary_is_non_waking_and_includes_metrics_and_dream() {
+        let mut skill_histogram = std::collections::BTreeMap::new();
+        skill_histogram.insert("executing-plans".to_string(), 4);
+        let report = hadron_gluon::eval::TrajectoryEvalReport {
+            schema_version: hadron_gluon::eval::EVAL_SCHEMA_VERSION,
+            total_events: 42,
+            total_turns: 9,
+            human_messages: 3,
+            broadcast_count: 1,
+            double_wake_incidents: vec![hadron_gluon::eval::DoubleWakeIncident {
+                actor: QuarkId::new("acp-agy"),
+                root_event_id: hadron_lattice::Event::new(
+                    Actor::Human,
+                    None,
+                    Kind::Message { body: "hi".into() },
+                )
+                .id,
+                reason: "woken twice".into(),
+                wake_event_ids: vec![],
+            }],
+            skill_histogram,
+            turns_without_skill: 2,
+            skill_misfires: vec![],
+            legacy_misfires_prevented: 2,
+            spend: hadron_gluon::eval::SpendTotals::default(),
+            cache_hit_ratio: Some(0.75),
+            gate: hadron_gluon::eval::GateSummary {
+                passed: 3,
+                blocked: 1,
+                pass_rate: Some(0.75),
+            },
+        };
+
+        let without_dream = format_eval_command_summary(&report, None);
+        assert!(!without_dream.trim_start().starts_with('@'));
+        assert!(without_dream.contains("9 turn(s) · 42 event(s)"));
+        assert!(without_dream.contains("1 double-wake(s) · 0 skill misfire(s) · 2 legacy misfire(s) prevented"));
+        assert!(without_dream.contains("3/4 passed (75.0%) · cache hit ratio 75.0%"));
+        assert!(without_dream.contains("`executing-plans` (4)"));
+        assert!(without_dream.contains("no persisted summary yet"));
+
+        let dream = hadron_lattice::dream::DreamSummary {
+            schema_version: hadron_lattice::dream::DREAM_SUMMARY_SCHEMA_VERSION,
+            notes_scanned: 18,
+            notes_cleaned: 1,
+            stale_worktrees_found: 2,
+            orphan_notes: vec!["old-note".into()],
+            dead_index_links: vec!["missing-note".into()],
+            duplicate_index_slugs: vec![],
+            cold_notes: vec![],
+            timestamp: 1_700_000_000,
+        };
+        let with_dream = format_eval_command_summary(&report, Some(&dream));
+        assert!(!with_dream.trim_start().starts_with('@'));
+        assert!(with_dream.contains("18 notes scanned · 1 dead link(s) · 0 duplicate slug(s) · 2 stale worktree(s) · 1 orphan(s)"));
+    }
+
+    #[test]
+    fn roster_cards_from_team_preserves_flavor_and_deny_skills() {
+        let mut team = Team::default();
+        let mut seat = Seat::cli(
+            QuarkId::new("cli-agy"),
+            "antigravity",
+            "gemini-4-hydrogen-high",
+            hadron_lattice::Flavor::Orchestrator,
+        );
+        seat.display_name = Some("Agy".to_string());
+        seat.deny_skills = vec!["release".to_string()];
+        team.quarks.push(seat);
+
+        let cards = roster_cards_from_team(&team);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].id.as_str(), "cli-agy");
+        assert_eq!(cards[0].display_name.as_deref(), Some("Agy"));
+        assert_eq!(cards[0].flavor, hadron_lattice::Flavor::Orchestrator);
+        assert_eq!(cards[0].deny_skills, vec!["release".to_string()]);
     }
 }
 

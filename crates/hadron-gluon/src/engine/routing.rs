@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use hadron_lattice::term::{self, Source};
 use hadron_lattice::{
     Actor, EnergyState, Event, Flavor, Kind, Projection, QuarkId,
 };
@@ -15,6 +14,25 @@ use super::nucleus::{
     bounded_window, build_invariants_for_task, filter_nucleus_digest_for_task, nucleus_index_path,
     nucleus_notes_dir, read_nucleus_index_with_fallback, FIELD_WINDOW_BUDGET_BYTES,
 };
+
+/// Owned result of [`super::Engine::turn_facts`]; borrow it as a
+/// [`skills::TurnPosture`] with [`TurnFacts::posture`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct TurnFacts {
+    pub(super) from_human_directly: bool,
+    pub(super) explicit_skill: Option<String>,
+    pub(super) broadcast_fan_in: bool,
+}
+
+impl TurnFacts {
+    pub(super) fn posture(&self) -> skills::TurnPosture<'_> {
+        skills::TurnPosture {
+            from_human_directly: self.from_human_directly,
+            explicit_skill: self.explicit_skill.as_deref(),
+            broadcast_fan_in: self.broadcast_fan_in,
+        }
+    }
+}
 
 impl super::Engine {
     /// Whether `id` holds the orchestrator seat — the SSOT this module uses
@@ -123,17 +141,45 @@ impl super::Engine {
                 if !seen.insert(addressee.clone()) {
                     continue;
                 }
-                if !Self::has_answered(&events[idx + 1..], &addressee, msg_id) {
+                if !Self::has_answered(&events[idx + 1..], &addressee, msg_id)
+                    && !self.answered_broadcast_via_fan_in(events, idx, &addressee)
+                    && !Self::answered_via_coalesced_assign(events, idx, &addressee)
+                {
                     // Mentions decide WHO; the human's latest mention-less message
                     // decides WHAT — but it is APPENDED, never substituted. Only a
                     // human naming message is extended at all: a quark→quark
                     // delegation carries instructions the human's last line knows
                     // nothing about.
-                    let task = match (&e.from, latest_human) {
-                        (Actor::Human, Some((newest_idx, newest_body))) if newest_idx > idx => {
-                            format!("{body}\n\n{newest_body}")
+                    //
+                    // For the orchestrator, coalesce ALL unanswered `to: None` human
+                    // messages addressed to it in chronological order so rapid-fire
+                    // follow-ups (with or without `@mention`) are never dropped.
+                    let task = if e.from == Actor::Human && self.is_orchestrator(&addressee) {
+                        let pending_human = self.unanswered_human_messages_for(events, &addressee);
+                        if pending_human.len() > 1 {
+                            pending_human
+                                .into_iter()
+                                .filter_map(|(_, ev)| match &ev.kind {
+                                    Kind::Message { body } => Some(body.as_str()),
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n\n---\n\n")
+                        } else {
+                            match latest_human {
+                                Some((newest_idx, newest_body)) if newest_idx > idx => {
+                                    format!("{body}\n\n{newest_body}")
+                                }
+                                _ => body.clone(),
+                            }
                         }
-                        _ => body.clone(),
+                    } else {
+                        match (&e.from, latest_human) {
+                            (Actor::Human, Some((newest_idx, newest_body))) if newest_idx > idx => {
+                                format!("{body}\n\n{newest_body}")
+                            }
+                            _ => body.clone(),
+                        }
                     };
                     out.push((addressee, HumanTask { task }));
                 }
@@ -206,6 +252,131 @@ impl super::Engine {
         crate::router::has_answered(after, addressee, msg_id)
     }
 
+    /// True when the `to: None` message at `events[idx]` was already absorbed into a
+    /// coalesced `Kind::Assign` dispatch for `addressee` (`Assign` appended after
+    /// `events[idx]`) that `addressee` subsequently completed.
+    fn answered_via_coalesced_assign(events: &[Event], idx: usize, addressee: &QuarkId) -> bool {
+        let after = &events[idx + 1..];
+        after.iter().enumerate().any(|(a_idx, assign)| {
+            assign.from == Actor::Gluon
+                && assign.to.as_ref() == Some(addressee)
+                && matches!(assign.kind, Kind::Assign { .. })
+                && assign.answers.is_some_and(|asgn| {
+                    crate::router::has_answered(&after[a_idx + 1..], addressee, asgn)
+                })
+        })
+    }
+
+    /// Unanswered unaddressed (`to: None`) human `Message` events routed to `target`,
+    /// returned in chronological `(event_index, &Event)` order.
+    ///
+    /// Excludes `@team` broadcasts that already have worker fan-in replies in `events`
+    /// so merging human follow-ups with queued worker replies does not inject the parent
+    /// broadcast back as a direct human prompt (which would mask `broadcast_fan_in`).
+    fn unanswered_human_messages_for<'a>(
+        &self,
+        events: &'a [Event],
+        target: &QuarkId,
+    ) -> Vec<(usize, &'a Event)> {
+        let is_orch = self.is_orchestrator(target);
+        events
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, e)| {
+                let Kind::Message { body } = &e.kind else {
+                    return None;
+                };
+                if e.from != Actor::Human || e.to.is_some() {
+                    return None;
+                }
+                if !self.human_addressees(body).contains(target) {
+                    return None;
+                }
+                if Self::has_answered(&events[idx + 1..], target, e.id)
+                    || self.answered_broadcast_via_fan_in(events, idx, target)
+                    || Self::answered_via_coalesced_assign(events, idx, target)
+                {
+                    return None;
+                }
+                if is_orch
+                    && crate::router::is_broadcast_turn(body)
+                    && events[idx + 1..].iter().any(|r| {
+                        r.answers == Some(e.id)
+                            && matches!(r.kind, Kind::Message { .. })
+                            && matches!(&r.from, Actor::Quark(s) if s != target)
+                    })
+                {
+                    return None;
+                }
+                Some((idx, e))
+            })
+            .collect()
+    }
+
+    /// Has the orchestrator `addressee` already answered the human `@team` broadcast at
+    /// `events[idx]` by synthesizing the workers' replies to it?
+    ///
+    /// Workers report with `to: Some(orchestrator)`, so the orchestrator is woken on those
+    /// replies (`next_pending`) and its reply `answers` a worker's report — never the
+    /// broadcast itself. Read by [`Self::has_answered`] alone, the broadcast then stayed
+    /// unserved for the orchestrator and woke it a second time on the original message
+    /// once the fan-in turn finished. A reply by the orchestrator to any worker message
+    /// that itself answers this broadcast is an answer to the broadcast.
+    fn answered_broadcast_via_fan_in(&self, events: &[Event], idx: usize, addressee: &QuarkId) -> bool {
+        let broadcast = &events[idx];
+        let Kind::Message { body } = &broadcast.kind else { return false };
+        if broadcast.from != Actor::Human
+            || !self.is_orchestrator(addressee)
+            || !crate::router::is_broadcast_turn(body)
+        {
+            return false;
+        }
+        let me = Actor::Quark(addressee.clone());
+        let after = &events[idx + 1..];
+        let worker_replies: HashSet<ulid::Ulid> = after
+            .iter()
+            .filter(|r| {
+                r.answers == Some(broadcast.id)
+                    && matches!(r.kind, Kind::Message { .. })
+                    && matches!(r.from, Actor::Quark(_))
+                    && r.from != me
+            })
+            .map(|r| r.id)
+            .collect();
+        !worker_replies.is_empty()
+            && after.iter().any(|o| {
+                o.from == me
+                    && matches!(o.kind, Kind::Message { .. })
+                    && o.answers.is_some_and(|a| worker_replies.contains(&a))
+            })
+    }
+
+    /// The facts about `target`'s turn, read off the field, that decide which skill it
+    /// may run (see [`skills::TurnPosture`]). Shared by the projection and the dispatch
+    /// gate in `run.rs`, so the skill a quark is shown and the skill its mode/deny
+    /// checks are run against can never be two different answers.
+    pub(super) fn turn_facts(&self, events: &[Event], target: &QuarkId, driver: Option<&Driver>) -> TurnFacts {
+        let driving = driver.and_then(|d| events.iter().find(|e| e.id == d.assignment));
+        let from_human_directly = driving.is_some_and(|e| e.from == Actor::Human);
+        // A worker's reply to a human `@team` broadcast, driving the orchestrator.
+        let parent_broadcast = driving
+            .filter(|_| self.is_orchestrator(target))
+            .filter(|e| matches!(e.from, Actor::Quark(_)))
+            .and_then(|e| e.answers)
+            .and_then(|p| events.iter().find(|e| e.id == p))
+            .filter(|p| {
+                p.from == Actor::Human
+                    && matches!(&p.kind, Kind::Message { body } if crate::router::is_broadcast_turn(body))
+            });
+        TurnFacts {
+            from_human_directly,
+            explicit_skill: driving
+                .and_then(|e| e.skill.clone())
+                .or_else(|| parent_broadcast.and_then(|p| p.skill.clone())),
+            broadcast_fan_in: parent_broadcast.is_some(),
+        }
+    }
+
     /// Whether a genuinely new `Message` addressed to or mentioning `target` has
     /// landed in `events[since_len..]` — Task 4's answer to "is this in-flight turn
     /// still just running, or does something new want this seat's attention?"
@@ -267,6 +438,36 @@ impl super::Engine {
         })
     }
 
+    /// True when a worker `Message` asking a question or escalating for a decision
+    /// (with no landed/committed files) arrived for `target` after `since_len`.
+    /// Prevents worker escalations from starving behind slow sibling workers in `defer_interrupt`.
+    pub(super) fn worker_escalation_arrived_since(
+        &self,
+        events: &[Event],
+        target: &QuarkId,
+        since_len: usize,
+    ) -> bool {
+        if !self.is_orchestrator(target) {
+            return false;
+        }
+        let preons = self.loaded_preons();
+        events.get(since_len..).unwrap_or_default().iter().any(|e| {
+            if !super::run::is_worker_escalation_or_question(e, target) {
+                return false;
+            }
+            if let Some(to) = &e.to {
+                return to == target;
+            }
+            if let Kind::Message { body } = &e.kind {
+                if let Actor::Quark(sender) = &e.from {
+                    return parse_all_addressees(body, &self.roster, Some(sender), &preons)
+                        .contains(target);
+                }
+            }
+            false
+        })
+    }
+
     /// Everyone the field is currently waiting on, in dispatch order: the explicit
     /// addressee / hand-off first (`next_pending`), then every unserved addressee of
     /// the latest unaddressed human message. The `String` is the `fallback_task` —
@@ -313,12 +514,96 @@ impl super::Engine {
     /// The resolution order is the one `projection_for` has always used, now with
     /// the driving event's identity kept instead of thrown away. `None` = no
     /// task-bearing driver at all.
+    fn undispatched_addressed_messages(
+        events: &[Event],
+        target: &QuarkId,
+        unanswered_triggers: &[(usize, &Event)],
+    ) -> Vec<(usize, String)> {
+        unanswered_triggers
+            .iter()
+            .filter_map(|&(idx, e)| match &e.kind {
+                Kind::Message { body } => {
+                    let already_dispatched = events.iter().any(|a| {
+                        a.to.as_ref() == Some(target)
+                            && matches!(a.kind, Kind::Assign { .. })
+                            && a.answers == Some(e.id)
+                    });
+                    (!already_dispatched).then(|| {
+                        (
+                            idx,
+                            crate::adapter::prompt::append_structured_receipt(
+                                body,
+                                e.receipt.as_deref(),
+                            )
+                            .into_owned(),
+                        )
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn inherited_invariants(events: &[Event], target: &QuarkId) -> Vec<String> {
+        events
+            .iter()
+            .rev()
+            .find_map(|e| match (&e.to, &e.kind) {
+                (Some(to), Kind::Assign { invariants, .. }) if to == target => {
+                    Some(invariants.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
     pub(super) fn driver_for(
         &self,
         events: &[Event],
         target: &QuarkId,
         fallback_task: Option<&str>,
     ) -> Option<Driver> {
+        let is_orch = self.is_orchestrator(target);
+        let unanswered_triggers: Vec<(usize, &Event)> = events
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, e)| {
+                (e.to.as_ref() == Some(target)
+                    && matches!(e.kind, Kind::Assign { .. } | Kind::Message { .. })
+                    && !crate::router::is_request_answered(&events[idx + 1..], e, target))
+                .then_some((idx, e))
+            })
+            .collect();
+
+        if is_orch {
+            let unanswered_human = self.unanswered_human_messages_for(events, target);
+            if !unanswered_human.is_empty() {
+                let undispatched_addressed =
+                    Self::undispatched_addressed_messages(events, target, &unanswered_triggers);
+
+                if !undispatched_addressed.is_empty()
+                    || unanswered_human.len() > 1
+                    || fallback_task.is_none()
+                {
+                    let mut merged: Vec<(usize, String)> = undispatched_addressed;
+                    for &(idx, ev) in &unanswered_human {
+                        if let Kind::Message { body } = &ev.kind {
+                            merged.push((idx, body.clone()));
+                        }
+                    }
+                    merged.sort_by_key(|(idx, _)| *idx);
+                    let task = merged
+                        .into_iter()
+                        .map(|(_, text)| text)
+                        .collect::<Vec<_>>()
+                        .join("\n\n---\n\n");
+                    let invariants = Self::inherited_invariants(events, target);
+                    let assignment = unanswered_human.last().expect("non-empty").1.id;
+                    return Some(Driver { assignment, task, invariants });
+                }
+            }
+        }
+
         // 1. An unaddressed human message (single- or multi-mention, or default
         //    routing): the task is that message itself — there is no `to == target`
         //    event to recover it from.
@@ -355,17 +640,16 @@ impl super::Engine {
         //    event was paused by `Status{Waiting}`). Skip non-task events like a
         //    PermissionGrant — otherwise a resumed quark would get an empty task, and
         //    a branch named for the grant rather than the assignment.
-        let unanswered_triggers: Vec<&Event> = events
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, e)| {
-                (e.to.as_ref() == Some(target)
-                    && matches!(e.kind, Kind::Assign { .. } | Kind::Message { .. })
-                    && !crate::router::is_request_answered(&events[idx + 1..], e, target))
-                .then_some(e)
-            })
-            .collect();
-        let unanswered_trigger = unanswered_triggers.last().copied();
+        let unanswered_trigger = if is_orch {
+            unanswered_triggers
+                .iter()
+                .rev()
+                .find(|(_, e)| e.from == Actor::Human)
+                .or_else(|| unanswered_triggers.last())
+                .map(|(_, e)| *e)
+        } else {
+            unanswered_triggers.last().map(|(_, e)| *e)
+        };
         let latest_trigger = events.iter().rev().find(|e| {
             e.to.as_ref() == Some(target)
                 && matches!(e.kind, Kind::Assign { .. } | Kind::Message { .. })
@@ -379,40 +663,20 @@ impl super::Engine {
                     invariants: invariants.clone(),
                 },
                 Kind::Message { body } => {
-                    // A follow-up message inherits the invariants of the most recent
-                    // Assign to this quark.
-                    let invariants = events
-                        .iter()
-                        .rev()
-                        .find_map(|e| match (&e.to, &e.kind) {
-                            (Some(to), Kind::Assign { invariants, .. }) if to == target => {
-                                Some(invariants.clone())
-                            }
-                            _ => None,
-                        })
-                        .unwrap_or_default();
-                    // Coalesce multiple unanswered `Kind::Message` events that have not
-                    // yet been dispatched (i.e. have no `Kind::Assign` dispatch record
-                    // in `events`), such as a worker's completion report followed
-                    // immediately by a Gluon debugging-pass `/learn` nudge.
-                    let undispatched_messages: Vec<&str> = unanswered_triggers
-                        .iter()
-                        .filter_map(|e| match &e.kind {
-                            Kind::Message { body } => {
-                                let already_dispatched = events.iter().any(|a| {
-                                    a.to.as_ref() == Some(target)
-                                        && matches!(a.kind, Kind::Assign { .. })
-                                        && a.answers == Some(e.id)
-                                });
-                                (!already_dispatched).then_some(body.as_str())
-                            }
-                            _ => None,
-                        })
-                        .collect();
+                    let invariants = Self::inherited_invariants(events, target);
+                    let undispatched_messages: Vec<String> =
+                        Self::undispatched_addressed_messages(events, target, &unanswered_triggers)
+                            .into_iter()
+                            .map(|(_, text)| text)
+                            .collect();
                     let task = if undispatched_messages.len() > 1 {
                         undispatched_messages.join("\n\n---\n\n")
                     } else {
-                        body.clone()
+                        crate::adapter::prompt::append_structured_receipt(
+                            body,
+                            trigger.receipt.as_deref(),
+                        )
+                        .into_owned()
                     };
                     Driver { assignment, task, invariants }
                 }
@@ -494,11 +758,8 @@ impl super::Engine {
         let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let workspace_root = workspace_root_of(&self.field_path, &base);
 
-        let from_human_directly = driver.is_some_and(|d| {
-            events
-                .iter()
-                .any(|e| e.id == d.assignment && e.from == Actor::Human)
-        });
+        let turn_facts = self.turn_facts(events, target, driver);
+        let from_human_directly = turn_facts.from_human_directly;
         let slim_turn = (from_human_directly
             && hadron_lattice::is_conversational_human_turn(&task_desc))
             || crate::router::is_broadcast_turn(&task_desc);
@@ -550,16 +811,18 @@ impl super::Engine {
             .into_iter()
             .filter(|s| !card_deny_skills.iter().any(|d| d.eq_ignore_ascii_case(&s.id)))
             .collect();
-        invariants_text.push_str(&skills::index(&allowed_skills));
+        if !slim_turn {
+            invariants_text.push_str(&skills::index(&allowed_skills));
+        }
 
         let mut active_skill = None;
-        if let Some(m) = skills::select_for_turn(
+        if let Some(m) = skills::select_for_turn_with_explicit(
             &task_desc,
             target,
             &self.roster,
             &allowed_skills,
             named_specifically,
-            from_human_directly,
+            turn_facts.posture(),
         ) {
             let peers = self
                 .roster
@@ -633,12 +896,21 @@ impl super::Engine {
         for c in &self.roster {
             if c.id != *target {
                 if let Some(mut act) = hadron_lattice::live::read(&live_dir, &c.id, now) {
-                    if let Some(files) = sibling_touched.get(c.id.as_str()) {
-                        if !files.is_empty() {
-                            act.detail = format!("{} [touching: {}]", act.detail, files.join(", "));
-                        }
+                    let is_setup_placeholder = act.detail == "building context…"
+                        || act.detail == "provisioning worktree…";
+                    let touched = sibling_touched
+                        .get(c.id.as_str())
+                        .filter(|files| !files.is_empty());
+                    if let Some(files) = touched {
+                        act.detail = if is_setup_placeholder {
+                            format!("touching: {}", files.join(", "))
+                        } else {
+                            format!("{} [touching: {}]", act.detail, files.join(", "))
+                        };
+                        live_activities.push(act);
+                    } else if !is_setup_placeholder {
+                        live_activities.push(act);
                     }
-                    live_activities.push(act);
                 } else if let Some(files) = sibling_touched.get(c.id.as_str()) {
                     if !files.is_empty() {
                         live_activities.push(hadron_lattice::live::Activity::new(
@@ -664,8 +936,8 @@ impl super::Engine {
                         }
                         Ok(None) => None,
                         Err(e) => {
-                            term::warn(
-                                Source::Gluon,
+                            super::merge::warn_state_io_failure_sync(
+                                &self.field_path,
                                 &format!("loading cached gate baseline failed (non-fatal): {e}"),
                             );
                             None
@@ -683,9 +955,12 @@ impl super::Engine {
                 }
                 Ok(None) => None,
                 Err(e) => {
-                    term::warn(
-                        Source::Gluon,
-                        &format!("loading last turn outcome for {} failed (non-fatal): {e}", target.as_str()),
+                    super::merge::warn_state_io_failure_sync(
+                        &self.field_path,
+                        &format!(
+                            "loading last turn outcome for {} failed (non-fatal): {e}",
+                            target.as_str()
+                        ),
                     );
                     None
                 }
@@ -699,9 +974,12 @@ impl super::Engine {
                 }
                 Ok(None) => None,
                 Err(e) => {
-                    term::warn(
-                        Source::Gluon,
-                        &format!("taking rotation handoff for {} failed (non-fatal): {e}", target.as_str()),
+                    super::merge::warn_state_io_failure_sync(
+                        &self.field_path,
+                        &format!(
+                            "taking rotation handoff for {} failed (non-fatal): {e}",
+                            target.as_str()
+                        ),
                     );
                     None
                 }

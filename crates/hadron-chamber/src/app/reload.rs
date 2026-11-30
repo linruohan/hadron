@@ -1,11 +1,19 @@
 use std::path::Path;
 use super::*;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct ScheduleSnapshot {
+    pub(super) registry: hadron_lattice::ScheduleRegistry,
+    pub(super) due_statuses: std::collections::HashMap<String, hadron_lattice::DueStatus>,
+    pub(super) overdue_jobs: Vec<(String, String, String, String)>,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct WorkspaceScan {
     pub(super) files: Vec<(String, bool)>,
     pub(super) git_ready: bool,
-    pub(super) overdue_schedule_jobs: Vec<(String, String, String, String)>,
+    pub(super) schedule_snapshot: ScheduleSnapshot,
+    pub(super) artifacts: Vec<hadron_lattice::artifacts::ArtifactMeta>,
     pub(super) git_statuses: std::collections::HashMap<String, crate::vcs::GitStatus>,
     pub(super) working_diff: Option<Vec<crate::vcs::FileDiff>>,
     pub(super) git_branch_fingerprint: Option<String>,
@@ -21,6 +29,7 @@ pub(super) struct WorkspaceScan {
     pub(super) plan_landed_commits: std::collections::HashSet<String>,
     pub(super) nucleus_docs: (Option<String>, Option<String>, Option<String>),
     pub(super) nucleus_fingerprint: u64,
+    pub(super) dream_summary: Option<hadron_lattice::dream::DreamSummary>,
 }
 
 /// Resolve which commit hashes referenced by an active plan have landed in `main`.
@@ -42,35 +51,50 @@ pub(super) fn collect_plan_landed_commits(
         .collect()
 }
 
-pub(super) fn gather_overdue_schedule_jobs(
-    repo_root: &std::path::Path,
-) -> Vec<(String, String, String, String)> {
-    if !repo_root
-        .join(".hadron")
-        .join("schedules")
-        .join("schedules.json")
-        .is_file()
-    {
-        return Vec::new();
+pub(super) fn gather_dream_summary(
+    repo_root: &Path,
+) -> Option<hadron_lattice::dream::DreamSummary> {
+    let nucleus_dir = repo_root.join(".hadron").join("nucleus");
+    hadron_lattice::dream::load_dream_summary(&nucleus_dir)
+        .ok()
+        .flatten()
+}
+
+pub(super) fn gather_schedule_snapshot(repo_root: &std::path::Path) -> ScheduleSnapshot {
+    if !hadron_lattice::ScheduleRegistry::schedules_file(repo_root).is_file() {
+        return ScheduleSnapshot::default();
     }
     let Ok(reg) = hadron_lattice::ScheduleRegistry::load(repo_root) else {
-        return Vec::new();
+        return ScheduleSnapshot::default();
     };
     let now = chrono::Utc::now();
     let evaluations = reg.evaluate_due_jobs(repo_root, now, 3600);
-    let mut jobs = Vec::new();
+    let mut due_statuses = std::collections::HashMap::with_capacity(evaluations.len());
+    let mut overdue_jobs = Vec::new();
     for (idx, status) in evaluations {
-        if let hadron_lattice::DueStatus::OverdueAsk { due_at } = status {
-            let job = &reg.jobs[idx];
-            jobs.push((
+        let job = &reg.jobs[idx];
+        if let hadron_lattice::DueStatus::OverdueAsk { due_at } = &status {
+            overdue_jobs.push((
                 job.id.clone(),
                 job.name.clone(),
                 job.task_id.clone(),
                 due_at.format("%Y-%m-%d %H:%M").to_string(),
             ));
         }
+        due_statuses.insert(job.id.clone(), status);
     }
-    jobs
+    ScheduleSnapshot {
+        registry: reg,
+        due_statuses,
+        overdue_jobs,
+    }
+}
+
+#[cfg(test)]
+pub(super) fn gather_overdue_schedule_jobs(
+    repo_root: &std::path::Path,
+) -> Vec<(String, String, String, String)> {
+    gather_schedule_snapshot(repo_root).overdue_jobs
 }
 
 impl WorkspaceScan {
@@ -93,7 +117,8 @@ impl WorkspaceScan {
         } else {
             crate::vcs::is_git_repo(repo_root) && crate::vcs::has_commits(repo_root)
         };
-        let overdue_schedule_jobs = gather_overdue_schedule_jobs(repo_root);
+        let schedule_snapshot = gather_schedule_snapshot(repo_root);
+        let artifacts = hadron_lattice::artifacts::list_artifacts(repo_root).unwrap_or_default();
         let git_statuses = crate::vcs::get_git_statuses(repo_root);
         let working_diff = if scan_diff {
             crate::vcs::working_diff(repo_root)
@@ -164,10 +189,12 @@ impl WorkspaceScan {
         );
         let nucleus_fingerprint =
             crate::app::render::visualizer::compute_nucleus_graph_fingerprint(repo_root);
+        let dream_summary = gather_dream_summary(repo_root);
         Some(Self {
             files,
             git_ready,
-            overdue_schedule_jobs,
+            schedule_snapshot,
+            artifacts,
             git_statuses,
             working_diff,
             git_branch_fingerprint,
@@ -183,6 +210,7 @@ impl WorkspaceScan {
             plan_landed_commits,
             nucleus_docs,
             nucleus_fingerprint,
+            dream_summary,
         })
     }
 }
@@ -626,22 +654,109 @@ impl super::Chamber {
             self.cached_active_plan_content = None;
         }
 
-        if !is_wsl {
-            for i in 0..self.view.tasks.len() {
-                let body = self.view.tasks[i].body.clone();
-                if let Some(named) = hadron_gluon::skills::research_ref(&body) {
-                    if let Some(content) = crate::sys::read_workspace_file(&repo, &named) {
-                        if let Some(title) = hadron_lattice::nucleus::parse_research_title(&content) {
-                            crate::model::tasks::retitle_from_research(
-                                &mut self.view.tasks,
-                                &named,
-                                &title,
-                            );
-                        }
+        let _ = is_wsl;
+        for i in 0..self.view.tasks.len() {
+            let body = self.view.tasks[i].body.clone();
+            if let Some(named) = hadron_gluon::skills::research_ref(&body) {
+                match self.cached_research_titles.get(&named) {
+                    Some(Some(title)) => {
+                        let title = title.clone();
+                        crate::model::tasks::retitle_from_research(
+                            &mut self.view.tasks,
+                            &named,
+                            &title,
+                        );
+                    }
+                    Some(None) => {}
+                    None => {
+                        self.pending_research_title_paths.insert(named);
                     }
                 }
             }
         }
+    }
+
+    /// Load any uncached research document titles referenced by tasks off the UI thread.
+    pub(super) fn fetch_missing_research_titles(&mut self, cx: &mut Context<Self>) {
+        if self.pending_research_title_paths.is_empty() {
+            return;
+        }
+        let missing: Vec<String> = self
+            .pending_research_title_paths
+            .drain()
+            .filter(|p| !self.cached_research_titles.contains_key(p))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        // Mark as in-flight with None so repeated polls do not spawn duplicate reads.
+        for path in &missing {
+            self.cached_research_titles.insert(path.clone(), None);
+        }
+        let repo = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        cx.spawn(async move |this, cx| {
+            let loaded: Vec<(String, Option<String>)> = cx
+                .background_executor()
+                .spawn(async move {
+                    missing
+                        .into_iter()
+                        .map(|named| {
+                            let title = crate::sys::read_workspace_file(&repo, &named)
+                                .and_then(|c| hadron_lattice::nucleus::parse_research_title(&c));
+                            (named, title)
+                        })
+                        .collect()
+                })
+                .await;
+            let _ = this.update(cx, |chamber, cx| {
+                let mut any_titled = false;
+                for (named, title) in loaded {
+                    if title.is_some() {
+                        any_titled = true;
+                    }
+                    chamber.cached_research_titles.insert(named, title);
+                }
+                if any_titled {
+                    chamber.update_active_plan();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Reload the schedule registry and pre-evaluate job due statuses off the UI thread.
+    pub(super) fn refresh_schedules_in_background(&self, cx: &mut Context<Self>) {
+        let root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        cx.spawn(async move |this, cx| {
+            let snap = cx
+                .background_executor()
+                .spawn(async move { gather_schedule_snapshot(&root) })
+                .await;
+            let _ = this.update(cx, |chamber, cx| {
+                chamber.apply_schedule_snapshot(snap);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Apply a background-gathered [`ScheduleSnapshot`] into in-memory Chamber state.
+    pub(super) fn apply_schedule_snapshot(&mut self, snap: ScheduleSnapshot) -> bool {
+        let mut changed = false;
+        if snap.registry != self.cached_schedule_registry {
+            self.cached_schedule_registry = snap.registry;
+            changed = true;
+        }
+        if snap.due_statuses != self.cached_schedule_due_statuses {
+            self.cached_schedule_due_statuses = snap.due_statuses;
+            changed = true;
+        }
+        if snap.overdue_jobs != self.overdue_schedule_jobs {
+            self.overdue_schedule_jobs = snap.overdue_jobs;
+            changed = true;
+        }
+        changed
     }
 
     fn calculate_collapsed_tasks(
@@ -691,6 +806,7 @@ impl super::Chamber {
     pub(super) fn reload_if_changed(
         &mut self,
         poll: FieldPoll,
+        fresh_gate_output_quarks: &[String],
         cx: &mut Context<Self>,
     ) {
         let mut changed = false;
@@ -749,10 +865,16 @@ impl super::Chamber {
                 // message-count change, so `sync_view` degenerates to a zero-delta splice.
                 let local = self.events.clone();
                 self.sync_view(&local);
+                *self.cached_eval_report.borrow_mut() = None;
             }
         } else if team_changed {
             let local = self.events.clone();
             self.sync_view(&local);
+            *self.cached_eval_report.borrow_mut() = None;
+        }
+
+        if !self.pending_research_title_paths.is_empty() {
+            self.fetch_missing_research_titles(cx);
         }
 
         if true {
@@ -809,8 +931,17 @@ impl super::Chamber {
                     changed = true;
                 }
 
-                if scan.overdue_schedule_jobs != self.overdue_schedule_jobs {
-                    self.overdue_schedule_jobs = scan.overdue_schedule_jobs;
+                if self.apply_schedule_snapshot(scan.schedule_snapshot) {
+                    changed = true;
+                }
+
+                if scan.artifacts != self.cached_artifacts {
+                    self.cached_artifacts = scan.artifacts;
+                    changed = true;
+                }
+
+                if scan.dream_summary != self.cached_dream_summary {
+                    self.cached_dream_summary = scan.dream_summary;
                     changed = true;
                 }
 
@@ -857,7 +988,7 @@ impl super::Chamber {
                 }
 
                 if let Some((branch, diff)) = scan.selected_branch_diff {
-                    if self.git_selected_branch.is_some() {
+                    if self.git_selected_branch.is_some() && !self.git_branch_diff_loading {
                         if self.git_selected_branch.as_deref() != Some(branch.as_str()) {
                             self.git_selected_branch = Some(branch);
                             changed = true;
@@ -896,28 +1027,16 @@ impl super::Chamber {
             }
 
             // Gate heartbeats live outside the roster loop above (keyed by branch, not
-            // quark id — `live::gates_dir`), so the Tasks tab needs its own change
-            // detection to repaint when a gate starts, keeps running, or finishes.
-            if poll.gate_activities != self.last_gate_activities {
-                for gate_act in &poll.gate_activities {
-                    let detail = if gate_act.detail.is_empty() {
-                        format!("gating {}", gate_act.quark.as_str())
-                    } else {
-                        gate_act.detail.clone()
-                    };
-                    let prev_same_detail = self.last_gate_activities.iter().any(|prev| {
-                        prev.quark == gate_act.quark
-                            && (if prev.detail.is_empty() {
-                                format!("gating {}", prev.quark.as_str())
-                            } else {
-                                prev.detail.clone()
-                            }) == detail
-                    });
-                    if !prev_same_detail {
-                        self.ingest_gate_output_line(gate_act.quark.as_str(), "stdout", &detail);
-                    }
-                }
-                self.last_gate_activities = poll.gate_activities;
+            // quark id — `live::gates_dir`), so the Tasks and Gate tabs need change
+            // detection and vanished-heartbeat reconciliation to repaint when a gate
+            // starts, keeps running, or finishes (even if an RPC `GateUpdated` push was missed).
+            if super::render::gate_explorer::reconcile_gate_activities(
+                &mut self.gate_streams,
+                &mut self.selected_gate_quark,
+                &mut self.last_gate_activities,
+                poll.gate_activities,
+                fresh_gate_output_quarks,
+            ) {
                 changed = true;
             }
             if poll.latest_prompt_cost != self.last_prompt_cost {
@@ -1023,6 +1142,7 @@ impl super::Chamber {
                 chamber.cached_plan_landed_commits = landed_commits;
                 *chamber.cached_plan_dag.borrow_mut() = None;
                 chamber.update_active_plan();
+                chamber.fetch_missing_research_titles(cx);
                 cx.notify();
             });
         })
@@ -1613,6 +1733,7 @@ mod tests {
                 legacy_used_tokens: None,
                 turn: None,
                 severity: None,
+                receipt: None,
             }
         ];
         let resolved = resolve_active_plan(root, &messages);
@@ -1729,6 +1850,7 @@ mod tests {
             legacy_used_tokens: None,
             turn: None,
             severity: None,
+            receipt: None,
         }];
         let resolved = resolve_active_plan(root, &messages).unwrap();
         assert!(
@@ -1813,6 +1935,7 @@ mod tests {
                 legacy_used_tokens: None,
                 turn: None,
                 severity: None,
+                receipt: None,
             }
         ];
         let resolved = resolve_active_plan(root, &messages);
@@ -1831,6 +1954,7 @@ mod tests {
                 legacy_used_tokens: None,
                 turn: None,
                 severity: None,
+                receipt: None,
             }
         ];
         let resolved_mention = resolve_active_plan(root, &messages_mention);
@@ -1849,6 +1973,7 @@ mod tests {
                 legacy_used_tokens: None,
                 turn: None,
                 severity: None,
+                receipt: None,
             }
         ];
         let resolved_typo = resolve_active_plan(root, &messages_typo);
@@ -1878,6 +2003,44 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let jobs = gather_overdue_schedule_jobs(temp.path());
         assert!(jobs.is_empty());
+    }
+
+    #[test]
+    fn test_gather_schedule_snapshot_pre_evaluates_due_statuses() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+
+        let empty = gather_schedule_snapshot(root);
+        assert!(empty.registry.jobs.is_empty());
+        assert!(empty.due_statuses.is_empty());
+
+        let mut reg = hadron_lattice::ScheduleRegistry::default();
+        let mut job = hadron_lattice::ScheduledJob::new(
+            "hourly-check",
+            "Hourly Check",
+            "hourly-check",
+            "* * * * *",
+        );
+        job.last_run_at = Some(chrono::Utc::now() - chrono::Duration::hours(2));
+        reg.upsert_job(job);
+        reg.save(root).unwrap();
+
+        // Without TASK.md, background snapshot pre-evaluates MissingTask.
+        let snap_missing = gather_schedule_snapshot(root);
+        assert_eq!(snap_missing.registry.jobs.len(), 1);
+        assert!(matches!(
+            snap_missing.due_statuses.get("hourly-check"),
+            Some(hadron_lattice::DueStatus::MissingTask { .. })
+        ));
+
+        // With TASK.md present, background snapshot pre-evaluates OverdueAsk / Due.
+        hadron_lattice::ScheduleRegistry::save_task_markdown(root, "hourly-check", "# Task")
+            .unwrap();
+        let snap_present = gather_schedule_snapshot(root);
+        assert!(!matches!(
+            snap_present.due_statuses.get("hourly-check"),
+            Some(hadron_lattice::DueStatus::MissingTask { .. }) | None
+        ));
     }
 
     #[test]
@@ -1948,5 +2111,28 @@ mod tests {
         q.bump_epoch();
         assert!(!q.is_poll_fresh(Some(0)));
         assert!(q.is_poll_fresh(Some(1)));
+    }
+
+    #[test]
+    fn gather_dream_summary_reads_persisted_summary_off_thread_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        assert_eq!(gather_dream_summary(root), None);
+
+        let nucleus_dir = root.join(".hadron").join("nucleus");
+        std::fs::create_dir_all(&nucleus_dir).unwrap();
+        let summary = hadron_lattice::dream::DreamSummary {
+            schema_version: hadron_lattice::dream::DREAM_SUMMARY_SCHEMA_VERSION,
+            notes_scanned: 14,
+            notes_cleaned: 2,
+            stale_worktrees_found: 1,
+            orphan_notes: vec!["orphan-note".to_string()],
+            dead_index_links: vec!["dead-link".to_string()],
+            duplicate_index_slugs: vec![],
+            cold_notes: vec!["cold-note".to_string()],
+            timestamp: 1_700_000_000,
+        };
+        hadron_lattice::dream::save_dream_summary(&nucleus_dir, &summary).unwrap();
+        assert_eq!(gather_dream_summary(root), Some(summary));
     }
 }
