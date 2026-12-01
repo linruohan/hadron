@@ -423,6 +423,8 @@ pub(super) struct FieldPoll {
     pub(super) gate_activities: Vec<hadron_lattice::live::Activity>,
     pub(super) latest_prompt_cost:
         Option<(String, hadron_lattice::prompt_cost::PromptBreakdown)>,
+    pub(super) active_cooldowns:
+        std::collections::BTreeMap<String, hadron_lattice::quota::CooldownEntry>,
     pub(super) gluon_now_running: bool,
     pub(super) gluon_pid: Option<u32>,
     pub(super) hadron_processes: Option<Vec<hadron_lattice::sys::inspect::ProcessInfo>>,
@@ -511,8 +513,10 @@ impl FieldPoll {
         let prompt_cost_dir = hadron_lattice::prompt_cost::prompt_cost_dir(path);
         let latest_prompt_cost =
             hadron_lattice::prompt_cost::load_latest(&prompt_cost_dir, roster_ids);
+        let quota_dir = hadron_lattice::quota::quota_dir(path);
+        let active_cooldowns = hadron_lattice::quota::active_cooldowns_map(&quota_dir, now);
         let gluon_pid = crate::sys::probe_gluon_pid(path);
-        let gluon_now_running = gluon_pid.is_some() || super::Chamber::probe_gluon_running(path);
+        let gluon_now_running = gluon_pid.is_some() || probe_gluon_running(path);
         let hadron_processes = if scan_processes {
             let mut roots = vec![std::process::id()];
             if let Some(gpid) = gluon_pid {
@@ -541,11 +545,54 @@ impl FieldPoll {
             live_activities,
             gate_activities,
             latest_prompt_cost,
+            active_cooldowns,
             gluon_now_running,
             gluon_pid,
             hadron_processes,
             rpc_endpoint,
         }
+    }
+}
+
+/// Best-effort, read-only background probe of whether `hadron-gluon` currently holds
+/// `gluon.lock` — run inside `FieldPoll::gather` off the GPUI UI thread so `app/render/`
+/// remains purely display-only. Any lock this acquires is released immediately; it never
+/// blocks the daemon.
+fn probe_gluon_running(field_path: &std::path::Path) -> bool {
+    let field_dir = hadron_lattice::hadron_dir_of(field_path);
+    let lock_path = field_dir.join("gluon.lock");
+    if !lock_path.exists() {
+        return false;
+    }
+    if let Ok(content) = std::fs::read_to_string(&lock_path) {
+        if let Some(first_line) = content.lines().next() {
+            if let Ok(pid) = first_line.trim().parse::<u32>() {
+                if hadron_lattice::sys::inspect::is_process_alive_in_dir(pid, &field_dir) {
+                    return true;
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+        else {
+            return false;
+        };
+        let fd = file.as_raw_fd();
+        let acquired = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0;
+        if acquired {
+            unsafe { libc::flock(fd, libc::LOCK_UN) };
+        }
+        !acquired
+    }
+    #[cfg(not(unix))]
+    {
+        false
     }
 }
 
@@ -1041,6 +1088,10 @@ impl super::Chamber {
             }
             if poll.latest_prompt_cost != self.last_prompt_cost {
                 self.last_prompt_cost = poll.latest_prompt_cost;
+                changed = true;
+            }
+            if poll.active_cooldowns != self.active_cooldowns {
+                self.active_cooldowns = poll.active_cooldowns;
                 changed = true;
             }
 
@@ -2134,5 +2185,50 @@ mod tests {
         };
         hadron_lattice::dream::save_dream_summary(&nucleus_dir, &summary).unwrap();
         assert_eq!(gather_dream_summary(root), Some(summary));
+    }
+
+    #[test]
+    fn probe_gluon_running_detects_missing_stale_and_flocked_lock_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let hadron_dir = temp.path().join(".hadron");
+        std::fs::create_dir_all(&hadron_dir).unwrap();
+        let field_path = hadron_dir.join("field.jsonl");
+
+        assert!(
+            !probe_gluon_running(&field_path),
+            "missing gluon.lock must report not running"
+        );
+
+        // Unlocked lock file containing a non-gluon PID (the test runner) must report false.
+        let lock_path = hadron_dir.join("gluon.lock");
+        std::fs::write(&lock_path, format!("{}\n", std::process::id())).unwrap();
+        assert!(
+            !probe_gluon_running(&field_path),
+            "unlocked gluon.lock with non-hadron-gluon PID must report not running"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let lock_file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .unwrap();
+            assert_eq!(
+                unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0,
+                "test should acquire exclusive flock on gluon.lock"
+            );
+            assert!(
+                probe_gluon_running(&field_path),
+                "exclusively flocked gluon.lock must report running"
+            );
+            drop(lock_file);
+            assert!(
+                !probe_gluon_running(&field_path),
+                "releasing flock on gluon.lock must report not running"
+            );
+        }
     }
 }

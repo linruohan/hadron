@@ -234,27 +234,184 @@ impl MergeRunner for CargoMergeRunner {
 /// How many bytes of test output to carry back to the human. The tail, not the
 /// head: a failure's cause is at the end.
 const TAIL_BYTES: usize = 4000;
+const MAX_TAIL_LINE_BYTES: usize = 512;
 
 fn tail(s: &str) -> String {
     tail_str(s, TAIL_BYTES).to_string()
 }
 
-fn tail_str(s: &str, max_bytes: usize) -> &str {
-    let mut start = s.len().saturating_sub(max_bytes);
-    while start < s.len() && !s.is_char_boundary(start) {
-        start += 1;
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    let mut idx = max_bytes.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
     }
+    idx
+}
+
+fn ceil_char_boundary(s: &str, min_bytes: usize) -> usize {
+    let mut idx = min_bytes.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+fn tail_str(s: &str, max_bytes: usize) -> &str {
+    let start = ceil_char_boundary(s, s.len().saturating_sub(max_bytes));
     &s[start..]
 }
 
-fn combine_output_tails(stdout: &str, stderr: &str) -> String {
-    let stdout_budget = if stderr.len() < TAIL_BYTES / 2 {
-        TAIL_BYTES.saturating_sub(stderr.len())
+fn compact_overlong_line(line: &str) -> std::borrow::Cow<'_, str> {
+    if line.len() <= MAX_TAIL_LINE_BYTES {
+        return std::borrow::Cow::Borrowed(line);
+    }
+    let head_end = floor_char_boundary(line, 200);
+    let tail_start = ceil_char_boundary(line, line.len().saturating_sub(120));
+    let omitted = tail_start.saturating_sub(head_end);
+    std::borrow::Cow::Owned(format!(
+        "{} ... [truncated {omitted} bytes] ... {}",
+        &line[..head_end],
+        &line[tail_start..],
+    ))
+}
+
+fn compact_long_lines(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().min(TAIL_BYTES * 2));
+    for (idx, line) in s.lines().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&compact_overlong_line(line));
+    }
+    if s.ends_with('\n') && !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+fn extract_failure_sections(s: &str) -> Vec<String> {
+    let lines: Vec<&str> = s.lines().collect();
+    let mut sections = Vec::new();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+
+        if trimmed.starts_with("---- ") && trimmed.ends_with(" stdout ----") {
+            let mut end = i + 1;
+            while end < lines.len() && end < i + 25 {
+                let next = lines[end].trim();
+                if (next.starts_with("---- ") && next.ends_with(" stdout ----"))
+                    || next == "failures:"
+                    || next.starts_with("test result:")
+                    || next.starts_with("note: run with `RUST_BACKTRACE")
+                {
+                    break;
+                }
+                end += 1;
+            }
+            sections.push(lines[i..end].join("\n"));
+            i = end;
+            continue;
+        }
+
+        if trimmed == "failures:" {
+            let mut end = i + 1;
+            while end < lines.len() && end < i + 40 {
+                let raw_next = lines[end];
+                let next = raw_next.trim();
+                if next.is_empty()
+                    || raw_next.starts_with(' ')
+                    || raw_next.starts_with('\t')
+                    || next.starts_with("test result:")
+                {
+                    end += 1;
+                    if next.starts_with("test result:") {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            sections.push(lines[i..end].join("\n"));
+            i = end;
+            continue;
+        }
+
+        if line.contains("panicked at") {
+            let mut end = i + 1;
+            while end < lines.len() && end < i + 6 {
+                let next = lines[end].trim();
+                if next.is_empty()
+                    || next.starts_with("test ")
+                    || next == "failures:"
+                    || next.starts_with("---- ")
+                    || next.starts_with("note: run with `RUST_BACKTRACE")
+                {
+                    break;
+                }
+                end += 1;
+            }
+            sections.push(lines[i..end].join("\n"));
+            i = end;
+            continue;
+        }
+
+        if line.contains("error[E") || trimmed.starts_with("error:") {
+            let mut end = i + 1;
+            while end < lines.len() && end < i + 12 {
+                let next = lines[end].trim();
+                if next.starts_with("--> ")
+                    || next.starts_with('|')
+                    || next.starts_with(":::")
+                    || next.starts_with("= ")
+                    || next.chars().next().is_some_and(|c| c.is_ascii_digit())
+                        && next.contains('|')
+                {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            sections.push(lines[i..end].join("\n"));
+            i = end;
+            continue;
+        }
+
+        if trimmed.starts_with("Caused by:") {
+            let mut end = i + 1;
+            while end < lines.len() && end < i + 6 {
+                let raw_next = lines[end];
+                if raw_next.starts_with(' ') || raw_next.starts_with('\t') {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            sections.push(lines[i..end].join("\n"));
+            i = end;
+            continue;
+        }
+
+        if trimmed.starts_with("test result: FAILED") {
+            sections.push(line.to_string());
+        }
+
+        i += 1;
+    }
+
+    sections
+}
+
+fn combine_raw_tails(stdout: &str, stderr: &str, max_bytes: usize) -> String {
+    let stdout_budget = if stderr.len() < max_bytes / 2 {
+        max_bytes.saturating_sub(stderr.len())
     } else {
-        TAIL_BYTES / 2
+        max_bytes / 2
     };
     let stdout_tail = tail_str(stdout, stdout_budget);
-    let stderr_budget = TAIL_BYTES.saturating_sub(stdout_tail.len());
+    let stderr_budget = max_bytes.saturating_sub(stdout_tail.len());
     let stderr_tail = tail_str(stderr, stderr_budget);
     let mut text = String::with_capacity(stdout_tail.len() + stderr_tail.len() + 1);
     text.push_str(stdout_tail);
@@ -262,7 +419,59 @@ fn combine_output_tails(stdout: &str, stderr: &str) -> String {
         text.push('\n');
     }
     text.push_str(stderr_tail);
-    tail(&text)
+    tail_str(&text, max_bytes).to_string()
+}
+
+fn combine_output_tails(stdout: &str, stderr: &str) -> String {
+    let stdout_c = compact_long_lines(stdout);
+    let stderr_c = compact_long_lines(stderr);
+
+    let sep_len = usize::from(!stdout_c.is_empty() && !stderr_c.is_empty() && !stdout_c.ends_with('\n'));
+    if stdout_c.len() + stderr_c.len() + sep_len <= TAIL_BYTES {
+        let mut combined = String::with_capacity(stdout_c.len() + stderr_c.len() + sep_len);
+        combined.push_str(&stdout_c);
+        if sep_len > 0 {
+            combined.push('\n');
+        }
+        combined.push_str(&stderr_c);
+        return combined;
+    }
+
+    let mut sections = extract_failure_sections(&stdout_c);
+    sections.extend(extract_failure_sections(&stderr_c));
+
+    if sections.is_empty() {
+        return combine_raw_tails(&stdout_c, &stderr_c, TAIL_BYTES);
+    }
+
+    let mut preserved = String::new();
+    for sec in sections {
+        let sep = if preserved.is_empty() { "" } else { "\n" };
+        if preserved.len() + sep.len() + sec.len() <= TAIL_BYTES {
+            preserved.push_str(sep);
+            preserved.push_str(&sec);
+        } else {
+            let room = TAIL_BYTES.saturating_sub(preserved.len() + sep.len());
+            if room > 32 {
+                preserved.push_str(sep);
+                let cut = floor_char_boundary(&sec, room);
+                preserved.push_str(&sec[..cut]);
+            }
+            break;
+        }
+    }
+
+    let remaining = TAIL_BYTES.saturating_sub(preserved.len());
+    if remaining > 64 {
+        let tail_sep = "\n";
+        let raw_tail = combine_raw_tails(&stdout_c, &stderr_c, remaining - tail_sep.len());
+        if !raw_tail.is_empty() && !preserved.contains(&raw_tail) {
+            preserved.push_str(tail_sep);
+            preserved.push_str(&raw_tail);
+        }
+    }
+
+    tail(&preserved)
 }
 
 /// How long the gate will wait for a project's test suite before cutting it off.
@@ -350,6 +559,174 @@ pub async fn run_tests_within(
     run_tests_within_streaming(wt, program, args, deadline, None).await
 }
 
+fn is_cargo_program(program: &str) -> bool {
+    Path::new(program)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("cargo"))
+}
+
+/// Returns `true` when explicit per-worktree Cargo `-C metadata` cache isolation is enabled.
+pub(crate) fn is_gate_cache_isolation_enabled() -> bool {
+    std::env::var("HADRON_GATE_CACHE_ISOLATION")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Resolve the safe merge-gate semaphore permit count.
+///
+/// When multiple Cargo merge gates share the same `CARGO_TARGET_DIR` without per-worktree
+/// `-C metadata` isolation (`HADRON_GATE_CACHE_ISOLATION=1`), concurrent `cargo test` / `rustdoc`
+/// invocations race over `.rlib` files in `target/debug/deps/`. Serialize those runs to `1` permit
+/// while preserving configured concurrency for isolated or non-Cargo repos.
+pub(crate) fn resolve_gate_concurrency(
+    configured: usize,
+    uses_shared_cargo_target: bool,
+    cache_isolation_enabled: bool,
+) -> usize {
+    let configured = configured.max(1);
+    if uses_shared_cargo_target && !cache_isolation_enabled {
+        1
+    } else {
+        configured
+    }
+}
+
+/// Effective merge-gate concurrency for `repo_root`, accounting for shared Cargo `target/`.
+pub(crate) fn effective_gate_concurrency_for_repo(configured: usize, repo_root: &Path) -> usize {
+    let uses_shared_cargo_target = repo_root.join("Cargo.toml").is_file();
+    resolve_gate_concurrency(
+        configured,
+        uses_shared_cargo_target,
+        is_gate_cache_isolation_enabled(),
+    )
+}
+
+fn should_inject_cache_isolation(program: &str, build_env: &[(String, String)]) -> bool {
+    if !is_cargo_program(program) {
+        return false;
+    }
+    is_gate_cache_isolation_enabled() || !build_env.iter().any(|(k, _)| k == "CARGO_TARGET_DIR")
+}
+
+/// Refresh mtimes of workspace crate entrypoints (`src/lib.rs`, `src/main.rs`,
+/// `build.rs`) and modified `.rs` files in any crate touched relative to `base`.
+///
+/// Prevents Cargo from linking a stale `.rlib` written into the shared `target/`
+/// directory by a sibling worktree without injecting per-worktree `-C metadata`
+/// `RUSTFLAGS` that would rebuild all third-party dependencies. Updating mtimes
+/// leaves `git status` clean.
+fn touch_changed_crate_entrypoints(wt_path: &Path, base: &str) {
+    let mut changed_files = Vec::new();
+    if let Ok(Some(out)) = git_ok(wt_path, &["diff", "--name-only", &format!("{base}...HEAD")]) {
+        changed_files.extend(
+            out.lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        );
+    }
+    if let Ok(Some(out)) = git_ok(wt_path, &["diff", "--name-only", "HEAD"]) {
+        changed_files.extend(
+            out.lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        );
+    }
+    if changed_files.is_empty() {
+        return;
+    }
+
+    let now = std::time::SystemTime::now();
+    let mut crate_roots = std::collections::BTreeSet::new();
+    let mut files_to_touch = std::collections::BTreeSet::new();
+
+    for rel in &changed_files {
+        let abs = wt_path.join(rel);
+        if abs.is_file() && abs.extension().and_then(|e| e.to_str()) == Some("rs") {
+            files_to_touch.insert(abs.clone());
+        }
+        let mut cursor = if abs.is_dir() {
+            Some(abs.as_path())
+        } else {
+            abs.parent()
+        };
+        while let Some(dir) = cursor {
+            if dir.join("Cargo.toml").is_file() {
+                crate_roots.insert(dir.to_path_buf());
+                break;
+            }
+            if dir == wt_path {
+                break;
+            }
+            cursor = dir.parent();
+        }
+    }
+
+    for crate_root in crate_roots {
+        for rel_entry in ["src/lib.rs", "src/main.rs", "build.rs"] {
+            let p = crate_root.join(rel_entry);
+            if p.is_file() {
+                files_to_touch.insert(p);
+            }
+        }
+    }
+
+    for path in files_to_touch {
+        if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
+            let _ = file.set_modified(now);
+        }
+    }
+}
+
+fn configure_gate_test_env(
+    cmd: &mut std::process::Command,
+    wt_path: &Path,
+    program: &str,
+    build_env: Vec<(String, String)>,
+    isolate_cache: bool,
+) {
+    let mut merged_env = build_env;
+    if isolate_cache {
+        let existing_rustflags = merged_env
+            .iter()
+            .find(|(k, _)| k == "RUSTFLAGS")
+            .map(|(_, v)| v.clone());
+        hadron_gatekeeper::cache_guard::inject_cache_isolation_flags(cmd, program, wt_path);
+        if let Some(salt_flags) = cmd
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new("RUSTFLAGS"))
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_string_lossy().into_owned())
+        {
+            let combined = match existing_rustflags {
+                Some(prev) if !prev.trim().is_empty() && !salt_flags.contains(prev.trim()) => {
+                    format!("{} {}", prev.trim(), salt_flags.trim())
+                }
+                _ => salt_flags,
+            };
+            merged_env.retain(|(k, _)| k != "RUSTFLAGS");
+            merged_env.push(("RUSTFLAGS".to_string(), combined));
+        }
+    }
+
+    if let Some((distro, _)) = hadron_lattice::wsl::parse_wsl_unc_path(wt_path) {
+        let mut keys = Vec::with_capacity(merged_env.len());
+        for (k, v) in merged_env {
+            let translated = hadron_lattice::wsl::translate_arg_for_wsl(&distro, &v);
+            cmd.env(&k, translated);
+            keys.push(k);
+        }
+        let wslenv = hadron_lattice::wsl::wslenv_for_keys(keys.iter().map(String::as_str));
+        if !wslenv.is_empty() {
+            cmd.env("WSLENV", wslenv);
+        }
+    } else {
+        cmd.envs(merged_env);
+    }
+}
+
 /// Line-streaming variant of [`run_tests_within`]. Streams stdout and stderr lines
 /// incrementally to `sink` while preserving bounded tail accumulation, process-group
 /// isolation, `kill_on_drop`, `QuarkProbe` timeout dumps, and hard deadline killing.
@@ -367,6 +744,13 @@ pub async fn run_tests_within_streaming(
         (program.to_string(), args.iter().map(|s| s.to_string()).collect())
     };
     let is_wsl = hadron_lattice::wsl::is_wsl_unc_path(&wt.path);
+
+    if is_cargo_program(program) {
+        let base = crate::snapshot::main_repo_root(&wt.path)
+            .map(|r| crate::worktree::default_branch(&r))
+            .unwrap_or_else(|_| "main".to_string());
+        touch_changed_crate_entrypoints(&wt.path, &base);
+    }
 
     let mut cmd = tokio::process::Command::new(&actual_prog);
     cmd.args(&actual_args)
@@ -397,23 +781,8 @@ pub async fn run_tests_within_streaming(
         .find(|(k, _)| k == "HADRON_TEST_LOW_PRIORITY")
         .map(|(_, v)| v != "0" && v != "false")
         .unwrap_or(true);
-    if let Some((distro, _)) = hadron_lattice::wsl::parse_wsl_unc_path(&wt.path) {
-        let mut keys = Vec::with_capacity(build_env.len());
-        for (k, v) in build_env {
-            let translated = hadron_lattice::wsl::translate_arg_for_wsl(&distro, &v);
-            cmd.env(&k, translated);
-            keys.push(k);
-        }
-        let wslenv = hadron_lattice::wsl::wslenv_for_keys(keys.iter().map(String::as_str));
-        if !wslenv.is_empty() {
-            cmd.env("WSLENV", wslenv);
-        }
-    } else {
-        cmd.envs(build_env);
-    }
-
-    // Inject cache metadata isolation flags to prevent foreign rlib collisions
-    hadron_gatekeeper::cache_guard::inject_cache_isolation_flags(cmd.as_std_mut(), program, &wt.path);
+    let isolate_cache = should_inject_cache_isolation(program, &build_env);
+    configure_gate_test_env(cmd.as_std_mut(), &wt.path, program, build_env, isolate_cache);
 
     // Its own process group, so the deadline can kill the whole tree rather than just
     // the launcher. `cargo test` is a launcher: killing it orphans the test binary,
@@ -515,6 +884,49 @@ pub async fn run_tests_within_streaming(
 pub(crate) use hadron_lattice::sys::kill_process_group;
 
 
+/// Shared pre-landing diff audit across all [`MergeStrategy`] paths:
+/// runs [`hadron_gatekeeper::RedTeamAuditor`] (Rule 7) and
+/// [`hadron_gatekeeper::lint_candidate_diff`] (Rules 2 & 3), surfacing
+/// structured, secret-redacted findings on rejection.
+fn audit_pre_land_diff(wt: &Worktree, base: &str) -> Option<Landed> {
+    let diff_bytes = git(&wt.path, &["diff", &format!("{base}...{}", wt.branch)]).ok()?;
+    if diff_bytes.is_empty() {
+        return None;
+    }
+
+    let auditor = hadron_gatekeeper::RedTeamAuditor::new();
+    let report = auditor.audit_diff(&diff_bytes);
+    if let hadron_gatekeeper::AuditVerdict::Rejected {
+        critical_count,
+        high_count,
+    } = report.verdict
+    {
+        return Some(Landed::Conflicted(format!(
+            "Merge gate rejected by RedTeamAuditor: {critical_count} critical, {high_count} high security vulnerability(ies) found.\n\n{}",
+            report.to_markdown().trim()
+        )));
+    }
+
+    let violations = hadron_gatekeeper::lint_candidate_diff(&diff_bytes);
+    if !violations.is_empty() {
+        let details = violations
+            .iter()
+            .map(|v| {
+                format!(
+                    "- Invariant `{}` violated in `{}:{}`: {}",
+                    v.rule_name, v.file_path, v.line_number, v.snippet
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Some(Landed::Conflicted(format!(
+            "Merge gate rejected by InvariantLinter:\n{details}"
+        )));
+    }
+
+    None
+}
+
 /// Land `wt.branch` on `base` in the parent repo.
 ///
 /// **`--ff-only`, never a merge commit.** The gate's whole value is that the
@@ -533,29 +945,8 @@ pub fn land(repo_root: &Path, wt: &Worktree, base: &str) -> anyhow::Result<Lande
         return Ok(Landed::AlreadyLanded);
     }
 
-    // Pre-merge security audit via RedTeamAuditor (Standard Model Rule 7)
-    if let Ok(diff_bytes) = git(&wt.path, &["diff", &format!("{base}...{}", wt.branch)]) {
-        let auditor = hadron_gatekeeper::RedTeamAuditor::new();
-        let report = auditor.audit_diff(&diff_bytes);
-        if let hadron_gatekeeper::AuditVerdict::Rejected { critical_count, high_count } = report.verdict {
-            return Ok(Landed::Conflicted(format!(
-                "Merge gate rejected by RedTeamAuditor: {} critical, {} high security vulnerability(ies) found",
-                critical_count, high_count
-            )));
-        }
-
-        // Pre-merge invariant linting via InvariantLinter (Standard Model Rule 2 & 3)
-        let violations = hadron_gatekeeper::lint_candidate_diff(&diff_bytes);
-        if !violations.is_empty() {
-            let details = violations
-                .iter()
-                .map(|v| format!("- Invariant `{}` violated in `{}`: {}", v.rule_name, v.file_path, v.snippet))
-                .collect::<Vec<_>>()
-                .join("\n");
-            return Ok(Landed::Conflicted(format!(
-                "Merge gate rejected by InvariantLinter:\n{details}"
-            )));
-        }
+    if let Some(rejected) = audit_pre_land_diff(wt, base) {
+        return Ok(rejected);
     }
 
     if let Ok(()) = ff_only(repo_root, &wt.branch) {
@@ -594,6 +985,9 @@ fn land_squash(repo_root: &Path, wt: &Worktree, base: &str) -> anyhow::Result<La
     if git(repo_root, &["merge-base", "--is-ancestor", &wt.branch, base]).is_ok() {
         return Ok(Landed::AlreadyLanded);
     }
+    if let Some(rejected) = audit_pre_land_diff(wt, base) {
+        return Ok(rejected);
+    }
     if let Err(e) = git(&wt.path, &["rebase", base]) {
         if !matches!(ast_healer::heal_rebase_conflicts(&wt.path), Ok(true)) {
             let _ = git(&wt.path, &["rebase", "--abort"]);
@@ -606,7 +1000,10 @@ fn land_squash(repo_root: &Path, wt: &Worktree, base: &str) -> anyhow::Result<La
     Ok(Landed::SquashAndMerge)
 }
 
-fn land_github_pr(_repo_root: &Path, wt: &Worktree, _base: &str) -> anyhow::Result<Landed> {
+fn land_github_pr(_repo_root: &Path, wt: &Worktree, base: &str) -> anyhow::Result<Landed> {
+    if let Some(rejected) = audit_pre_land_diff(wt, base) {
+        return Ok(rejected);
+    }
     if !has_remote(&wt.path) {
         return Ok(Landed::GitHubPrOpened(format!("No remote origin configured for branch {}", wt.branch)));
     }
@@ -1563,6 +1960,194 @@ mod tests {
         let (prog2, args2) = detect_affected_runner(&wt.path, &base);
         assert_eq!(prog2, "cargo");
         assert_eq!(args2, vec!["test", "--workspace"]);
+    }
+
+    #[test]
+    fn land_with_strategy_enforces_red_team_and_invariant_audits_across_all_strategies() {
+        let fake_secret = concat!("sk-", "ant-neverleak9876543210abcdef");
+        for strategy in [
+            MergeStrategy::FastForward,
+            MergeStrategy::Squash,
+            MergeStrategy::GitHubPr,
+        ] {
+            let repo = git_repo();
+            let wt = worktree::ensure(repo.path(), &q("opus"), "01AUD").unwrap();
+            std::fs::create_dir_all(wt.path.join("src")).unwrap();
+            std::fs::write(
+                wt.path.join("src/lib.rs"),
+                format!("pub fn key() -> &'static str {{ \"{fake_secret}\" }}\n"),
+            )
+            .unwrap();
+            worktree::commit_turn(&wt, "opus: secret").unwrap();
+
+            let landed = land_with_strategy(repo.path(), &wt, "main", strategy).unwrap();
+            match landed {
+                Landed::Conflicted(msg) => {
+                    assert!(msg.starts_with("Merge gate rejected by RedTeamAuditor"), "got: {msg}");
+                    assert!(msg.contains("src/lib.rs:1"), "expected file:line in {msg}");
+                    assert!(msg.contains("SecretLeak"), "expected category in {msg}");
+                    assert!(msg.contains("KeyringStore"), "expected remediation in {msg}");
+                    assert!(
+                        !msg.contains("neverleak9876543210abcdef"),
+                        "raw secret must never leak into rejection message: {msg}"
+                    );
+                }
+                other => panic!("expected rejection for {strategy:?}, got {other:?}"),
+            }
+
+            // Also verify InvariantLinter enforcement on a fresh branch for each strategy.
+            let wt2 = worktree::ensure(repo.path(), &q("opus2"), "01INV").unwrap();
+            std::fs::create_dir_all(wt2.path.join("crates/hadron-chamber/src")).unwrap();
+            std::fs::write(
+                wt2.path.join("crates/hadron-chamber/src/ui.rs"),
+                "pub fn f() { let font_family = \"Inter, sans-serif\"; }\n",
+            )
+            .unwrap();
+            worktree::commit_turn(&wt2, "opus2: font stack").unwrap();
+
+            let landed2 = land_with_strategy(repo.path(), &wt2, "main", strategy).unwrap();
+            match landed2 {
+                Landed::Conflicted(msg) => {
+                    assert!(msg.starts_with("Merge gate rejected by InvariantLinter"), "got: {msg}");
+                    assert!(msg.contains("One Font Family"), "got: {msg}");
+                }
+                other => panic!("expected invariant rejection for {strategy:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn combine_output_tails_preserves_failure_sections_ahead_of_giant_rustdoc_and_ok_tail() {
+        let stdout = format!(
+            "running 301 tests\n\
+             ---- my_mod::failing_test stdout ----\n\
+             thread 'my_mod::failing_test' panicked at crates/x/src/lib.rs:12:5:\n\
+             assertion `left == right` failed\n\
+               left: 1\n\
+              right: 2\n\
+             {}\n\
+             failures:\n\
+                 my_mod::failing_test\n\
+             test result: FAILED. 300 passed; 1 failed\n",
+            "test ok_case ... ok\n".repeat(300)
+        );
+        let giant_rustdoc = format!(
+            "  process didn't exit successfully: `rustdoc --edition=2021 {}` (exit status: 101)\n",
+            "--extern dep=/target/debug/deps/libdep.rlib ".repeat(140)
+        );
+        let stderr = format!(
+            "{}Caused by:\n{giant_rustdoc}error: doctest failed, to rerun pass `-p x --doc`\n",
+            "   Compiling x v0.1.0\n".repeat(40)
+        );
+
+        let combined = combine_output_tails(&stdout, &stderr);
+        assert!(combined.len() <= TAIL_BYTES, "len {} exceeded {TAIL_BYTES}", combined.len());
+        assert!(combined.contains("---- my_mod::failing_test stdout ----"), "{combined}");
+        assert!(combined.contains("panicked at crates/x/src/lib.rs:12:5"), "{combined}");
+        assert!(combined.contains("Caused by:"), "{combined}");
+        assert!(combined.contains("[truncated"), "expected giant rustdoc line to be truncated: {combined}");
+        assert!(combined.contains("error: doctest failed"), "{combined}");
+    }
+
+    #[test]
+    fn configure_gate_test_env_forwards_rustflags_in_wslenv_when_isolated_and_avoids_salt_on_shared_target() {
+        let wsl_wt = Path::new(r"\\wsl.localhost\Ubuntu\home\dev\repo\.hadron\trees\q1");
+        let build_env = vec![
+            ("CARGO_TARGET_DIR".to_string(), r"\\wsl.localhost\Ubuntu\home\dev\repo\target".to_string()),
+            ("RUSTFLAGS".to_string(), "-C link-arg=-fuse-ld=mold".to_string()),
+        ];
+
+        assert!(!should_inject_cache_isolation("npm", &[]));
+        assert!(should_inject_cache_isolation("cargo", &[]));
+        if std::env::var_os("HADRON_GATE_CACHE_ISOLATION").is_none() {
+            assert!(
+                !should_inject_cache_isolation("cargo", &build_env),
+                "shared CARGO_TARGET_DIR must not salt RUSTFLAGS across all 3p deps by default"
+            );
+        }
+
+        // When cache isolation IS enabled on a WSL UNC worktree, RUSTFLAGS must contain both
+        // the existing accelerator flags and the `-C metadata=` salt, AND appear in WSLENV.
+        let mut isolated_cmd = std::process::Command::new("wsl.exe");
+        configure_gate_test_env(&mut isolated_cmd, wsl_wt, "cargo", build_env.clone(), true);
+        let envs: std::collections::HashMap<String, String> = isolated_cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        let rustflags = envs.get("RUSTFLAGS").expect("RUSTFLAGS set");
+        assert!(rustflags.contains("-fuse-ld=mold"), "lost build_env RUSTFLAGS: {rustflags}");
+        assert!(rustflags.contains("-C metadata="), "missing cache salt: {rustflags}");
+        let wslenv = envs.get("WSLENV").expect("WSLENV set");
+        assert!(
+            wslenv.split(':').any(|e| e == "RUSTFLAGS/u"),
+            "WSLENV must forward RUSTFLAGS/u, got: {wslenv}"
+        );
+
+        // When cache isolation is disabled (default shared target), no `-C metadata=` salt is added.
+        let mut shared_cmd = std::process::Command::new("wsl.exe");
+        configure_gate_test_env(&mut shared_cmd, wsl_wt, "cargo", build_env, false);
+        let shared_rustflags = shared_cmd
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new("RUSTFLAGS"))
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        assert!(!shared_rustflags.contains("-C metadata="), "{shared_rustflags}");
+        assert!(shared_rustflags.contains("-fuse-ld=mold"), "{shared_rustflags}");
+    }
+
+    #[test]
+    fn touch_changed_crate_entrypoints_refreshes_only_changed_crate_without_dirtying_git() {
+        let repo = git_repo();
+        init_multi_crate_workspace(repo.path());
+        std::fs::write(repo.path().join("crates/hadron-lattice/src/lib.rs"), "pub fn base() {}\n").unwrap();
+        std::fs::write(repo.path().join("crates/hadron-leaf/src/lib.rs"), "pub fn leaf() {}\n").unwrap();
+        git(repo.path(), &["add", "-A"]).unwrap();
+        git(repo.path(), &["commit", "-q", "-m", "add lib entrypoints"]).unwrap();
+
+        let wt = worktree::ensure(repo.path(), &q("opus"), "01TCH").unwrap();
+        std::fs::write(wt.path.join("crates/hadron-lattice/src/extra.rs"), "pub fn extra() {}\n").unwrap();
+        worktree::commit_turn(&wt, "opus: touch lattice").unwrap();
+
+        let lattice_lib = wt.path.join("crates/hadron-lattice/src/lib.rs");
+        let leaf_lib = wt.path.join("crates/hadron-leaf/src/lib.rs");
+        let stale_time = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        std::fs::OpenOptions::new().write(true).open(&lattice_lib).unwrap().set_modified(stale_time).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&leaf_lib).unwrap().set_modified(stale_time).unwrap();
+
+        touch_changed_crate_entrypoints(&wt.path, "main");
+
+        let lattice_mtime = std::fs::metadata(&lattice_lib).unwrap().modified().unwrap();
+        let leaf_mtime = std::fs::metadata(&leaf_lib).unwrap().modified().unwrap();
+        assert!(lattice_mtime > stale_time, "changed crate entrypoint mtime must advance");
+        assert_eq!(leaf_mtime, stale_time, "untouched crate entrypoint mtime must remain untouched");
+        assert!(
+            git(&wt.path, &["status", "--porcelain"]).unwrap().trim().is_empty(),
+            "touching mtimes must leave git status clean"
+        );
+    }
+
+    #[test]
+    fn resolve_gate_concurrency_serializes_shared_cargo_target_unless_isolated() {
+        assert_eq!(resolve_gate_concurrency(2, true, false), 1);
+        assert_eq!(resolve_gate_concurrency(8, true, false), 1);
+        assert_eq!(resolve_gate_concurrency(0, true, false), 1);
+        assert_eq!(resolve_gate_concurrency(2, true, true), 2);
+        assert_eq!(resolve_gate_concurrency(8, true, true), 8);
+        assert_eq!(resolve_gate_concurrency(4, false, false), 4);
+        assert_eq!(resolve_gate_concurrency(0, false, false), 1);
+    }
+
+    #[test]
+    fn effective_gate_concurrency_for_repo_detects_cargo_workspace() {
+        let cargo_dir = tempfile::tempdir().unwrap();
+        std::fs::write(cargo_dir.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        let non_cargo_dir = tempfile::tempdir().unwrap();
+
+        if !is_gate_cache_isolation_enabled() {
+            assert_eq!(effective_gate_concurrency_for_repo(4, cargo_dir.path()), 1);
+        }
+        assert_eq!(effective_gate_concurrency_for_repo(4, non_cargo_dir.path()), 4);
     }
 }
 

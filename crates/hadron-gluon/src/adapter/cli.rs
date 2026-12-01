@@ -367,9 +367,115 @@ fn truncate_at_line(s: &mut String, max: usize) {
     s.truncate(cut);
 }
 
+/// Cap on how much of a stream error's cause rides into the field.
+const STREAM_ERROR_DETAIL_CHARS: usize = 400;
+
+/// The human-readable part of one error step line from a streaming CLI: the first
+/// string found at a known message path, else the raw line. Capped in chars (never
+/// bytes — a mid-character cut panics label rendering).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ErrorStepDetail {
+    /// Human-readable error message extracted from JSON error fields or a plain-text line.
+    Message(String),
+    /// Metadata-only JSON envelope (e.g. `agy` `step_update` with `step_type: "error_message"`
+    /// and no message field). Must NOT shadow subprocess stderr (`run_error`).
+    RawEnvelope(String),
+}
+
+fn classify_error_step(line: &str) -> Option<ErrorStepDetail> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed: Option<serde_json::Value> = serde_json::from_str(trimmed).ok();
+    if let Some(v) = parsed.as_ref() {
+        let found = [
+            "/error/message",
+            "/error",
+            "/message",
+            "/error_message/message",
+            "/error_message",
+            "/step_update/error/message",
+            "/step_update/error",
+            "/step_update/message",
+            "/step_update/text",
+            "/step_update/text_delta",
+            "/result/error",
+            "/result/message",
+        ]
+        .iter()
+        .find_map(|p| {
+            v.pointer(p)
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_string);
+        return Some(match found {
+            Some(msg) => ErrorStepDetail::Message(msg.chars().take(STREAM_ERROR_DETAIL_CHARS).collect()),
+            None => ErrorStepDetail::RawEnvelope(trimmed.chars().take(STREAM_ERROR_DETAIL_CHARS).collect()),
+        });
+    }
+    Some(ErrorStepDetail::Message(
+        trimmed.chars().take(STREAM_ERROR_DETAIL_CHARS).collect(),
+    ))
+}
+
+#[cfg(test)]
+fn error_step_detail(line: &str) -> String {
+    match classify_error_step(line) {
+        Some(ErrorStepDetail::Message(s) | ErrorStepDetail::RawEnvelope(s)) => s,
+        None => String::new(),
+    }
+}
+
+/// Why a streaming turn ended in its error state, best evidence first: the agent's
+/// own transcript error, then an explicit error message from the stream step, then
+/// the subprocess failure (which carries its stderr tail, e.g. hard quota errors),
+/// then a metadata-only JSON error envelope if the subprocess itself exited cleanly.
+/// Only when all four are silent does the generic placeholder remain.
+fn stream_error_cause(
+    transcript_error: Option<String>,
+    last_error_step: Option<ErrorStepDetail>,
+    run_error: Option<&anyhow::Error>,
+) -> String {
+    let nonempty = |s: String| {
+        let t = s.trim();
+        (!t.is_empty()).then(|| t.chars().take(STREAM_ERROR_DETAIL_CHARS).collect::<String>())
+    };
+    let (step_msg, step_raw) = match last_error_step {
+        Some(ErrorStepDetail::Message(s)) => (Some(s), None),
+        Some(ErrorStepDetail::RawEnvelope(s)) => (None, Some(s)),
+        None => (None, None),
+    };
+    transcript_error
+        .and_then(nonempty)
+        .or_else(|| step_msg.and_then(nonempty))
+        .or_else(|| run_error.map(|e| format!("{e:#}")).and_then(nonempty))
+        .or_else(|| step_raw.and_then(nonempty))
+        .unwrap_or_else(|| "quark stream entered error state".to_string())
+}
+
+/// Returns `true` if an error string indicates explicit subscription/window
+/// quota exhaustion (multi-hour or multi-day limit) rather than a transient
+/// network drop or per-minute 429 burst.
+pub fn is_hard_quota_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("quota exceeded")
+        || lower.contains("hit your limit")
+        || lower.contains("usage limit")
+        || lower.contains("daily limit")
+        || lower.contains("weekly limit")
+        || lower.contains("out of quota")
+        || lower.contains("rate limit resets")
+}
+
 /// Returns true if an error string from a CLI subprocess execution represents
 /// a transient/retryable network error (e.g. gRPC EOF, connection drops, 429 TPM, 503).
 pub fn is_retryable_cli_error(msg: &str) -> bool {
+    if is_hard_quota_error(msg) {
+        return false;
+    }
     let lower = msg.to_lowercase();
     lower.contains("\"retryable\":true")
         || lower.contains("\"retryable\": true")
@@ -789,8 +895,20 @@ impl<R: CliRunner> CliQuark<R> {
             }
         }
         let _heartbeat_guard = AbortOnDrop(heartbeat_task);
+        let mut last_error_step: Option<ErrorStepDetail> = None;
         let mut on_line = |line: &str| -> bool {
+            let errors_before = acc.error_step_count();
             let changed = acc.on_line(line);
+            if acc.error_step_count() > errors_before {
+                if let Some(detail) = classify_error_step(line) {
+                    // Never downgrade an already-captured Message to a metadata-only RawEnvelope.
+                    let should_update = matches!(detail, ErrorStepDetail::Message(_))
+                        || !matches!(last_error_step, Some(ErrorStepDetail::Message(_)));
+                    if should_update {
+                        last_error_step = Some(detail);
+                    }
+                }
+            }
             let status_is_error = acc.status() == "error message" || acc.status() == "error";
             in_error_for_line.store(
                 acc.in_error_state() || status_is_error,
@@ -864,8 +982,7 @@ impl<R: CliRunner> CliQuark<R> {
             anyhow::bail!("{diag}");
         }
         if error_step_exhausted || (in_error && res.message.is_none()) {
-            let err_msg = latest_err_msg
-                .unwrap_or_else(|| "quark stream entered error state".to_string());
+            let err_msg = stream_error_cause(latest_err_msg, last_error_step, run_result.as_ref().err());
             anyhow::bail!("quark stream failed with error steps: {err_msg}");
         }
         run_result?;
@@ -2047,6 +2164,29 @@ mod tests {
         assert!(!is_retryable_cli_error("command not found: foobar"));
     }
 
+    #[test]
+    fn detects_hard_quota_errors_and_excludes_them_from_retries() {
+        for hard in [
+            "Quota exceeded for model claude-opus-5-5-high",
+            "You've hit your limit · resets 3pm",
+            "Usage limit reached for this billing window",
+            "Daily limit exceeded",
+            "Weekly limit reached",
+            "Out of quota — please try again later",
+            "Rate limit resets at 2026-12-02T15:00:00Z",
+            "429 Too Many Requests: RESOURCE_EXHAUSTED: quota exceeded",
+        ] {
+            assert!(is_hard_quota_error(hard), "expected hard quota match for: {hard}");
+            assert!(!is_retryable_cli_error(hard), "hard quota must not retry: {hard}");
+        }
+
+        // Transient 429 TPM bursts stay retryable.
+        assert!(!is_hard_quota_error("429 Too Many Requests"));
+        assert!(!is_hard_quota_error("RESOURCE_EXHAUSTED: tokens per minute"));
+        assert!(is_retryable_cli_error("429 Too Many Requests"));
+        assert!(is_retryable_cli_error("RESOURCE_EXHAUSTED: tokens per minute"));
+    }
+
     #[tokio::test]
     async fn cli_quark_retries_transient_network_error_and_resets_resident_state() {
         use crate::adapter::runner::CliResult;
@@ -2110,6 +2250,58 @@ mod tests {
             err.to_string().contains("quark stream failed with error steps"),
             "streaming execution must abort immediately when consecutive error steps >= 3, got: {err}"
         );
+        assert!(
+            err.to_string().contains("Error 3"),
+            "the last error step's own message must survive into the error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn stream_error_cause_prefers_real_evidence_over_the_placeholder() {
+        let run_err = anyhow::anyhow!("agy exited with 1: You hit your usage limit for Claude Opus");
+        let step_msg = classify_error_step(r#"{"event":"error","error":{"message":"step boom"}}"#);
+        let raw_envelope = classify_error_step(
+            r#"{"event":"step_update","step_update":{"conversation_id":"438f29d7-d9e8-4f56-b8d2-524a56444fe9","step_index":1,"state":"DONE","step_type":"error_message"}}"#,
+        );
+        assert!(matches!(step_msg, Some(ErrorStepDetail::Message(_))));
+        assert!(matches!(raw_envelope, Some(ErrorStepDetail::RawEnvelope(_))));
+
+        // Transcript error wins.
+        assert_eq!(
+            stream_error_cause(Some("transcript boom".into()), step_msg.clone(), Some(&run_err)),
+            "transcript boom"
+        );
+        // Blank transcript → extracted error step message.
+        assert_eq!(
+            stream_error_cause(Some("  ".into()), step_msg, Some(&run_err)),
+            "step boom"
+        );
+        // Metadata-only `step_update` JSON envelope must NOT mask subprocess stderr (`run_error`),
+        // so hard-quota errors in stderr survive into `is_hard_quota_error`.
+        let cause = stream_error_cause(None, raw_envelope.clone(), Some(&run_err));
+        assert!(
+            cause.contains("usage limit"),
+            "subprocess stderr must beat metadata-only step_update envelope, got: {cause}"
+        );
+        assert!(is_hard_quota_error(&cause), "preserved stderr must classify as hard quota");
+        assert!(!is_retryable_cli_error(&cause));
+        // When `run_error` is also absent, raw envelope still beats the generic placeholder.
+        assert!(
+            stream_error_cause(None, raw_envelope, None).contains("error_message"),
+            "raw envelope should remain fallback when subprocess exited cleanly"
+        );
+        // No step → subprocess error, which carries stderr.
+        assert!(stream_error_cause(None, None, Some(&run_err)).contains("usage limit"));
+        // Nothing at all → the placeholder.
+        assert_eq!(stream_error_cause(None, None, None), "quark stream entered error state");
+        // Error-step parsing: a known path, else the raw line; capped in chars.
+        assert_eq!(
+            error_step_detail(r#"{"event":"error","error":{"message":"model overloaded"}}"#),
+            "model overloaded"
+        );
+        assert_eq!(error_step_detail("plain text failure"), "plain text failure");
+        let long = "é".repeat(STREAM_ERROR_DETAIL_CHARS * 2);
+        assert_eq!(error_step_detail(&long).chars().count(), STREAM_ERROR_DETAIL_CHARS);
     }
 
     #[test]

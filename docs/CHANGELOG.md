@@ -5,6 +5,86 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.63] - 2026-11-30
+
+### Changed
+- **Shared-`target/` Gate Serialization, Workspace Atomic JSON Writes & Pure Display-Only Render Cleanup (`hadron-gluon`, `hadron-lattice`, `hadron-chamber`, `hadron-gatekeeper`)**:
+  - Serialized concurrent merge-gate `cargo test` permits to `1` whenever Cargo `target/` is shared without per-worktree isolation (`HADRON_GATE_CACHE_ISOLATION != "1"`) via SSOT `merge::effective_gate_concurrency_for_repo` at daemon boot and team hot-reload, eliminating concurrent `rustdoc`/`.rlib` missing-extern races while preserving higher concurrency when isolated (`crates/hadron-gluon/src/merge.rs`, `crates/hadron-gluon/src/cli.rs`).
+  - Made `hadron-gluon eval` default to `.hadron/field.jsonl` (local or main-repo root) when omitted and accept `--field <path>` / `--field=<path>` alongside positional `<field.jsonl>`, deriving the fallback usage line from SSOT `EVAL_USAGE` (`crates/hadron-gluon/src/cli.rs`).
+  - Exposed `hadron_lattice::json_store::write_json_atomic` and migrated remaining workspace ad-hoc `.tmp` JSON writers in `wire/protocol.rs` (`write_rpc_metadata`, preserving `.gluon.rpc.tmp` cleanup), `tournament.rs`, `bakeoff.rs`, `adapter/registry/loader.rs`, and `VisualizerGraphsDiskCache::save` (`app/render/visualizer.rs`) onto it.
+  - Relocated `probe_gluon_running` out of `app/render/overlays.rs` into its sole background caller `app/reload.rs` (zero `std::fs` calls remaining in `overlays.rs`), clarified `Swarm Eval & Health` `DreamSummary` advisories in `app/render/stats.rs` (`actionable_dream_issue_count` surfacing `orphan_notes` alongside dead links / duplicate slugs / stale worktrees while labeling `cold_notes` as MCP-untracked / low tool reads with zero v1 schema drift), and pruned confirmed zero-caller gatekeeper functions `lint_candidate_invariants` and `auto_shard_index` (`crates/hadron-chamber/src/app/reload.rs`, `crates/hadron-chamber/src/app/render/overlays.rs`, `crates/hadron-chamber/src/app/render/stats.rs`, `crates/hadron-gatekeeper/src/merge.rs`, `crates/hadron-gatekeeper/src/nucleus_linter.rs`, `crates/hadron-gatekeeper/src/lib.rs`).
+
+### Fixed
+- **Gatekeeper SSOT `#[cfg(test)]` Brace-Depth Tracking & `claim_auditor` Precision (`hadron-gatekeeper`)**:
+  - Extracted string/comment/raw-string/char-literal-aware `#[cfg(test)]` tracking (`count_code_braces`, `consume_char_literal`, `CfgTestTracker`, `cfg_test_line_mask`) into SSOT `cfg_test.rs` and reused it across `invariant_linter.rs`, `liveness.rs`, and `red_team.rs` (`crates/hadron-gatekeeper/src/cfg_test.rs`).
+  - Fixed `liveness.rs` so production symbols and callers appearing *after* inline `#[cfg(test)]` blocks (e.g. `actions.rs`) are scanned with accurate 1-based line numbers instead of truncating at the first `#[cfg(test)]` attribute, and updated `red_team.rs` to skip inline `#[cfg(test)]` blocks for non-secret heuristics while keeping `SecretLeak` global (`crates/hadron-gatekeeper/src/liveness.rs`, `crates/hadron-gatekeeper/src/red_team.rs`).
+  - Updated `claim_auditor.rs` `claimed_command` to prefer real test-execution commands over `--no-run` / `cargo check` and flag `--bin`-only vs full-crate mismatches (`crates/hadron-gatekeeper/src/claim_auditor.rs`).
+- **Off-Thread Chamber Slash-Command I/O & `FieldWriteQueue`-Serialized `/resume` (`hadron-chamber`)**:
+  - Offloaded remaining synchronous UI-thread disk and process I/O in `handle_chat_command` onto `spawn_background_command_notice` / `cx.background_executor()` across `/health`, `/clear-history` (refreshing archives post-completion), `/export`, `/add-skill`, `/learn*`, and `/resume` (serialized through `FieldWriteQueue::enqueue` with `notify_daemon_wake`, `sync_view`, and `resync_lists_to_projection`), surfacing I/O errors directly to chat (`crates/hadron-chamber/src/app/actions.rs`).
+
+## [0.33.62] - 2026-11-30
+
+### Added
+- **Hardened `InvariantLinter` & Polyglot AST Callers (`hadron-gatekeeper`, `hadron-forge`)**:
+  - Added `Untracked .hadron/ Guard` to `InvariantLinter::lint_diff` blocking committed `.hadron/` paths at the merge gate, replaced single-line `#[cfg(test)]` latching with string/comment-aware brace-depth tracking (`count_code_braces`) and conservative `@@` hunk resets, and extended `is_chamber_ui_path` to cover `app/settings/`, `app/widgets.rs`, and `app/mod.rs` (`crates/hadron-gatekeeper/src/invariant_linter.rs`).
+  - Extended `ast_symbols.rs` `REFERENCE_PARENTS`, `is_ident`, and `is_scope` to cover qualified callers in Go (`selector_expression`), C/C++ (`field_expression`, `scoped_identifier`, `qualified_identifier`), Ruby (`call`, `scope_resolution`), and PHP (`member_call_expression`, `nullsafe_member_call_expression`, `scoped_call_expression`) (`crates/hadron-forge/src/ast_symbols.rs`).
+
+### Changed
+- **Single-Root `hadron-chamber` Crate & Atomic `json_store` Consolidation (`hadron-chamber`, `hadron-lattice`)**:
+  - Collapsed `hadron-chamber` dual crate roots into a single `src/lib.rs` root (`launcher.rs` + structural guard test `main_rs_is_single_root_entrypoint_with_no_mod_declarations`), reducing `src/main.rs` to a thin `hadron::launcher::run_cli()` wrapper so `--lib` and `--bin hadron` share one compilation unit and cannot drift (`crates/hadron-chamber/src/lib.rs`, `crates/hadron-chamber/src/main.rs`, `crates/hadron-chamber/src/launcher.rs`).
+  - Consolidated remaining ad-hoc `.tmp` JSON writes across `clipboard.rs`, `team/io.rs`, `live.rs`, `nucleus_usage.rs`, and `schedules.rs` onto `hadron_lattice::json_store::write_json_atomic` (`crates/hadron-lattice/src/clipboard.rs`, `crates/hadron-lattice/src/team/io.rs`, `crates/hadron-lattice/src/live.rs`, `crates/hadron-lattice/src/nucleus_usage.rs`, `crates/hadron-lattice/src/schedules.rs`).
+
+### Fixed
+- **Swarm Error Fidelity, UUID-Safe Retry Deduplication & Honest `# Roster` (`hadron-gluon`)**:
+  - Split `adapter/cli.rs` error extraction into `ErrorStepDetail::{Message, RawEnvelope}` so metadata-only `step_update` JSON envelopes no longer shadow subprocess stderr (`run_error`) in `stream_error_cause` or blind `is_hard_quota_error` (`crates/hadron-gluon/src/adapter/cli.rs`).
+  - Extended `AutoRetryState::normalize_retry_reason` to fold UUIDs and digit-bearing hex tokens into stable placeholders so rapid identical CLI `error_message` retries abort on attempt 1 via `AutoRetryDecision::RapidIdentical` (`crates/hadron-gluon/src/engine/run.rs`).
+  - Excluded disabled seats from `Projection.roster` (`# Roster`) while preserving `Engine.roster` (`disable-is-not-unseat`), and rendered resolved display names via SSOT `prompt::display_for` in `## Who can take the next step` (`crates/hadron-gluon/src/engine/routing.rs`, `crates/hadron-gluon/src/adapter/prompt/mod.rs`, `crates/hadron-gluon/src/skills/select.rs`).
+- **Merge Gate `WSLENV` / `cache_guard` Ordering & Shared-`target/` Mtime Refresh (`hadron-gluon`)**:
+  - Added `configure_gate_test_env` so `cache_guard::inject_cache_isolation_flags` runs before `WSLENV` assembly (gating `-C metadata` salting on shared `CARGO_TARGET_DIR` behind `HADRON_GATE_CACHE_ISOLATION=1` to preserve dependency cache reuse) and added `touch_changed_crate_entrypoints` to refresh mtimes on changed workspace crate entrypoints before streaming gate tests (`crates/hadron-gluon/src/merge.rs`).
+- **Off-Thread Chamber Settings Skills I/O (`hadron-chamber`)**:
+  - Offloaded custom skills directory scans, file creation, and deletion in `app/settings/identity.rs` onto `cx.background_executor()` backed by `Chamber::cached_custom_skills`, with `sanitize_skill_name` path confinement and `ToastKind::Error` surfacing (`crates/hadron-chamber/src/app/settings/identity.rs`, `crates/hadron-chamber/src/app/settings/mod.rs`, `crates/hadron-chamber/src/app/settings/overlay.rs`, `crates/hadron-chamber/src/app/mod.rs`).
+
+## [0.33.61] - 2026-11-30
+
+### Added
+- **Live Quota-Aware Cooldowns, `/bench` & `/unbench` Commands, and Roster `BENCHED` Badges (`hadron-lattice`, `hadron-gluon`, `hadron-chamber`)**:
+  - Added schema-v1 `CooldownStore` (`COOLDOWN_SCHEMA_VERSION = 1` in `<quota_dir>/cooldowns.json` with forward-version guard, `load_cooldowns`, `set_cooldown`, `clear_cooldown`, `active_cooldown`, `active_cooldowns_map`, `parse_cooldown_duration`) and SSOT quota helpers (`is_bucket_live`, family-scoped `depleted_bucket_for_model`, `energy_state_from_buckets`) in `hadron-lattice`, migrating `quota::save` and `prompt_cost::save` onto `json_store::write_json_atomic` with unique PID+seq temp markers (`crates/hadron-lattice/src/quota.rs`, `crates/hadron-lattice/src/prompt_cost.rs`).
+  - Wired `Engine::refresh_roster_energy` in `hadron-gluon` (resolving missing seat models from team config, checking active cooldowns once per pass and model-scoped quota buckets), skipped dispatching `EnergyState::Depleted` seats with a per-target answering `Actor::Gluon` `Severity::Warning` notice (`to: Some(orch_id)` when orchestrator-dispatched, else `None`) and `QuarkState::Blocked` status, rendered `(depleted)` in `# Roster`, and classified explicit hard subscription/window quota errors (`is_hard_quota_error`) as non-retryable while keeping transient 429 TPM bursts retryable (`crates/hadron-gluon/src/adapter/cli.rs`, `crates/hadron-gluon/src/engine.rs`, `crates/hadron-gluon/src/engine/routing.rs`, `crates/hadron-gluon/src/engine/run.rs`, `crates/hadron-gluon/src/adapter/prompt/mod.rs`).
+  - Registered `/bench` (`<quark> [duration] [reason]`, default `24h`) and `/unbench` (`<quark>`) in Chamber `text::COMMANDS`, `input.rs`, `actions.rs` (strictly off UI thread via `spawn_background_command_notice`), and `docs/commands.md`; polled `active_cooldowns_map` in `FieldPoll::gather` to display in-memory `BENCHED` pills and countdown banners on Roster cards; and replaced `stats.rs`'s private `quota_is_live` with SSOT `hadron_lattice::quota::is_bucket_live` (`crates/hadron-chamber/src/text.rs`, `crates/hadron-chamber/src/app/input.rs`, `crates/hadron-chamber/src/app/actions.rs`, `crates/hadron-chamber/src/app/reload.rs`, `crates/hadron-chamber/src/app/mod.rs`, `crates/hadron-chamber/src/app/render/roster.rs`, `crates/hadron-chamber/src/app/render/stats.rs`, `docs/commands.md`).
+- **Automated `always.md` Invariant Enforcement in `InvariantLinter` (`hadron-gatekeeper`)**:
+  - Extended `InvariantLinter::lint_diff` with `#[cfg(test)]`/`background_executor` tracking to enforce **WSL-Wrapped Git/GH** (flagging raw `Command::new("git"|"gh")` in production `.rs` files) and **UI Render-Thread I/O Guard** (flagging `std::fs::` and `Command::new(` in `crates/hadron-chamber/src/app/render/**`) at merge-gate time (`crates/hadron-gatekeeper/src/invariant_linter.rs`).
+
+### Changed
+- **Dead-Scaffolding Pruning (`hadron-gatekeeper`, `hadron-gluon`, `hadron-lattice`)**:
+  - Removed confirmed zero-caller modules `hadron_gatekeeper::mutation`, `hadron_gatekeeper::benchmark_guard` (and `evaluate_benchmark_verdict`), `hadron_gluon::preon_evolution` (and `Engine::subchannel_manager`), and `hadron_lattice::subchannel` (`crates/hadron-gatekeeper/src/lib.rs`, `crates/hadron-gatekeeper/src/merge.rs`, `crates/hadron-gluon/src/lib.rs`, `crates/hadron-gluon/src/engine.rs`, `crates/hadron-lattice/src/lib.rs`).
+
+### Fixed
+- **Production WSL `git` & `gh` Wrapping Bypasses (`hadron-gluon`, `hadron-chamber`)**:
+  - Migrated raw `Command::new("git")` in `ast_healer.rs` (`git rebase --continue`) to `hadron_lattice::wsl::git_command` and raw `Command::new("gh")` in Chamber's `/pr` handler to `hadron_lattice::wsl::wsl_aware_command` (`crates/hadron-gluon/src/merge/ast_healer.rs`, `crates/hadron-chamber/src/app/actions.rs`).
+
+## [0.33.60] - 2026-11-30
+
+### Added
+- **Ground-Truth `hadron-gluon eval` Metrics (`hadron-gluon`)**:
+  - Stamped actually injected `Event.skill` onto emitted `Kind::Assign` events on dispatch (`engine/run.rs` via `eval::extract_recorded_skill_header`) and updated `eval::evaluate_skills` to evaluate recorded ground-truth skills (flagging broadcast/fan-in, `deny_skills`, explicit annotation, and selector mismatches) with legacy fallback when absent (`crates/hadron-gluon/src/engine/run.rs`, `crates/hadron-gluon/src/eval.rs`).
+  - Updated `eval::evaluate_gate_outcomes` to score structured `Event.receipt` gate verdicts first without double-counting matching follow-up Gluon prose, falling back to prose only for pre-receipt and orchestrator merges (`crates/hadron-gluon/src/eval.rs`).
+
+### Changed
+- **Dead-Module Pruning & Uncapped `/skills` Scaling (`hadron-gluon`, `hadron-gatekeeper`, `hadron-chamber`)**:
+  - Pruned unwired `hadron_gluon::prompt_distiller` (`PromptDistiller`) and `hadron_gatekeeper::mutation_quark` (`MutationQuarkTracker`) while keeping wired `hadron_forge::prompt_distiller::PromptDistillerForge` intact (`crates/hadron-gluon/src/lib.rs`, `crates/hadron-gatekeeper/src/lib.rs`).
+  - Replaced the legacy 3,500-char `/skills` total-output cap with per-row `format_skill_row` clipping within `SKILL_LINE_MAX` so growing skill libraries render cleanly (`crates/hadron-chamber/src/text.rs`).
+
+### Fixed
+- **Silent Worker-Error Swallowing & Chamber Error Alerts (`hadron-gluon`, `hadron-chamber`)**:
+  - Addressed worker `Actor::Gluon` `Severity::Error` turn-error notices directly to `Some(orch_id)`, skipped orchestrator fan-in deferral when an unanswered Gluon error awaits, and coalesced unaddressed (`to: None`) `Actor::Gluon` `@orchestrator` alerts in `driver_for` (`unanswered_gluon_alerts_for`) so worker errors are never silently dropped behind sibling replies (`crates/hadron-gluon/src/engine/run.rs`, `crates/hadron-gluon/src/engine/routing.rs`, `crates/hadron-gluon/src/engine/tests.rs`).
+  - Updated `Chamber::sync_view` (`newest_new_chat_row` + `classify_chat_alert`) to inspect the newest newly-appended chat row (ignoring trailing `status: error` rows) and surface `Severity::Error` notices with `AudioCue::BlockedOnHuman` and urgent error desktop notifications (`crates/hadron-chamber/src/app/actions.rs`).
+- **Merge Gate Hardening & Red-Gate Diagnostics (`hadron-gatekeeper`, `hadron-gluon`)**:
+  - Stopped `ShadowGate` from caching failed speculative runs (`passed == false`) and enforced pass-only short-circuiting in `run_pre_gate`, unified `audit_pre_land_diff` across `FastForward`, `Squash`, and `GitHubPr`, scoped non-secret `RedTeamAuditor` code heuristics off `.md`/test paths while keeping `SecretLeak` global and wiring redacted `RedTeamReport::to_markdown` details into block messages, prioritized failure sections over >512B command lines in `combine_output_tails`, and excluded cargo summary lines (`is_cargo_summary_error_line`) from compiler-error misclassification (`crates/hadron-gatekeeper/src/red_team.rs`, `crates/hadron-gluon/src/engine/shadow_gate.rs`, `crates/hadron-gluon/src/engine/merge.rs`, `crates/hadron-gluon/src/merge.rs`).
+- **ACP `LoopWatchdog`, CLI Stream Error Preservation & Smart Auto-Retry (`hadron-gluon`)**:
+  - Wired per-turn `AcpLoopGuard` (`LoopWatchdog`) into `AcpQuark` keyed on `SessionUpdate::ToolCall` starts with poison-safe locking, preserved captured CLI stderr/error-step causes in `stream_error_cause`, and aborted rapid (`< 30s`) identical auto-retries via `AutoRetryState` while preserving retries for genuine stalls and distinct errors (`crates/hadron-gluon/src/adapter/acp/session.rs`, `crates/hadron-gluon/src/adapter/acp/tests.rs`, `crates/hadron-gluon/src/adapter/cli.rs`, `crates/hadron-gluon/src/engine/run.rs`).
+- **Chamber Nucleus Graph Remediation & `/settle` Background I/O (`hadron-chamber`)**:
+  - Offloaded all 7 Nucleus Graph remediation click handlers (sequence-guarded `spawn_nucleus_remediation` + `ToastKind::Error`) and `/settle` / `/vocabulary` file writes (`write_settle_adr`) onto `cx.background_executor()`, surfacing I/O failures instead of discarding them (`crates/hadron-chamber/src/app/render/nucleus_graph.rs`, `crates/hadron-chamber/src/app/actions.rs`).
+
 ## [0.33.59] - 2026-11-29
 
 ### Added

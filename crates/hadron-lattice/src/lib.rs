@@ -55,8 +55,6 @@ pub use artifacts::*;
 pub use nucleus_search::*;
 pub use nucleus_distill::*;
 pub use budget::*;
-pub mod subchannel;
-pub use subchannel::*;
 pub mod preon;
 pub use preon::*;
 pub mod compaction;
@@ -85,7 +83,7 @@ pub mod clipboard;
 pub use clipboard::*;
 
 // Module-qualified on purpose (`hadron_lattice::evidence::EvidenceEntry`): no glob re-export.
-mod json_store;
+pub mod json_store;
 pub mod gate_baseline;
 pub mod quark_state;
 pub mod evidence;

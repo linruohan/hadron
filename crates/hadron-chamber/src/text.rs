@@ -168,6 +168,8 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "approve", detail: "Approve a pending permission request (e.g. /approve @worker or /approve @worker remember)", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
     Command { name: "deny", detail: "Deny a pending permission request (e.g. /deny @worker)", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
     Command { name: "toggle", detail: "Park or unpark a quark — keeps the seat, skips its turns (e.g. /toggle @Quark)", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
+    Command { name: "bench", detail: "Temporarily bench a quark for a duration (e.g. /bench @Quark 2d quota limit)", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
+    Command { name: "unbench", detail: "Clear an active cooldown/bench on a quark (e.g. /unbench @Quark)", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
     Command { name: "rename", detail: "Name the current session (e.g. /rename bugfix-router)", arity: Arity::Line, arg: ArgSource::None, listed: true },
     Command { name: "resume", detail: "Reopen an archived session as the live one (e.g. /resume bugfix-router)", arity: Arity::Line, arg: ArgSource::Session, listed: true },
     Command { name: "limit", detail: "Set custom energy token limit for a seat (e.g. /limit @Quark 1000000)", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
@@ -331,6 +333,97 @@ pub(crate) fn note_body(
 /// Look a command up by the name typed after the slash.
 pub fn command(name: &str) -> Option<&'static Command> {
     command_in(name, None)
+}
+
+/// Default duration for `/bench <quark>` when omitted.
+pub const DEFAULT_BENCH_DURATION: &str = "24h";
+
+/// Parsed arguments for `/bench <quark> [duration] [reason]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BenchArgs {
+    pub target: String,
+    pub duration_spec: String,
+    pub reason: String,
+}
+
+/// Parse `/bench <quark> [duration] [reason]` arguments.
+///
+/// If `[duration]` is omitted (or the token after `<quark>` does not start with a digit,
+/// `-`, or `+` — e.g. `/bench @Quark quota exhausted`), defaults to [`DEFAULT_BENCH_DURATION`]
+/// (`"24h"`) and treats the remainder as the bench reason. Numeric/signed tokens (e.g. `2d`,
+/// `48h`, `2026-12-02T00:00:00Z`, or invalid `0h`/`-5m`) are forwarded as `duration_spec` so
+/// [`hadron_lattice::quota::parse_cooldown_duration`] validates them explicitly.
+pub fn parse_bench_args(args: &str) -> Result<BenchArgs, String> {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "Usage: `/bench @Quark [duration] [reason]` (e.g. `/bench @Quark 2d quota limit`; default `24h`)."
+                .to_string(),
+        );
+    }
+    let (target, rest) = match trimmed.find(char::is_whitespace) {
+        Some(idx) => (&trimmed[..idx], trimmed[idx..].trim_start()),
+        None => (trimmed, ""),
+    };
+    if rest.is_empty() {
+        return Ok(BenchArgs {
+            target: target.to_string(),
+            duration_spec: DEFAULT_BENCH_DURATION.to_string(),
+            reason: String::new(),
+        });
+    }
+    let (second, tail) = match rest.find(char::is_whitespace) {
+        Some(idx) => (&rest[..idx], rest[idx..].trim()),
+        None => (rest, ""),
+    };
+    let looks_like_spec = second
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_digit() || c == '-' || c == '+');
+    if looks_like_spec {
+        Ok(BenchArgs {
+            target: target.to_string(),
+            duration_spec: second.to_string(),
+            reason: tail.to_string(),
+        })
+    } else {
+        Ok(BenchArgs {
+            target: target.to_string(),
+            duration_spec: DEFAULT_BENCH_DURATION.to_string(),
+            reason: rest.to_string(),
+        })
+    }
+}
+
+/// Compact human-readable countdown from `now` until `until` (e.g. `"2d 3h"`, `"5h 12m"`, `"38m"`, `"<1m"`).
+pub fn format_cooldown_remaining(
+    until: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let secs = (until - now).num_seconds().max(0);
+    if secs < 60 {
+        return "<1m".to_string();
+    }
+    let mins = secs / 60;
+    if mins >= 24 * 60 {
+        let days = mins / (24 * 60);
+        let hours = (mins % (24 * 60)) / 60;
+        if hours > 0 {
+            format!("{days}d {hours}h")
+        } else {
+            format!("{days}d")
+        }
+    } else if mins >= 60 {
+        let hours = mins / 60;
+        let rem = mins % 60;
+        if rem > 0 {
+            format!("{hours}h {rem}m")
+        } else {
+            format!("{hours}h")
+        }
+    } else {
+        format!("{mins}m")
+    }
 }
 
 /// The live chat-filter query while the composer holds `/find …` or `/search …`:
@@ -578,12 +671,13 @@ pub fn gate_status_body(
     out
 }
 
-/// Longest line `skills_body` will emit. The chat column is narrow, and the
-/// first version of `/skills` printed every trigger of every skill: **4,687
-/// characters, a 339-character line, and nine lines over 200** for the real
-/// 15-skill corpus — measured, not guessed. A reference that has to be scrolled
-/// sideways answers nothing.
+/// Longest line `skills_body` will emit. The chat column is narrow, and a
+/// reference line that has to be scrolled sideways answers nothing.
 const SKILL_LINE_MAX: usize = 110;
+
+/// Minimum character budget required before appending a clipped description to
+/// a `/skills` row; avoids emitting noisy `" — …"` stubs on long id+trigger rows.
+const SKILL_DESC_MIN_ROOM: usize = 8;
 
 /// Clip to `max` CHARACTERS (not bytes) and mark the cut.
 ///
@@ -599,32 +693,49 @@ fn clip(s: &str, max: usize) -> String {
     format!("{}…", kept.trim_end())
 }
 
+/// Format a single `/skills` row bounded to [`SKILL_LINE_MAX`] characters when
+/// the skill `id` itself fits.
+fn format_skill_row(id: &str, description: Option<&str>, trigger: Option<&str>) -> String {
+    let base = format!("- **{id}**");
+    let prefix = match trigger.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => {
+            // ` — ` (3) + two backticks (2) = 5 framing chars around the trigger.
+            let trig_room = SKILL_LINE_MAX.saturating_sub(base.chars().count() + 5);
+            if trig_room >= 4 {
+                format!("{base} — `{}`", clip(t, trig_room))
+            } else {
+                base
+            }
+        }
+        None => base,
+    };
+    match description.map(str::trim).filter(|d| !d.is_empty()) {
+        Some(d) => {
+            let room = SKILL_LINE_MAX.saturating_sub(prefix.chars().count() + 3);
+            if room >= SKILL_DESC_MIN_ROOM {
+                format!("{prefix} — {}\n", clip(d, room))
+            } else {
+                format!("{prefix}\n")
+            }
+        }
+        None => format!("{prefix}\n"),
+    }
+}
+
 /// The markdown `/skills` prints: one compact line per skill — its id, the
 /// phrase that selects it, and a short gloss.
 ///
-/// Only the **canonical** trigger is shown, not all of them. A skill has up to
-/// fourteen triggers and they are alternatives, so listing them all is a wall of
-/// synonyms; one phrase answers the question the reader actually has, which is
-/// "what do I type to get this".
+/// Only the **canonical** trigger is shown, not all of them, and each row is
+/// clipped to [`SKILL_LINE_MAX`] characters. There is no total-output ceiling
+/// so adding built-in or local custom skills never drops rows or trips an
+/// arbitrary character cap.
 ///
 /// Pure, so the line-length property is testable against the real corpus rather
 /// than eyeballed — see `the_skills_list_fits_the_chat_column`.
 pub fn skills_body(rows: &[(&str, Option<&str>, Option<&str>)]) -> String {
     let mut out = format!("**Skills** — {} loaded\n\n", rows.len());
     for (id, description, trigger) in rows {
-        // Budget the gloss with what the id and trigger have already spent, so a
-        // long id cannot push the line over on its own.
-        let prefix = match trigger {
-            Some(t) => format!("- **{id}** — `{t}`"),
-            None => format!("- **{id}**"),
-        };
-        match description {
-            Some(d) if !d.is_empty() => {
-                let room = SKILL_LINE_MAX.saturating_sub(prefix.chars().count() + 3);
-                out.push_str(&format!("{prefix} — {}\n", clip(d, room)));
-            }
-            _ => out.push_str(&format!("{prefix}\n")),
-        }
+        out.push_str(&format_skill_row(id, *description, *trigger));
     }
     out.push_str("\nThe engine picks the skill from your task text — the phrase above selects it.\n");
     out
@@ -2424,10 +2535,9 @@ mod tests {
         assert!(labels.contains(&"@acp-claude"));
     }
 
-    /// The regression this fixes was measured, so the guard is measured too: run
-    /// it against the **real** built-in corpus, not a fixture, or it guards a
-    /// shape nobody ships. Before the cap: 4,687 chars, longest line 339, nine
-    /// lines over 200.
+    /// Every `/skills` line fits the narrow chat column without horizontal
+    /// scrolling, and there is no artificial total-output character ceiling
+    /// blocking additional built-in or local skills.
     #[test]
     fn the_skills_list_fits_the_chat_column() {
         let corpus = hadron_gluon::skills::builtins();
@@ -2451,11 +2561,6 @@ mod tests {
                 line.chars().count()
             );
         }
-        assert!(
-            body.chars().count() < 3_500,
-            "/skills is a wall again: {} chars",
-            body.chars().count()
-        );
         // Every skill still appears — capping must not silently drop rows.
         for s in &corpus {
             assert!(body.contains(&s.id), "{} vanished from /skills", s.id);
@@ -2463,6 +2568,50 @@ mod tests {
         // And it still cannot route (same rule as `/help` — the Gluon channel).
         for line in body.lines() {
             assert!(!line.trim_start().starts_with('@'), "would route: {line:?}");
+        }
+    }
+
+    #[test]
+    fn skills_body_scales_past_legacy_3500_char_cap_and_bounds_long_rows() {
+        let extras: Vec<(String, String, String)> = (0..45)
+            .map(|i| {
+                (
+                    format!("custom-skill-{i:02}"),
+                    format!("Detailed workflow description — step {i} with em dash and extra prose to test clipping"),
+                    format!("run custom workflow {i} with a very long canonical trigger phrase that exceeds normal width"),
+                )
+            })
+            .collect();
+        let mut rows: Vec<(&str, Option<&str>, Option<&str>)> = extras
+            .iter()
+            .map(|(id, desc, trig)| (id.as_str(), Some(desc.as_str()), Some(trig.as_str())))
+            .collect();
+        // Long id + trigger leaving zero room for a description stub must not emit " — …".
+        rows.push((
+            "very-long-custom-skill-identifier-that-fills-almost-the-entire-row",
+            Some("Should be omitted cleanly when room is below SKILL_DESC_MIN_ROOM"),
+            Some("trigger-phrase-taking-remaining-space"),
+        ));
+
+        let body = skills_body(&rows);
+        assert!(
+            body.chars().count() > 3_500,
+            "expected >3,500 chars with 46 skills, got {}",
+            body.chars().count()
+        );
+        for (id, _, _) in &rows {
+            assert!(body.contains(id), "{id} vanished from /skills");
+        }
+        for line in body.lines() {
+            assert!(
+                line.chars().count() <= SKILL_LINE_MAX,
+                "line exceeded {SKILL_LINE_MAX} chars ({}): {line:?}",
+                line.chars().count()
+            );
+            assert!(
+                !line.ends_with(" — …"),
+                "zero-room description stub leaked: {line:?}"
+            );
         }
     }
 
@@ -3628,6 +3777,118 @@ mod tests {
 
         let comp = completion_candidates("/ev", 3, &[], &[], &[]).expect("completion for /ev");
         assert!(comp.candidates.iter().any(|c| c.label == "/eval"));
+    }
+
+    #[test]
+    fn bench_and_unbench_commands_are_listed_with_quark_arg() {
+        let bench_cmd = command("bench").expect("/bench in COMMANDS");
+        assert!(bench_cmd.listed);
+        assert_eq!(bench_cmd.arity, Arity::Line);
+        assert_eq!(bench_cmd.arg, ArgSource::Quark);
+
+        let unbench_cmd = command("unbench").expect("/unbench in COMMANDS");
+        assert!(unbench_cmd.listed);
+        assert_eq!(unbench_cmd.arity, Arity::Line);
+        assert_eq!(unbench_cmd.arg, ArgSource::Quark);
+
+        let comp = completion_candidates("/be", 3, &[], &[], &[]).expect("completion for /be");
+        assert!(comp.candidates.iter().any(|c| c.label == "/bench"));
+        let comp_u = completion_candidates("/unb", 4, &[], &[], &[]).expect("completion for /unb");
+        assert!(comp_u.candidates.iter().any(|c| c.label == "/unbench"));
+    }
+
+    #[test]
+    fn parse_bench_args_handles_defaults_durations_timestamps_and_reasons() {
+        assert!(parse_bench_args("").is_err());
+        assert!(parse_bench_args("   ").is_err());
+
+        assert_eq!(
+            parse_bench_args("@cli-agy-2").unwrap(),
+            BenchArgs {
+                target: "@cli-agy-2".to_string(),
+                duration_spec: "24h".to_string(),
+                reason: String::new(),
+            }
+        );
+
+        assert_eq!(
+            parse_bench_args("@cli-agy-2 2d").unwrap(),
+            BenchArgs {
+                target: "@cli-agy-2".to_string(),
+                duration_spec: "2d".to_string(),
+                reason: String::new(),
+            }
+        );
+
+        assert_eq!(
+            parse_bench_args("@cli-agy-2 2d Opus quota limit").unwrap(),
+            BenchArgs {
+                target: "@cli-agy-2".to_string(),
+                duration_spec: "2d".to_string(),
+                reason: "Opus quota limit".to_string(),
+            }
+        );
+
+        assert_eq!(
+            parse_bench_args("cli-agy-2 2026-12-02T15:00:00Z weekly cap").unwrap(),
+            BenchArgs {
+                target: "cli-agy-2".to_string(),
+                duration_spec: "2026-12-02T15:00:00Z".to_string(),
+                reason: "weekly cap".to_string(),
+            }
+        );
+
+        assert_eq!(
+            parse_bench_args("@cli-agy-2 Opus quota limit").unwrap(),
+            BenchArgs {
+                target: "@cli-agy-2".to_string(),
+                duration_spec: "24h".to_string(),
+                reason: "Opus quota limit".to_string(),
+            }
+        );
+
+        // Invalid numeric specs stay in duration_spec so parse_cooldown_duration rejects them.
+        assert_eq!(
+            parse_bench_args("@cli-agy-2 0h").unwrap().duration_spec,
+            "0h"
+        );
+        assert_eq!(
+            parse_bench_args("@cli-agy-2 -5m").unwrap().duration_spec,
+            "-5m"
+        );
+    }
+
+    #[test]
+    fn format_cooldown_remaining_formats_days_hours_minutes_and_subminute() {
+        let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        assert_eq!(
+            format_cooldown_remaining(now + chrono::Duration::hours(51), now),
+            "2d 3h"
+        );
+        assert_eq!(
+            format_cooldown_remaining(now + chrono::Duration::days(2), now),
+            "2d"
+        );
+        assert_eq!(
+            format_cooldown_remaining(now + chrono::Duration::minutes(134), now),
+            "2h 14m"
+        );
+        assert_eq!(
+            format_cooldown_remaining(now + chrono::Duration::hours(3), now),
+            "3h"
+        );
+        assert_eq!(
+            format_cooldown_remaining(now + chrono::Duration::minutes(38), now),
+            "38m"
+        );
+        assert_eq!(
+            format_cooldown_remaining(now + chrono::Duration::seconds(45), now),
+            "<1m"
+        );
+        assert_eq!(
+            format_cooldown_remaining(now - chrono::Duration::minutes(5), now),
+            "<1m"
+        );
     }
 }
 

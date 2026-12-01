@@ -158,6 +158,149 @@ pub fn should_rotate_session(usage: &hadron_lattice::Usage) -> bool {
     })
 }
 
+/// Engine auto-retries allowed per `(quark, assignment)`.
+const MAX_TURN_AUTO_RETRIES: usize = 2;
+
+/// A retried attempt that fails again with the SAME normalized reason inside this
+/// window is deterministic, not transient: retrying it again only burns another
+/// session and floods the field. Measured: a CLI seat failed 3 assignments with an
+/// identical stream error, each retried twice ~14s apart, all 9 attempts lost.
+/// Genuine stalls take minutes (silence deadline), so they stay retryable.
+const IDENTICAL_FAILURE_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Auto-retry bookkeeping for one `(quark, assignment)`.
+#[derive(Debug, Default)]
+struct AutoRetryState {
+    attempts: usize,
+    last_failure: Option<(String, std::time::Instant)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AutoRetryDecision {
+    /// Retry; carries the 1-based attempt number.
+    Retry(usize),
+    /// [`MAX_TURN_AUTO_RETRIES`] already spent.
+    Exhausted,
+    /// Same reason as the previous failure, inside [`IDENTICAL_FAILURE_WINDOW`].
+    RapidIdentical,
+}
+
+/// Whether `bytes[i..]` begins a canonical 36-byte UUID (`8-4-4-4-12` hex) on token boundaries.
+fn is_uuid_at(bytes: &[u8], i: usize) -> bool {
+    if i + 36 > bytes.len() {
+        return false;
+    }
+    if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+        return false;
+    }
+    if i + 36 < bytes.len() && bytes[i + 36].is_ascii_alphanumeric() {
+        return false;
+    }
+    for (offset, &b) in bytes[i..i + 36].iter().enumerate() {
+        if matches!(offset, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// If `bytes[i..]` begins a standalone hex token (`>= 8` hex chars containing at least one digit)
+/// on alphanumeric boundaries, return its byte length.
+fn hex_token_len_at(bytes: &[u8], i: usize) -> Option<usize> {
+    if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    let mut j = i;
+    let mut has_digit = false;
+    while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+        if bytes[j].is_ascii_digit() {
+            has_digit = true;
+        }
+        j += 1;
+    }
+    let len = j - i;
+    if len >= 8 && has_digit && (j == bytes.len() || !bytes[j].is_ascii_alphanumeric()) {
+        Some(len)
+    } else {
+        None
+    }
+}
+
+/// An error's reason with its volatile parts (UUIDs, hex IDs, durations, counts) folded away,
+/// so "silent for 183s" / "silent for 191s" and two `agy` `error_message` envelopes carrying
+/// distinct `conversation_id` UUIDs compare equal.
+fn normalize_retry_reason(err: &str) -> String {
+    let mut folded = String::with_capacity(err.len().min(320));
+    let bytes = err.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if is_uuid_at(bytes, i) {
+            folded.push_str("<uuid>");
+            i += 36;
+        } else if let Some(len) = hex_token_len_at(bytes, i) {
+            folded.push_str("<hex>");
+            i += len;
+        } else if let Some(ch) = err[i..].chars().next() {
+            folded.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+        if folded.len() >= 320 {
+            break;
+        }
+    }
+
+    let mut out = String::with_capacity(folded.len().min(256));
+    let mut prev_digit = false;
+    let mut prev_space = false;
+    for ch in folded.chars().flat_map(char::to_lowercase) {
+        if ch.is_ascii_digit() {
+            if !prev_digit {
+                out.push('#');
+            }
+            prev_digit = true;
+            prev_space = false;
+        } else if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+            }
+            prev_space = true;
+            prev_digit = false;
+        } else {
+            out.push(ch);
+            prev_digit = false;
+            prev_space = false;
+        }
+        if out.len() >= 256 {
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+impl AutoRetryState {
+    fn decide(&mut self, err: &str, now: std::time::Instant) -> AutoRetryDecision {
+        let reason = normalize_retry_reason(err);
+        if self.attempts >= MAX_TURN_AUTO_RETRIES {
+            return AutoRetryDecision::Exhausted;
+        }
+        let rapid_identical = self.last_failure.as_ref().is_some_and(|(prev, at)| {
+            *prev == reason && now.saturating_duration_since(*at) < IDENTICAL_FAILURE_WINDOW
+        });
+        if rapid_identical {
+            return AutoRetryDecision::RapidIdentical;
+        }
+        self.attempts += 1;
+        self.last_failure = Some((reason, now));
+        AutoRetryDecision::Retry(self.attempts)
+    }
+}
+
 /// Whether a quark worktree's superseded branch (`old_assignment`) should be run through
 /// `merge_gate` before cutting the next assignment's branch.
 ///
@@ -326,8 +469,7 @@ impl super::Engine {
         // Tracks engine-level auto-retries per (quark, assignment) when a worktree-backed
         // turn hits a transient stall/silence deadline or stream error, preserving its
         // branch commits and continuing overnight work without stranding the run.
-        const MAX_TURN_AUTO_RETRIES: usize = 2;
-        let mut turn_auto_retries: HashMap<(QuarkId, Option<ulid::Ulid>), usize> = HashMap::new();
+        let mut turn_auto_retries: HashMap<(QuarkId, Option<ulid::Ulid>), AutoRetryState> = HashMap::new();
         // The first turn error wins; siblings still run to completion (and still get
         // their terminal status) so a single failure can't strand the rest as
         // forever-Excited in the field.
@@ -342,6 +484,7 @@ impl super::Engine {
             // Stop *starting* work once we're aborting or out of budget — but keep
             // looping, so already-running turns are drained rather than dropped.
             if first_err.is_none() && !backstop {
+                self.refresh_roster_energy();
                 let mut events = read_events(&self.field_path)?;
 
                 // The human's force-restart, serviced on the same re-read the poll
@@ -688,6 +831,84 @@ impl super::Engine {
                             &format!("{} is disabled — skipping the turn addressed to it", target.as_str()),
                         );
                         self.park_blocked(&target).await?;
+                        continue;
+                    }
+
+                    if self.roster.iter().any(|c| {
+                        c.id == target && c.energy == hadron_lattice::EnergyState::Depleted
+                    }) {
+                        let trigger_id = driver.as_ref().map(|d| d.assignment);
+                        let orch_id = self.orchestrator_id().filter(|o| o != &target);
+                        let dispatched_by_orch =
+                            orch_id.as_ref().zip(trigger_id).is_some_and(|(o, tid)| {
+                                events
+                                    .iter()
+                                    .any(|e| e.id == tid && e.from == Actor::Quark(o.clone()))
+                            });
+                        let notice_to = if dispatched_by_orch { orch_id } else { None };
+                        let reason = self
+                            .depletion_reasons
+                            .get(&target)
+                            .map(String::as_str)
+                            .unwrap_or("quota exhausted or cooldown active");
+                        let available_peers: Vec<String> = self
+                            .roster
+                            .iter()
+                            .filter(|c| {
+                                c.id != target
+                                    && c.energy != hadron_lattice::EnergyState::Depleted
+                                    && self.is_enabled(&c.id)
+                            })
+                            .map(|c| {
+                                let name = c.display_name.as_deref().unwrap_or(c.id.as_str());
+                                format!("@{name}")
+                            })
+                            .collect();
+                        let peers_note = if available_peers.is_empty() {
+                            "no other enabled available peers".to_string()
+                        } else {
+                            format!("available peers: {}", available_peers.join(", "))
+                        };
+                        term::warn(
+                            Source::Gluon,
+                            &format!("{} is depleted/benched ({reason}) — skipping turn", target.as_str()),
+                        );
+                        let target_tag = format!("`@{}`", target.as_str());
+                        let already_notified = trigger_id.is_some_and(|tid| {
+                            events.iter().any(|e| {
+                                e.from == Actor::Gluon
+                                    && e.severity == Some(hadron_lattice::Severity::Warning)
+                                    && e.answers == Some(tid)
+                                    && matches!(&e.kind, Kind::Message { body } if body.contains(&target_tag))
+                            })
+                        });
+                        if !already_notified {
+                            let body = format!(
+                                "Quark `@{}` is depleted/benched ({reason}); skipping dispatch — {peers_note}.",
+                                target.as_str(),
+                            );
+                            self.append(
+                                Event::new(Actor::Gluon, notice_to, Kind::Message { body })
+                                    .with_severity(hadron_lattice::Severity::Warning)
+                                    .answering(trigger_id),
+                            )
+                            .await?;
+                        }
+                        if let Some(tid) = trigger_id {
+                            self.append(
+                                Event::new(
+                                    Actor::Quark(target.clone()),
+                                    None,
+                                    Kind::Status {
+                                        state: QuarkState::Blocked,
+                                    },
+                                )
+                                .answering(Some(tid)),
+                            )
+                            .await?;
+                        } else {
+                            self.park_blocked(&target).await?;
+                        }
                         continue;
                     }
 
@@ -1128,7 +1349,7 @@ impl super::Engine {
                         }
                     }
 
-                    let projection = self.projection_for(
+                    let projection = self.build_projection(
                         &events,
                         &target,
                         driver.as_ref(),
@@ -1160,17 +1381,23 @@ impl super::Engine {
                                 && e.answers == Some(driver.assignment)
                         });
                         if !already_recorded {
-                            dispatch_batch.push(
-                                Event::new(
-                                    Actor::Gluon,
-                                    Some(target.clone()),
-                                    Kind::Assign {
-                                        task: driver.task.clone(),
-                                        invariants: driver.invariants.clone(),
-                                    },
-                                )
-                                .with_answers(driver.assignment),
-                            );
+                            let mut assign_ev = Event::new(
+                                Actor::Gluon,
+                                Some(target.clone()),
+                                Kind::Assign {
+                                    task: driver.task.clone(),
+                                    invariants: driver.invariants.clone(),
+                                },
+                            )
+                            .with_answers(driver.assignment);
+                            if let Some(skill_id) = projection
+                                .active_skill
+                                .as_deref()
+                                .and_then(crate::eval::extract_recorded_skill_header)
+                            {
+                                assign_ev = assign_ev.with_skill(skill_id);
+                            }
+                            dispatch_batch.push(assign_ev);
                         }
                     }
 
@@ -1488,17 +1715,27 @@ impl super::Engine {
                         }
                         let err_str = format!("{err:#}");
                         if tree.is_some()
+                            && !crate::adapter::cli::is_hard_quota_error(&err_str)
                             && (crate::adapter::cli::is_retryable_cli_error(&err_str)
                                 || err_str
                                     .to_lowercase()
                                     .contains("quark stream failed with error steps"))
                         {
-                            let retries = turn_auto_retries
+                            let decision = turn_auto_retries
                                 .entry((target.clone(), assignment))
-                                .or_insert(0);
-                            if *retries < MAX_TURN_AUTO_RETRIES {
-                                *retries += 1;
-                                let attempt_num = *retries;
+                                .or_default()
+                                .decide(&err_str, std::time::Instant::now());
+                            if decision == AutoRetryDecision::RapidIdentical {
+                                term::warn(
+                                    Source::Gluon,
+                                    &format!(
+                                        "not auto-retrying {}: identical failure within {}s of the last attempt — deterministic, not transient",
+                                        target.as_str(),
+                                        IDENTICAL_FAILURE_WINDOW.as_secs()
+                                    ),
+                                );
+                            }
+                            if let AutoRetryDecision::Retry(attempt_num) = decision {
                                 exchanges = exchanges.saturating_sub(1);
                                 if let Some(t) = tree.as_ref() {
                                     let _ = crate::worktree::checkpoint_atomic_step(
@@ -1534,10 +1771,11 @@ impl super::Engine {
                                 "WIP checkpoint before turn error",
                             );
                         }
+                        let err_to = self.orchestrator_id().filter(|orch_id| orch_id != &target);
                         let err_msg = self.format_error_message(&target, &err);
                         let _ = self
                             .append(
-                                Event::new(Actor::Gluon, None, Kind::Message { body: err_msg })
+                                Event::new(Actor::Gluon, err_to, Kind::Message { body: err_msg })
                                     .with_severity(hadron_lattice::Severity::Error),
                             )
                             .await;
@@ -1971,6 +2209,15 @@ pub(super) fn should_defer_orchestrator_fan_in(
     if has_unanswered_escalation {
         return false;
     }
+    let has_unanswered_gluon_error = events.iter().enumerate().any(|(idx, e)| {
+        e.from == Actor::Gluon
+            && e.severity == Some(hadron_lattice::Severity::Error)
+            && e.to.as_ref() == Some(orchestrator)
+            && !crate::router::is_request_answered(&events[idx + 1..], e, orchestrator)
+    });
+    if has_unanswered_gluon_error {
+        return false;
+    }
     events.iter().any(|e| {
         e.id == d.assignment
             && matches!(&e.from, Actor::Quark(sender) if sender != orchestrator)
@@ -1981,6 +2228,37 @@ pub(super) fn should_defer_orchestrator_fan_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_retry_aborts_a_rapid_identical_failure() {
+        let t0 = std::time::Instant::now();
+        let err = "quark stream failed with error steps: quark stream entered error state";
+        let mut s = AutoRetryState::default();
+        assert_eq!(s.decide(err, t0), AutoRetryDecision::Retry(1));
+        // The retried attempt fails the same way 14s later: deterministic → stop.
+        let t1 = t0 + std::time::Duration::from_secs(14);
+        assert_eq!(s.decide(err, t1), AutoRetryDecision::RapidIdentical);
+    }
+
+    #[test]
+    fn auto_retry_keeps_retrying_distinct_or_slow_failures() {
+        let t0 = std::time::Instant::now();
+        let mut s = AutoRetryState::default();
+        assert_eq!(s.decide("gRPC EOF from upstream", t0), AutoRetryDecision::Retry(1));
+        // A DIFFERENT reason, fast: still transient-looking → retry.
+        let t1 = t0 + std::time::Duration::from_secs(5);
+        assert_eq!(s.decide("503 service unavailable", t1), AutoRetryDecision::Retry(2));
+        // Budget spent.
+        assert_eq!(s.decide("anything", t1), AutoRetryDecision::Exhausted);
+
+        // Same reason but after a genuine multi-minute stall → retry; volatile numbers
+        // ("183s" vs "191s") normalize to the same reason.
+        let mut s = AutoRetryState::default();
+        assert_eq!(s.decide("quark went silent for 183s", t0), AutoRetryDecision::Retry(1));
+        let later = t0 + std::time::Duration::from_secs(200);
+        assert_eq!(s.decide("quark went silent for 191s", later), AutoRetryDecision::Retry(2));
+        assert_eq!(normalize_retry_reason("Silent  for 183s"), normalize_retry_reason("silent for 9s"));
+    }
 
     #[tokio::test]
     async fn until_silent_triggers_fast_error_deadline_on_error_activity() {
@@ -2399,5 +2677,384 @@ mod tests {
             &in_flight,
             &in_gate,
         ));
+    }
+
+    #[tokio::test]
+    async fn assign_event_records_actually_injected_skill_on_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let field = dir.path().join("field.jsonl");
+        let w = QuarkId::new("worker");
+        crate::field::append_event(
+            &field,
+            &Event::new(
+                Actor::Human,
+                None,
+                Kind::ModeSet {
+                    mode: hadron_lattice::Mode::Bypass,
+                },
+            ),
+        )
+        .unwrap();
+        let m1 = Event::new(
+            Actor::Human,
+            None,
+            Kind::Message {
+                body: "@worker write a plan for the new config loader".to_string(),
+            },
+        );
+        crate::field::append_event(&field, &m1).unwrap();
+        let mut engine = Engine::new(
+            field.clone(),
+            vec![Box::new(crate::mock::MockQuark::repeating(
+                w.clone(),
+                Flavor::Worker,
+                "done",
+            ))],
+            8,
+        );
+        engine.run_until_quiesce().await.unwrap();
+
+        let m2 = Event::new(
+            Actor::Human,
+            None,
+            Kind::Message {
+                body: "@worker check the README typo".to_string(),
+            },
+        );
+        crate::field::append_event(&field, &m2).unwrap();
+        engine.run_until_quiesce().await.unwrap();
+
+        let assigns: Vec<Event> = read_events(&field)
+            .unwrap()
+            .into_iter()
+            .filter(|e| matches!(e.kind, Kind::Assign { .. }))
+            .collect();
+        assert_eq!(assigns.len(), 2);
+        assert_eq!(assigns[0].answers, Some(m1.id));
+        assert_eq!(assigns[0].skill.as_deref(), Some("writing-plans"));
+        assert_eq!(assigns[1].answers, Some(m2.id));
+        assert_eq!(assigns[1].skill, None);
+    }
+
+    #[test]
+    fn refresh_roster_energy_flips_depleted_and_recovers_on_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let field = dir.path().join(".hadron").join("field.jsonl");
+        std::fs::create_dir_all(field.parent().unwrap()).unwrap();
+        let quota_dir = hadron_lattice::quota::quota_dir(&field);
+        let q1 = QuarkId::new("w1");
+        let q2 = QuarkId::new("w2");
+
+        let mut engine = Engine::new(
+            field.clone(),
+            vec![
+                Box::new(crate::mock::MockQuark::repeating(q1.clone(), Flavor::Worker, "ok")),
+                Box::new(crate::mock::MockQuark::repeating(q2.clone(), Flavor::Worker, "ok")),
+            ],
+            4,
+        );
+        engine.roster[0].model = "claude-opus-5-5-high".to_string();
+        engine.roster[1].model = "gemini-4-hydrogen".to_string();
+
+        // Active cooldown benches q1; depleted 3p-weekly in q2's file does NOT deplete gemini model.
+        let future = chrono::Utc::now() + chrono::Duration::hours(6);
+        hadron_lattice::quota::set_cooldown(&quota_dir, &q1, future, "Opus limit").unwrap();
+        hadron_lattice::quota::save(
+            &quota_dir,
+            &q2,
+            &[
+                hadron_lattice::QuotaBucket {
+                    key: "3p-weekly".to_string(),
+                    remaining_fraction: 0.0,
+                    reset_time: Some(future),
+                },
+                hadron_lattice::QuotaBucket {
+                    key: "gemini-weekly".to_string(),
+                    remaining_fraction: 0.5,
+                    reset_time: Some(future),
+                },
+            ],
+        )
+        .unwrap();
+
+        engine.refresh_roster_energy();
+        assert_eq!(engine.roster[0].energy, hadron_lattice::EnergyState::Depleted);
+        assert_eq!(engine.roster[1].energy, hadron_lattice::EnergyState::Available);
+        assert!(engine.depletion_reasons.contains_key(&q1));
+
+        // Expired cooldown + depleted gemini bucket flips q1 Available and q2 Depleted.
+        let past = chrono::Utc::now() - chrono::Duration::minutes(5);
+        hadron_lattice::quota::set_cooldown(&quota_dir, &q1, past, "expired").unwrap();
+        hadron_lattice::quota::save(
+            &quota_dir,
+            &q2,
+            &[hadron_lattice::QuotaBucket {
+                key: "gemini-weekly".to_string(),
+                remaining_fraction: 0.0,
+                reset_time: Some(future),
+            }],
+        )
+        .unwrap();
+
+        engine.refresh_roster_energy();
+        assert_eq!(engine.roster[0].energy, hadron_lattice::EnergyState::Available);
+        assert_eq!(engine.roster[1].energy, hadron_lattice::EnergyState::Depleted);
+        assert!(!engine.depletion_reasons.contains_key(&q1));
+        assert!(engine.depletion_reasons.contains_key(&q2));
+
+        // Clearing / expiring q2's bucket flips q2 back to Available.
+        hadron_lattice::quota::save(
+            &quota_dir,
+            &q2,
+            &[hadron_lattice::QuotaBucket {
+                key: "gemini-weekly".to_string(),
+                remaining_fraction: 0.0,
+                reset_time: Some(past),
+            }],
+        )
+        .unwrap();
+        engine.refresh_roster_energy();
+        assert_eq!(engine.roster[1].energy, hadron_lattice::EnergyState::Available);
+    }
+
+    #[tokio::test]
+    async fn dispatch_skips_depleted_worker_notifies_orchestrator_and_excludes_from_handoff_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let field = dir.path().join(".hadron").join("field.jsonl");
+        std::fs::create_dir_all(field.parent().unwrap()).unwrap();
+        let quota_dir = hadron_lattice::quota::quota_dir(&field);
+
+        let orch = QuarkId::new("orch");
+        let w_dep = QuarkId::new("cli-agy-2");
+        let w_ok = QuarkId::new("acp-agy");
+
+        let future = chrono::Utc::now() + chrono::Duration::hours(24);
+        hadron_lattice::quota::set_cooldown(&quota_dir, &w_dep, future, "Opus limit").unwrap();
+
+        let dep_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        struct CountingQuark {
+            id: QuarkId,
+            calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl crate::quark::Quark for CountingQuark {
+            fn id(&self) -> QuarkId {
+                self.id.clone()
+            }
+            fn flavor(&self) -> Flavor {
+                Flavor::Worker
+            }
+            fn energy(&self) -> hadron_lattice::EnergyState {
+                hadron_lattice::EnergyState::Available
+            }
+            async fn excite(
+                &mut self,
+                _turn: hadron_lattice::Projection,
+            ) -> anyhow::Result<TurnOutcome> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(TurnOutcome::default())
+            }
+        }
+
+        // Orchestrator dispatches to the depleted worker on turn 1, then sees the Gluon
+        // warning on turn 2 and hands back to the human.
+        let orch_dispatch = Event::new(
+            Actor::Quark(orch.clone()),
+            Some(w_dep.clone()),
+            Kind::Message {
+                body: "@cli-agy-2 implement task".to_string(),
+            },
+        );
+        crate::field::append_event(&field, &orch_dispatch).unwrap();
+
+        let mut engine = Engine::new(
+            field.clone(),
+            vec![
+                Box::new(crate::mock::MockQuark::repeating(
+                    orch.clone(),
+                    Flavor::Orchestrator,
+                    "Noted, rerouting to @acp-agy.",
+                )),
+                Box::new(CountingQuark {
+                    id: w_dep.clone(),
+                    calls: dep_calls.clone(),
+                }),
+                Box::new(crate::mock::MockQuark::repeating(
+                    w_ok.clone(),
+                    Flavor::Worker,
+                    "ok",
+                )),
+            ],
+            8,
+        );
+
+        engine.run_until_quiesce().await.unwrap();
+
+        assert_eq!(
+            dep_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "depleted worker must never be excited"
+        );
+
+        let events = read_events(&field).unwrap();
+        let warn = events
+            .iter()
+            .find(|e| {
+                e.from == Actor::Gluon
+                    && e.severity == Some(hadron_lattice::Severity::Warning)
+                    && e.answers == Some(orch_dispatch.id)
+            })
+            .expect("Gluon warning answering the orchestrator dispatch");
+        assert_eq!(warn.to.as_ref(), Some(&orch));
+        if let Kind::Message { body } = &warn.kind {
+            assert!(body.contains("cli-agy-2"), "{body}");
+            assert!(body.contains("acp-agy"), "should list available peers: {body}");
+        } else {
+            panic!("expected Kind::Message warning");
+        }
+
+        // Handoff.peers in projection_for excludes the depleted worker.
+        let handoff_driver = Driver {
+            assignment: ulid::Ulid::new(),
+            task: "write a plan for auth".into(),
+            invariants: vec![],
+        };
+        let proj = engine.projection_for(&events, &orch, Some(&handoff_driver), String::new(), None);
+        let skill = proj.active_skill.unwrap_or_default();
+        assert!(!skill.contains("`@cli-agy-2`"), "depleted peer must not be in Handoff.peers: {skill}");
+        assert!(skill.contains("`@acp-agy`"), "available peer should be in Handoff.peers: {skill}");
+
+        // Direct human dispatch to the depleted worker emits `to: None` (non-orchestrator wake).
+        let human_dispatch = Event::new(
+            Actor::Human,
+            None,
+            Kind::Message {
+                body: "@cli-agy-2 try again".to_string(),
+            },
+        );
+        crate::field::append_event(&field, &human_dispatch).unwrap();
+        engine.run_until_quiesce().await.unwrap();
+        assert_eq!(dep_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let events_after = read_events(&field).unwrap();
+        let human_warn = events_after
+            .iter()
+            .find(|e| {
+                e.from == Actor::Gluon
+                    && e.severity == Some(hadron_lattice::Severity::Warning)
+                    && e.answers == Some(human_dispatch.id)
+            })
+            .expect("Gluon warning answering the human dispatch");
+        assert_eq!(human_warn.to, None);
+    }
+
+    #[test]
+    fn auto_retry_aborts_rapid_identical_failure_across_distinct_uuids() {
+        let t0 = std::time::Instant::now();
+        let err1 = r#"quark stream failed with error steps: {"event":"step_update","step_update":{"conversation_id":"438f29d7-d9e8-4f56-b8d2-524a56444fe9","step_index":1,"state":"DONE","step_type":"error_message"}}"#;
+        let err2 = r#"quark stream failed with error steps: {"event":"step_update","step_update":{"conversation_id":"2a451ccc-1402-44fb-a14f-8664624b7a45","step_index":1,"state":"DONE","step_type":"error_message"}}"#;
+        assert_eq!(normalize_retry_reason(err1), normalize_retry_reason(err2));
+        // Long hex IDs fold when they contain a digit, while plain alpha words ("feedback") stay intact.
+        assert_eq!(
+            normalize_retry_reason("request deadbeef01 failed"),
+            normalize_retry_reason("request 98765432ab failed")
+        );
+        assert!(normalize_retry_reason("feedback loop").contains("feedback"));
+
+        let mut s = AutoRetryState::default();
+        assert_eq!(s.decide(err1, t0), AutoRetryDecision::Retry(1));
+        let t1 = t0 + std::time::Duration::from_secs(9);
+        assert_eq!(s.decide(err2, t1), AutoRetryDecision::RapidIdentical);
+    }
+
+    #[test]
+    fn projection_excludes_disabled_seats_and_uses_display_names_in_handoff_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let field = dir.path().join(".hadron").join("field.jsonl");
+        std::fs::create_dir_all(field.parent().unwrap()).unwrap();
+
+        let orch = QuarkId::new("cli-agy");
+        let active_worker = QuarkId::new("acp-agy");
+        let disabled_worker = QuarkId::new("acp-claude-2");
+        let depleted_worker = QuarkId::new("cli-agy-2");
+
+        let mut engine = Engine::new(
+            field.clone(),
+            vec![
+                Box::new(crate::mock::MockQuark::repeating(
+                    orch.clone(),
+                    Flavor::Orchestrator,
+                    "ok",
+                )),
+                Box::new(crate::mock::MockQuark::repeating(
+                    active_worker.clone(),
+                    Flavor::Worker,
+                    "ok",
+                )),
+                Box::new(crate::mock::MockQuark::repeating(
+                    disabled_worker.clone(),
+                    Flavor::Worker,
+                    "ok",
+                )),
+                Box::new(crate::mock::MockQuark::repeating(
+                    depleted_worker.clone(),
+                    Flavor::Worker,
+                    "ok",
+                )),
+            ],
+            8,
+        );
+        for card in &mut engine.roster {
+            match card.id.as_str() {
+                "cli-agy" => {
+                    card.display_name = Some("Agy".into());
+                    card.model = "gemini-4-neon-high".into();
+                }
+                "acp-agy" => {
+                    card.display_name = Some("Antigravity".into());
+                    card.model = "gemini-4-hydrogen".into();
+                }
+                "acp-claude-2" => {
+                    card.display_name = Some("Sonnet".into());
+                    card.model = "sonnet".into();
+                }
+                "cli-agy-2" => {
+                    card.display_name = Some("Opus".into());
+                    card.model = "claude-opus-5-5-high".into();
+                    card.energy = hadron_lattice::EnergyState::Depleted;
+                }
+                _ => {}
+            }
+        }
+        engine.set_enabled(&disabled_worker, false);
+
+        let driver = Driver {
+            assignment: ulid::Ulid::new(),
+            task: "write a plan for auth".into(),
+            invariants: vec![],
+        };
+        let proj = engine.projection_for(&[], &orch, Some(&driver), String::new(), None);
+        let prompt = crate::adapter::prompt::build(&proj, &orch);
+
+        assert!(
+            !prompt.contains("@Sonnet"),
+            "disabled seat must not be advertised as available in # Roster:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("- `@Antigravity` (worker, gemini-4-hydrogen) — available"),
+            "enabled available worker must render in # Roster:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("- `@Opus` (worker, claude-opus-5-5-high) — (depleted)"),
+            "enabled depleted worker must render as (depleted) in # Roster:\n{prompt}"
+        );
+        let skill = proj.active_skill.unwrap_or_default();
+        assert!(
+            skill.contains("`@Antigravity`"),
+            "Who can take the next step must use display name `@Antigravity`: {skill}"
+        );
+        assert!(
+            !skill.contains("`@acp-agy`"),
+            "Who can take the next step must not fall back to raw id when display_name is set: {skill}"
+        );
     }
 }

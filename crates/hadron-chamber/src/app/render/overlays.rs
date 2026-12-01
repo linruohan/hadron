@@ -20,6 +20,63 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.63",
+        date: Some("2026-11-30"),
+        added: &[],
+        changed: &[
+            "Shared-target/ Gate Serialization, Workspace Atomic JSON Writes & Pure Display-Only Render Cleanup (hadron-gluon, hadron-lattice, hadron-chamber, hadron-gatekeeper): Serialized shared-target merge-gate cargo test concurrency to 1 permit unless HADRON_GATE_CACHE_ISOLATION=1, defaulted hadron-gluon eval to .hadron/field.jsonl with --field support, consolidated remaining ad-hoc .tmp JSON writers (RPC metadata, tournament, bakeoff, registry cache, visualizer cache) onto json_store::write_json_atomic, moved probe_gluon_running out of overlays.rs into reload.rs, clarified DreamSummary actionable health advisories vs MCP-untracked cold notes in Stats, and pruned dead gatekeeper functions",
+        ],
+        fixed: &[
+            "Gatekeeper SSOT #[cfg(test)] Brace-Depth Tracking & claim_auditor Precision (hadron-gatekeeper): Shared string/comment/char-literal-aware cfg_test.rs tracking across invariant_linter, liveness, and red_team so production code after inline #[cfg(test)] blocks is scanned, non-secret red-team heuristics skip inline #[cfg(test)] while SecretLeak stays global, and claim_auditor ranks real test runs above --no-run/cargo check while flagging --bin-only mismatches",
+            "Off-Thread Chamber Slash-Command I/O & FieldWriteQueue-Serialized /resume (hadron-chamber): Offloaded /health, /clear-history, /export, /add-skill, /learn*, and FieldWriteQueue-serialized /resume disk/process I/O off the UI thread with explicit chat error surfacing",
+        ],
+    },
+    Release {
+        version: "0.33.62",
+        date: Some("2026-11-30"),
+        added: &[
+            "Hardened InvariantLinter & Polyglot AST Callers (hadron-gatekeeper, hadron-forge): Added Untracked .hadron/ Guard, brace-depth #[cfg(test)] tracking with conservative @@ resets, expanded is_chamber_ui_path across app/settings/, app/widgets.rs, and app/mod.rs, and extended ast_symbols qualified caller matching to Go, C/C++, Ruby, and PHP",
+        ],
+        changed: &[
+            "Single-Root hadron-chamber Crate & Atomic json_store Consolidation (hadron-chamber, hadron-lattice): Collapsed dual lib.rs/main.rs crate roots into single-root lib.rs + thin main.rs wrapper (launcher.rs + structural guard test) and migrated remaining ad-hoc .tmp writes in clipboard, team/io, live, nucleus_usage, and schedules onto json_store::write_json_atomic",
+        ],
+        fixed: &[
+            "Swarm Error Fidelity, UUID-Safe Retry Deduplication & Honest # Roster (hadron-gluon): Preserved subprocess stderr over metadata-only step_update envelopes in stream_error_cause, folded UUIDs/hex tokens in normalize_retry_reason for RapidIdentical aborts, excluded disabled seats from # Roster, and rendered display names in ## Who can take the next step",
+            "Merge Gate WSLENV / cache_guard Ordering & Shared-target/ Mtime Refresh (hadron-gluon): Ordered cache_guard before WSLENV assembly (gating -C metadata salting behind HADRON_GATE_CACHE_ISOLATION=1 on shared target/) and added touch_changed_crate_entrypoints before streaming gate runs",
+            "Off-Thread Chamber Settings Skills I/O (hadron-chamber): Offloaded app/settings/identity.rs custom skills scan/create/delete onto cx.background_executor() backed by cached_custom_skills with sanitize_skill_name path safety and error toasts",
+        ],
+    },
+    Release {
+        version: "0.33.61",
+        date: Some("2026-11-30"),
+        added: &[
+            "Live Quota-Aware Cooldowns, /bench & /unbench Commands, and Roster BENCHED Badges (hadron-lattice, hadron-gluon, hadron-chamber): Added schema-v1 CooldownStore (cooldowns.json), SSOT is_bucket_live / depleted_bucket_for_model / energy_state_from_buckets, atomic json_store writes for quota & prompt_cost, Engine::refresh_roster_energy depleted dispatch skip & hard-quota error classification, /bench & /unbench off-thread commands, and in-memory Roster BENCHED pills",
+            "Automated always.md Invariant Enforcement in InvariantLinter (hadron-gatekeeper): Enforced WSL-Wrapped Git/GH and UI Render-Thread I/O Guard in lint_diff with #[cfg(test)] and background_executor tracking",
+        ],
+        changed: &[
+            "Dead-Scaffolding Pruning (hadron-gatekeeper, hadron-gluon, hadron-lattice): Pruned zero-caller mutation, benchmark_guard, gluon preon_evolution, and subchannel modules",
+        ],
+        fixed: &[
+            "Production WSL git & gh Wrapping Bypasses (hadron-gluon, hadron-chamber): Routed ast_healer.rs git rebase --continue through wsl::git_command and Chamber /pr gh calls through wsl::wsl_aware_command",
+        ],
+    },
+    Release {
+        version: "0.33.60",
+        date: Some("2026-11-30"),
+        added: &[
+            "Ground-Truth hadron-gluon eval Metrics (hadron-gluon): Stamped injected Event.skill onto Kind::Assign events on dispatch, updated evaluate_skills to score recorded ground-truth skills with legacy fallback, and updated evaluate_gate_outcomes to read structured Event.receipt verdicts without double-counting follow-up Gluon prose",
+        ],
+        changed: &[
+            "Dead-Module Pruning & Uncapped /skills Scaling (hadron-gluon, hadron-gatekeeper, hadron-chamber): Pruned unwired PromptDistiller and MutationQuarkTracker modules and replaced the 3,500-char /skills cap with per-row SKILL_LINE_MAX clipping",
+        ],
+        fixed: &[
+            "Silent Worker-Error Swallowing & Chamber Error Alerts (hadron-gluon, hadron-chamber): Addressed worker turn-error notices directly to @orchestrator, bypassed fan-in deferral on unanswered Gluon errors, coalesced unaddressed Gluon alerts in driver_for, and fixed Chamber sync_view (newest_new_chat_row + classify_chat_alert) to trigger urgent error cues/notifications ignoring trailing status rows",
+            "Merge Gate Hardening & Red-Gate Diagnostics (hadron-gatekeeper, hadron-gluon): Prevented ShadowGate from caching failed test runs, unified audit_pre_land_diff across all 3 MergeStrategy modes, scoped non-secret RedTeamAuditor heuristics off tests/docs with redacted markdown findings, prioritized failure sections in combine_output_tails, and excluded cargo summary lines from compiler-error diagnostics",
+            "ACP LoopWatchdog, CLI Stream Error Preservation & Smart Auto-Retry (hadron-gluon): Wired per-turn AcpLoopGuard into AcpQuark, preserved CLI stderr/error-step causes in stream_error_cause, and stopped blind rapid (<30s) identical auto-retries via AutoRetryState",
+            "Chamber Nucleus Graph Remediation & /settle Background I/O (hadron-chamber): Offloaded all 7 Nucleus Graph remediation click handlers and /settle / /vocabulary disk writes onto background_executor() with sequence guards and explicit error surfacing",
+        ],
+    },
+    Release {
         version: "0.33.59",
         date: Some("2026-11-29"),
         added: &[
@@ -2190,52 +2247,6 @@ impl super::Chamber {
                             ),
                     ),
             )
-    }
-
-
-    /// Best-effort, read-only probe of whether `hadron-gluon` currently holds
-    /// `gluon.lock` — the same flock check `main.rs` runs once at chamber startup
-    /// (`gluon_running`), made callable live each time the Process Manager opens.
-    /// Any lock this acquires is released immediately; it never blocks the daemon.
-    /// `pub(in crate::app)` (not private) so the 400ms reload tick (`app::reload`,
-    /// a sibling of `app::render`, not a descendant) can poll it for the "gluon
-    /// stopped" banner, not just this module.
-    pub(in crate::app) fn probe_gluon_running(field_path: &std::path::Path) -> bool {
-        let field_dir = hadron_lattice::hadron_dir_of(field_path);
-        let lock_path = field_dir.join("gluon.lock");
-        if !lock_path.exists() {
-            return false;
-        }
-        if let Ok(content) = std::fs::read_to_string(&lock_path) {
-            if let Some(first_line) = content.lines().next() {
-                if let Ok(pid) = first_line.trim().parse::<u32>() {
-                    if hadron_lattice::sys::inspect::is_process_alive_in_dir(pid, &field_dir) {
-                        return true;
-                    }
-                }
-            }
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            let Ok(file) = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&lock_path)
-            else {
-                return false;
-            };
-            let fd = file.as_raw_fd();
-            let acquired = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0;
-            if acquired {
-                unsafe { libc::flock(fd, libc::LOCK_UN) };
-            }
-            !acquired
-        }
-        #[cfg(not(unix))]
-        {
-            false
-        }
     }
 
     /// Live rows for the Process Manager overlay: Chamber UI, Gluon daemon,

@@ -313,6 +313,38 @@ impl super::Engine {
             .collect()
     }
 
+    /// Unanswered unaddressed (`to: None`) `Actor::Gluon` `Message` events that explicitly
+    /// mention `target` (such as scheduled tasks, panics, or legacy worker error alerts),
+    /// returned in chronological `(event_index, &Event)` order.
+    fn unanswered_gluon_alerts_for<'a>(
+        &self,
+        events: &'a [Event],
+        target: &QuarkId,
+    ) -> Vec<(usize, &'a Event)> {
+        let preons = self.loaded_preons();
+        events
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, e)| {
+                let Kind::Message { body } = &e.kind else {
+                    return None;
+                };
+                if e.from != Actor::Gluon || e.to.is_some() {
+                    return None;
+                }
+                if !parse_all_addressees(body, &self.roster, None, &preons).contains(target) {
+                    return None;
+                }
+                if Self::has_answered(&events[idx + 1..], target, e.id)
+                    || Self::answered_via_coalesced_assign(events, idx, target)
+                {
+                    return None;
+                }
+                Some((idx, e))
+            })
+            .collect()
+    }
+
     /// Has the orchestrator `addressee` already answered the human `@team` broadcast at
     /// `events[idx]` by synthesizing the workers' replies to it?
     ///
@@ -577,30 +609,57 @@ impl super::Engine {
 
         if is_orch {
             let unanswered_human = self.unanswered_human_messages_for(events, target);
-            if !unanswered_human.is_empty() {
-                let undispatched_addressed =
-                    Self::undispatched_addressed_messages(events, target, &unanswered_triggers);
+            let unanswered_gluon_alerts = self.unanswered_gluon_alerts_for(events, target);
+            let undispatched_addressed =
+                Self::undispatched_addressed_messages(events, target, &unanswered_triggers);
 
-                if !undispatched_addressed.is_empty()
+            let has_unanswered_human = !unanswered_human.is_empty();
+            let has_unanswered_gluon = !unanswered_gluon_alerts.is_empty();
+
+            if (has_unanswered_human
+                && (!undispatched_addressed.is_empty()
                     || unanswered_human.len() > 1
-                    || fallback_task.is_none()
-                {
-                    let mut merged: Vec<(usize, String)> = undispatched_addressed;
-                    for &(idx, ev) in &unanswered_human {
-                        if let Kind::Message { body } = &ev.kind {
-                            merged.push((idx, body.clone()));
-                        }
+                    || has_unanswered_gluon
+                    || fallback_task.is_none()))
+                || (has_unanswered_gluon
+                    && (!undispatched_addressed.is_empty()
+                        || unanswered_gluon_alerts.len() > 1
+                        || fallback_task.is_none()))
+            {
+                let mut merged: Vec<(usize, String)> = undispatched_addressed;
+                for &(idx, ev) in &unanswered_human {
+                    if let Kind::Message { body } = &ev.kind {
+                        merged.push((idx, body.clone()));
                     }
-                    merged.sort_by_key(|(idx, _)| *idx);
-                    let task = merged
-                        .into_iter()
-                        .map(|(_, text)| text)
-                        .collect::<Vec<_>>()
-                        .join("\n\n---\n\n");
-                    let invariants = Self::inherited_invariants(events, target);
-                    let assignment = unanswered_human.last().expect("non-empty").1.id;
-                    return Some(Driver { assignment, task, invariants });
                 }
+                for &(idx, ev) in &unanswered_gluon_alerts {
+                    if let Kind::Message { body } = &ev.kind {
+                        merged.push((idx, body.clone()));
+                    }
+                }
+                merged.sort_by_key(|(idx, _)| *idx);
+                let task = merged
+                    .into_iter()
+                    .map(|(_, text)| text)
+                    .collect::<Vec<_>>()
+                    .join("\n\n---\n\n");
+                let invariants = Self::inherited_invariants(events, target);
+                let assignment = unanswered_human
+                    .last()
+                    .map(|(_, ev)| ev.id)
+                    .or_else(|| {
+                        unanswered_triggers
+                            .last()
+                            .map(|(_, ev)| Self::continued_assignment(ev).unwrap_or(ev.id))
+                    })
+                    .unwrap_or_else(|| {
+                        unanswered_gluon_alerts
+                            .last()
+                            .expect("at least one human or gluon alert")
+                            .1
+                            .id
+                    });
+                return Some(Driver { assignment, task, invariants });
             }
         }
 
@@ -721,6 +780,20 @@ impl super::Engine {
         (trigger.from == Actor::Gluon).then_some(trigger.answers).flatten()
     }
 
+    /// Refresh roster energy from `<hadron_dir>/quota/` and build the projection
+    /// handed to `target` for this turn.
+    pub(super) fn build_projection(
+        &mut self,
+        events: &[Event],
+        target: &QuarkId,
+        driver: Option<&Driver>,
+        git_diff: String,
+        cwd: Option<PathBuf>,
+    ) -> Projection {
+        self.refresh_roster_energy();
+        self.projection_for(events, target, driver, git_diff, cwd)
+    }
+
     /// Build the projection handed to `target` for this turn, from the field as read
     /// at dispatch time and the already-resolved [`Driver`] (so the projection's task
     /// and the quark's branch name cannot disagree — they come from one event).
@@ -831,7 +904,9 @@ impl super::Engine {
                 .filter(|c| c.energy != EnergyState::Depleted)
                 .filter(|c| self.is_enabled(&c.id))
                 .filter(|c| !c.deny_skills.iter().any(|d| d.eq_ignore_ascii_case(&m.id)))
-                .map(|c| c.id.clone())
+                .map(|c| {
+                    QuarkId::new(crate::adapter::prompt::display_for(&self.roster, &c.id))
+                })
                 .collect();
 
             // Provenance read off DISK, not taken from the turn's word for it: this is
@@ -994,6 +1069,13 @@ impl super::Engine {
         let nucleus_digest =
             filter_nucleus_digest_for_task(&self.nucleus_digest, &task_desc, slim_turn);
 
+        let enabled_roster: Vec<QuarkCard> = self
+            .roster
+            .iter()
+            .filter(|c| &c.id == target || self.is_enabled(&c.id))
+            .cloned()
+            .collect();
+
         Projection {
             nucleus_index,
             nucleus_index_truncated,
@@ -1004,7 +1086,7 @@ impl super::Engine {
             invariants: invariants_text,
             available_invariants,
             nucleus_digest,
-            roster: self.roster.clone(),
+            roster: enabled_roster,
             live_activities,
             // NOT `events.to_vec()`. The whole field is unbounded; it grew past the
             // kernel's 128 KiB single-argv limit and killed every agy turn with
