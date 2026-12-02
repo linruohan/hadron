@@ -1,4 +1,4 @@
-use crate::cfg_test::{hunk_context_after_at, is_comment_or_string_line, CfgTestTracker};
+use crate::cfg_test::{count_code_braces, hunk_context_after_at, is_comment_or_string_line, CfgTestTracker};
 use regex::Regex;
 
 #[derive(Debug, Clone)]
@@ -33,6 +33,25 @@ fn is_wsl_command_exempt_path(path: &str) -> bool {
         || path.ends_with("crates/hadron-gatekeeper/src/invariant_linter.rs")
 }
 
+fn is_atomic_write_ssot_path(path: &str) -> bool {
+    path.ends_with("crates/hadron-lattice/src/json_store.rs") || path == "json_store.rs"
+}
+
+fn is_comment_line(trimmed: &str) -> bool {
+    trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*')
+}
+
+fn is_fn_boundary(trimmed: &str) -> bool {
+    trimmed.starts_with("fn ")
+        || trimmed.starts_with("pub fn ")
+        || trimmed.starts_with("pub(crate) fn ")
+        || trimmed.starts_with("pub(super) fn ")
+        || trimmed.starts_with("async fn ")
+        || trimmed.starts_with("pub async fn ")
+        || trimmed.starts_with("pub(crate) async fn ")
+        || trimmed.starts_with("pub(super) async fn ")
+}
+
 fn is_hadron_workspace_path(path: &str) -> bool {
     path == ".hadron"
         || path.starts_with(".hadron/")
@@ -48,10 +67,22 @@ fn is_chamber_ui_path(path: &str) -> bool {
             || path.ends_with("crates/hadron-chamber/src/app/mod.rs"))
 }
 
+fn is_chamber_ui_method_path(path: &str) -> bool {
+    is_chamber_ui_path(path)
+        || path.ends_with("crates/hadron-chamber/src/app/reload.rs")
+        || path.ends_with("crates/hadron-chamber/src/app/actions.rs")
+}
+
 fn is_ui_render_signature(text: &str) -> bool {
     text.contains("fn render")
         || text.contains("&mut Window")
         || text.contains("Context<Self>")
+}
+
+fn is_background_offload_marker(trimmed: &str) -> bool {
+    trimmed.contains("background_executor")
+        || trimmed.contains("field_write_queue.enqueue")
+        || trimmed.contains("spawn_background_command_notice")
 }
 
 fn has_raw_git_or_gh_command(trimmed: &str) -> bool {
@@ -63,6 +94,87 @@ fn has_raw_git_or_gh_command(trimmed: &str) -> bool {
 fn has_raw_command_new(trimmed: &str) -> bool {
     const CMD_NEW: &str = concat!("Command::", "new(");
     trimmed.contains(CMD_NEW)
+}
+
+fn contains_ident_token(haystack: &str, needle: &str) -> bool {
+    let mut search = haystack;
+    while let Some(idx) = search.find(needle) {
+        let preceded_by_ident = idx > 0
+            && search[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !preceded_by_ident {
+            return true;
+        }
+        search = &search[idx + needle.len()..];
+    }
+    false
+}
+
+/// Detect synchronous `std::fs::` or aliased `fs::` filesystem I/O calls outside comments/strings.
+fn has_sync_fs_io(trimmed: &str) -> bool {
+    if trimmed.contains("std::fs::") {
+        return true;
+    }
+    const ALIASED_FS_CALLS: [&str; 12] = [
+        "fs::read",
+        "fs::write",
+        "fs::metadata",
+        "fs::symlink_metadata",
+        "fs::create_dir",
+        "fs::remove_file",
+        "fs::remove_dir",
+        "fs::copy",
+        "fs::rename",
+        "fs::canonicalize",
+        "fs::OpenOptions",
+        "fs::File::",
+    ];
+    ALIASED_FS_CALLS
+        .iter()
+        .any(|needle| contains_ident_token(trimmed, needle))
+}
+
+fn has_fs_rename(trimmed: &str) -> bool {
+    const FS_RENAME: &str = concat!("fs::", "rename(");
+    contains_ident_token(trimmed, FS_RENAME)
+}
+
+fn has_fs_write(trimmed: &str) -> bool {
+    const FS_WRITE: &str = concat!("fs::", "write(");
+    contains_ident_token(trimmed, FS_WRITE)
+}
+
+/// Detect ad-hoc temporary-file path construction (e.g. `with_extension("md.tmp")`,
+/// `format!(".{pid}.{seq}.tmp")`, `with_extension(format!("tmp_{pid}"))`) while ignoring
+/// read-only `.ends_with(".tmp")` / `.starts_with(...)` filters.
+fn has_adhoc_tmp_marker(trimmed: &str) -> bool {
+    const DOT_TMP_QUOTE: &str = concat!(".", "tmp\"");
+    const TMP_QUOTE: &str = concat!("\"", "tmp\"");
+    const TMP_UNDERSCORE: &str = concat!("\"", "tmp_");
+
+    if (trimmed.contains(".ends_with(") || trimmed.contains(".starts_with("))
+        && !has_fs_write(trimmed)
+        && !has_fs_rename(trimmed)
+    {
+        return false;
+    }
+    trimmed.contains(DOT_TMP_QUOTE)
+        || (trimmed.contains("with_extension(")
+            && (trimmed.contains(TMP_QUOTE) || trimmed.contains(TMP_UNDERSCORE)))
+}
+
+fn has_event_handler_opener(trimmed: &str) -> bool {
+    trimmed.contains(".on_click(")
+        || trimmed.contains(".on_mouse_down(")
+        || trimmed.contains(".on_mouse_up(")
+        || trimmed.contains(".on_key_down(")
+        || trimmed.contains("cx.listener(")
+}
+
+fn has_window_state_hook(trimmed: &str) -> bool {
+    trimmed.contains("use_state(") || trimmed.contains("use_keyed_state(")
 }
 
 impl InvariantLinter {
@@ -83,6 +195,9 @@ impl InvariantLinter {
         let mut cfg_test = CfgTestTracker::new();
         let mut in_ui_render_fn = false;
         let mut in_background_exec = false;
+        let mut event_handler_pending = false;
+        let mut event_handler_depth: usize = 0;
+        let mut seen_tmp_path_in_fn = false;
 
         for line in diff.lines() {
             if let Some(raw_path) = line.strip_prefix("+++ b/").or_else(|| line.strip_prefix("+++ ")) {
@@ -91,6 +206,9 @@ impl InvariantLinter {
                 cfg_test.reset();
                 in_ui_render_fn = false;
                 in_background_exec = false;
+                event_handler_pending = false;
+                event_handler_depth = 0;
+                seen_tmp_path_in_fn = false;
                 if current_file != "/dev/null" && is_hadron_workspace_path(&current_file) {
                     violations.push(InvariantViolation {
                         rule_name: "Untracked .hadron/ Guard".to_string(),
@@ -111,7 +229,10 @@ impl InvariantLinter {
                 let ctx = hunk_context_after_at(line);
                 cfg_test.enter_hunk_context(ctx);
                 in_ui_render_fn = is_ui_render_signature(ctx);
-                in_background_exec = ctx.contains("background_executor");
+                in_background_exec = is_background_offload_marker(ctx);
+                event_handler_pending = false;
+                event_handler_depth = 0;
+                seen_tmp_path_in_fn = false;
                 continue;
             }
 
@@ -131,23 +252,37 @@ impl InvariantLinter {
                 continue;
             }
 
-            // Track UI render function vs background_executor context inside Chamber UI files.
+            // Track UI render function vs background offload, event-handler closure,
+            // and per-function ad-hoc `.tmp` path construction context.
+            let mut opened_event_handler_on_line = false;
             if !is_comment_or_string_line(trimmed) {
                 if is_ui_render_signature(trimmed) {
                     in_ui_render_fn = true;
                     in_background_exec = false;
-                } else if trimmed.starts_with("fn ")
-                    || trimmed.starts_with("pub fn ")
-                    || trimmed.starts_with("pub(crate) fn ")
-                    || trimmed.starts_with("pub(super) fn ")
-                {
+                    event_handler_pending = false;
+                    event_handler_depth = 0;
+                    seen_tmp_path_in_fn = false;
+                } else if is_fn_boundary(trimmed) {
                     in_ui_render_fn = false;
                     in_background_exec = false;
+                    event_handler_pending = false;
+                    event_handler_depth = 0;
+                    seen_tmp_path_in_fn = false;
                 }
-                if trimmed.contains("background_executor") {
+                if is_background_offload_marker(trimmed) {
                     in_background_exec = true;
                 }
+                if has_event_handler_opener(trimmed) {
+                    opened_event_handler_on_line = true;
+                    if event_handler_depth == 0 {
+                        event_handler_pending = true;
+                    }
+                }
             }
+            if !is_comment_line(trimmed) && has_adhoc_tmp_marker(trimmed) {
+                seen_tmp_path_in_fn = true;
+            }
+            let in_event_handler = event_handler_depth > 0 || opened_event_handler_on_line;
 
             if is_added {
                 let is_prod_rs = current_file.ends_with(".rs")
@@ -203,12 +338,15 @@ impl InvariantLinter {
 
                 // 4. UI Render-Thread I/O Guard (`always.md`): Chamber UI paths (`app/render/`,
                 // `app/settings/`, `app/widgets.rs`, `app/mod.rs`) must never spawn subprocesses
-                // and must not perform synchronous `std::fs::` inside UI render methods.
+                // and must not perform synchronous `std::fs::` / aliased `fs::` I/O inside UI
+                // methods (also enforced on UI-thread methods in `app/reload.rs` & `app/actions.rs`).
                 if is_prod_rs
-                    && is_chamber_ui_path(&current_file)
+                    && is_chamber_ui_method_path(&current_file)
                     && !is_comment_or_string_line(trimmed)
-                    && (has_raw_command_new(trimmed)
-                        || (in_ui_render_fn && !in_background_exec && trimmed.contains("std::fs::")))
+                    && ((is_chamber_ui_path(&current_file) && has_raw_command_new(trimmed))
+                        || (in_ui_render_fn
+                            && !in_background_exec
+                            && (has_sync_fs_io(trimmed) || has_raw_command_new(trimmed))))
                 {
                     violations.push(InvariantViolation {
                         rule_name: "UI Render-Thread I/O Guard".to_string(),
@@ -218,7 +356,41 @@ impl InvariantLinter {
                     });
                 }
 
-                // 5. Any additional custom regex rules registered in self.rules
+                // 5. State Hooks Outside Render (`always.md`): `window.use_state` /
+                // `window.use_keyed_state` panic outside render prepaint (`self.current_view()`).
+                if is_prod_rs
+                    && is_chamber_ui_method_path(&current_file)
+                    && !is_comment_or_string_line(trimmed)
+                    && in_event_handler
+                    && has_window_state_hook(trimmed)
+                {
+                    violations.push(InvariantViolation {
+                        rule_name: "State Hooks Outside Render".to_string(),
+                        file_path: current_file.clone(),
+                        line_number: current_line,
+                        snippet: trimmed.to_string(),
+                    });
+                }
+
+                // 6. SSOT Atomic Write Guard: ad-hoc `.tmp` write/rename patterns outside
+                // `crates/hadron-lattice/src/json_store.rs` must route through SSOT
+                // `hadron_lattice::json_store::write_{bytes,text,json}_atomic`.
+                if is_prod_rs
+                    && !is_atomic_write_ssot_path(&current_file)
+                    && !is_comment_or_string_line(trimmed)
+                    && ((has_fs_rename(trimmed)
+                        && (seen_tmp_path_in_fn || has_adhoc_tmp_marker(trimmed)))
+                        || (has_fs_write(trimmed) && has_adhoc_tmp_marker(trimmed)))
+                {
+                    violations.push(InvariantViolation {
+                        rule_name: "SSOT Atomic Write Guard".to_string(),
+                        file_path: current_file.clone(),
+                        line_number: current_line,
+                        snippet: trimmed.to_string(),
+                    });
+                }
+
+                // 7. Any additional custom regex rules registered in self.rules
                 for (name, re) in &self.rules {
                     if name == "Ban Allow Dead Code" || name == "One Font Family" {
                         continue;
@@ -231,6 +403,22 @@ impl InvariantLinter {
                             snippet: trimmed.to_string(),
                         });
                     }
+                }
+            }
+
+            if !is_comment_or_string_line(trimmed) && (event_handler_pending || event_handler_depth > 0) {
+                let (opens, closes) = count_code_braces(brace_scan_text);
+                if event_handler_pending {
+                    if opens > 0 {
+                        event_handler_pending = false;
+                        event_handler_depth = opens.saturating_sub(closes);
+                    } else if trimmed.ends_with(';') {
+                        event_handler_pending = false;
+                    }
+                } else {
+                    event_handler_depth = event_handler_depth
+                        .saturating_add(opens)
+                        .saturating_sub(closes);
                 }
             }
 
@@ -498,5 +686,132 @@ deleted file mode 100644
         assert_eq!(violations[0].file_path, "crates/hadron-chamber/src/app/settings/identity.rs");
         assert_eq!(violations[1].file_path, "crates/hadron-chamber/src/app/widgets.rs");
         assert_eq!(violations[2].file_path, "crates/hadron-chamber/src/app/mod.rs");
+    }
+
+    #[test]
+    fn test_invariant_linter_catches_aliased_fs_io_and_actions_reload_ui_methods() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-chamber/src/app/actions.rs b/crates/hadron-chamber/src/app/actions.rs
++++ b/crates/hadron-chamber/src/app/actions.rs
+@@ -100,1 +100,12 @@ fn handle_cmd(&mut self, window: &mut Window, cx: &mut Context<Self>)
++    let _ = fs::read_to_string(\"bad_alias\");
++    let _ = prefs::read_cached();
++    self.field_write_queue.enqueue(cx, move || {
++        let _ = fs::write(\"ok_queued\", b\"x\");
++    });
++fn pure_bg_helper() {
++    let _ = fs::read_to_string(\"ok_bg_fn\");
++}
+diff --git a/crates/hadron-chamber/src/app/reload.rs b/crates/hadron-chamber/src/app/reload.rs
++++ b/crates/hadron-chamber/src/app/reload.rs
+@@ -50,1 +50,3 @@ fn reload_if_changed(&mut self, cx: &mut Context<Self>)
++    let _ = fs::metadata(\"bad_reload_stat\");
+";
+        let violations = linter.lint_diff(diff);
+        assert_eq!(violations.len(), 2, "expected 2 UI I/O violations, got: {violations:?}");
+        assert!(violations.iter().all(|v| v.rule_name == "UI Render-Thread I/O Guard"));
+        assert_eq!(violations[0].file_path, "crates/hadron-chamber/src/app/actions.rs");
+        assert_eq!(violations[1].file_path, "crates/hadron-chamber/src/app/reload.rs");
+    }
+
+    #[test]
+    fn test_invariant_linter_catches_state_hooks_in_event_handlers_and_allows_render() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-chamber/src/app/render/chat.rs b/crates/hadron-chamber/src/app/render/chat.rs
++++ b/crates/hadron-chamber/src/app/render/chat.rs
+@@ -20,1 +20,11 @@ fn render_chat(&mut self, window: &mut Window, cx: &mut Context<Self>)
++    let ok_handle = window.use_state(cx, |_, _| false);
++    btn.on_click(cx.listener(|this, _, window, cx| {
++        let bad = window.use_state(cx, |_, _| 0);
++        let also_bad = window.use_keyed_state(\"k\", cx, |_, _| 1);
++        let _ = (this, bad, also_bad);
++    }))
++    .on_mouse_down(MouseButton::Left, |_, window, cx| { let _ = window.use_state(cx, |_, _| ()); });
++    let ok_after = window.use_keyed_state(\"after\", cx, |_, _| true);
+";
+        let violations = linter.lint_diff(diff);
+        assert_eq!(violations.len(), 3, "expected 3 State Hooks Outside Render violations, got: {violations:?}");
+        assert!(violations.iter().all(|v| v.rule_name == "State Hooks Outside Render"));
+    }
+
+    #[test]
+    fn test_invariant_linter_catches_adhoc_tmp_write_rename_in_production() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-gluon/src/adapter/cli.rs b/crates/hadron-gluon/src/adapter/cli.rs
++++ b/crates/hadron-gluon/src/adapter/cli.rs
+@@ -330,1 +330,18 @@ fn spill_prompt(path: &Path, body: &str)
++    let tmp = path.with_extension(\"md.tmp\");
++    std::fs::write(&tmp, body)?;
++    std::fs::rename(&tmp, &path)?;
++fn write_multiline(path: &Path, body: &str) {
++    let name = format!(
++        \".{}.{}.tmp\",
++        std::process::id(),
++        1
++    );
++    let tmp = path.with_file_name(name);
++    fs::write(&tmp, body)?;
++    fs::rename(&tmp, path)?;
++}
++fn write_inline(path: &Path, body: &str) {
++    std::fs::write(path.with_extension(\"tmp\"), body)?;
++}
++fn write_pid_ext(path: &Path, body: &str) {
++    let tmp_path = path.with_extension(format!(\"tmp_{}\", std::process::id()));
++    std::fs::write(&tmp_path, body)?;
++    std::fs::rename(&tmp_path, path)?;
++}
+";
+        let violations = linter.lint_diff(diff);
+        assert_eq!(violations.len(), 4, "expected 4 SSOT Atomic Write Guard violations, got: {violations:?}");
+        assert!(violations.iter().all(|v| v.rule_name == "SSOT Atomic Write Guard"));
+    }
+
+    #[test]
+    fn test_invariant_linter_allows_json_store_ssot_tests_cleanup_and_normal_renames() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-lattice/src/json_store.rs b/crates/hadron-lattice/src/json_store.rs
++++ b/crates/hadron-lattice/src/json_store.rs
+@@ -50,1 +50,4 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8])
++    tmp_name.push(format!(\".{}.{}.tmp\", std::process::id(), 0));
++    std::fs::write(&tmp, bytes)?;
++    std::fs::rename(&tmp, path)?;
+diff --git a/crates/hadron-lattice/src/wire/protocol.rs b/crates/hadron-lattice/src/wire/protocol.rs
++++ b/crates/hadron-lattice/src/wire/protocol.rs
+@@ -300,1 +300,9 @@ pub fn remove_rpc_metadata(field_dir: &Path)
++    let tmp = field_dir.join(\".gluon.rpc.tmp\");
++    let _ = std::fs::remove_file(tmp);
++pub fn rename_non_tmp(src: &Path, dst: &Path) {
++    std::fs::rename(src, dst).unwrap();
++}
++pub fn filter_tmp(name: &str, src: &Path, dst: &Path) {
++    if !name.ends_with(\".tmp\") {
++        std::fs::rename(src, dst).unwrap();
++    }
++}
+diff --git a/crates/hadron-gluon/src/foo.rs b/crates/hadron-gluon/src/foo.rs
++++ b/crates/hadron-gluon/src/foo.rs
+@@ -1,1 +1,14 @@
++    // Never do ad-hoc .tmp + fs::rename; call json_store::write_text_atomic
++#[cfg(test)]
++fn test_helper(path: &Path) {
++    let tmp = path.with_extension(\"md.tmp\");
++    std::fs::write(&tmp, \"x\").unwrap();
++    std::fs::rename(&tmp, path).unwrap();
++}
++fn prod_after_cfg_test(path: &Path) {
++    let tmp = path.with_extension(\"json.tmp\");
++    std::fs::write(&tmp, \"x\").unwrap();
++    std::fs::rename(&tmp, path).unwrap();
++}
+";
+        let violations = linter.lint_diff(diff);
+        assert_eq!(violations.len(), 1, "only prod_after_cfg_test should trigger, got: {violations:?}");
+        assert_eq!(violations[0].rule_name, "SSOT Atomic Write Guard");
+        assert_eq!(violations[0].file_path, "crates/hadron-gluon/src/foo.rs");
     }
 }

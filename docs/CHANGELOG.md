@@ -5,6 +5,47 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.65] - 2026-12-01
+
+### Added
+- **In-App Runtime Reliability UI, Build Stamps & `SSOT Atomic Write Guard` (`hadron-chamber`, `hadron-gluon`, `hadron-gatekeeper`)**:
+  - Surfaced all 6 `RuntimeReliabilitySummary` counters (`turn_errors`, `stream_error_retries`, `quota_depleted_skips`, `worktree_errors`, `liveness_advisories`, `evidence_claim_advisories`) in Chamber's `ChatTab::Stats` **Swarm Eval & Health** card (including `eval_health_badge` severity escalation) and `/eval` chat summary (`crates/hadron-chamber/src/app/render/stats.rs`, `crates/hadron-chamber/src/app/actions.rs`).
+  - Surfaced `daemon_build_stamp()` in `hadron-gluon eval` Markdown output and Chamber `/health` so stale binaries are immediately visible (`crates/hadron-gluon/src/eval.rs`, `crates/hadron-chamber/src/text.rs`).
+  - Added `SSOT Atomic Write Guard` to `InvariantLinter::lint_diff` blocking new production ad-hoc `.tmp` write/rename patterns outside `crates/hadron-lattice/src/json_store.rs` while respecting `#[cfg(test)]` brace tracking (`crates/hadron-gatekeeper/src/invariant_linter.rs`).
+
+### Changed
+- **SSOT Atomic Persistence Across Crates & Dead Lattice Module Pruning (`hadron-lattice`, `hadron-forge`, `hadron-gluon`, `hadron-chamber`)**:
+  - Exposed `hadron_lattice::json_store::{write_bytes_atomic, write_text_atomic}` with PID+seq unique temp paths and error-preserving cleanup, and migrated `prompt_cost.rs`, `hadron-forge` (`nucleus.rs`, `gate.rs`, `tree_checkpoint.rs`), `CliQuark::spill_prompt` (`adapter/cli.rs`), `SessionsIndexCache::save` (`model/mod.rs`), `compact_nucleus_index` (`text.rs`), and `sync_nucleus_notes` (`actions.rs`) onto SSOT atomic writers (`crates/hadron-lattice/src/json_store.rs`).
+  - Pruned confirmed zero-caller lattice modules `hadron_lattice::budget` (`BudgetGuardrail`) and `hadron_lattice::sync` (`LatticeSyncEngine`) along with their standalone tests (`crates/hadron-lattice/src/lib.rs`).
+
+### Fixed
+- **Wired `/replay` & `/fork-field`, Truthful `/gate-cancel`, Configured `/compact-nucleus` Budget & Off-Thread Slash-Command I/O (`hadron-chamber`)**:
+  - Wired `/replay [event_id | live]` to genuinely update `task_scrub` and open `Mission > Time Travel`, wired `/fork-field <event_id>` to call `hadron_lattice::TimeTravelEngine::fork_session` off-thread and atomically persist a resumable `.hadron/sessions/<fork_id>/field.jsonl` archive, and replaced `/gate-cancel`'s fabricated `SIGKILL` output with truthful active-gate status and `/stop` / `/abandon` guidance (`crates/hadron-chamber/src/app/actions.rs`, `crates/hadron-chamber/src/text.rs`, `docs/commands.md`).
+  - Offloaded remaining UI-thread slash-command disk/git I/O (`/compact-nucleus`, `/git-init`, `/clip`, `/schedule` including `run`/`skip`, `/sessions` fallback, `/bridge` status, and `/theme` load/save) onto `cx.background_executor()` and updated `compact_nucleus_index` to honor configured `resolve_budget_bytes(&team)` instead of hardcoded 32 KB (`crates/hadron-chamber/src/app/actions.rs`, `crates/hadron-chamber/src/text.rs`).
+- **Detached-HEAD Worktree Rescue & Truthful Forge MCP Catalog / Live `has_forge_tools` (`hadron-gluon`)**:
+  - Rescued dirty detached-HEAD worktree edits in `worktree::ensure_with_base_and_carry` onto a named `quark/<id>/wip-<ulid>` branch before `commit_turn` and branch creation so WIP commits are never orphaned (`crates/hadron-gluon/src/worktree.rs`).
+  - Replaced 4 phantom `hadron_forge_note_*` / `hadron_forge_index_read` names and stale tool count in `AVAILABLE_FORGE_TOOLS_DESCRIPTION` with verified `hadron-forge-mcp` tools, and synced live `Quark::has_forge_tools()` into `Engine::build_projection` / `projection_for` (`crates/hadron-gluon/src/adapter/prompt/mod.rs`, `crates/hadron-gluon/src/engine/routing.rs`).
+
+## [0.33.64] - 2026-12-01
+
+### Added
+- **Runtime Reliability & Advisory Telemetry in `hadron-gluon eval` (`hadron-gluon`)**:
+  - Added `#[serde(default)]` `RuntimeReliabilitySummary` on `TrajectoryEvalReport` (`reliability`) and matching signed delta fields on `EvalDelta` tracking `turn_errors`, `stream_error_retries`, `quota_depleted_skips`, `worktree_errors`, `liveness_advisories`, and `evidence_claim_advisories` (skipping `GATE_HANDBACK_MARKER` test logs and non-Gluon prose), rendered in both `to_markdown()` views while preserving full `EVAL_SCHEMA_VERSION = 1` backwards compatibility (`crates/hadron-gluon/src/eval.rs`).
+
+### Changed
+- **Workspace Atomic JSON Persistence & Dead-Code Pruning (`hadron-chamber`, `hadron-gluon`, `hadron-lattice`)**:
+  - Migrated remaining raw `std::fs::write` JSON writers in `config::save_to` (stamping `CHAMBER_SCHEMA_VERSION`), `theme::save_custom_theme_to_dir`, `artifacts::publish_artifact`, `locks::IntentLockTable::save_to_file`, `worktree/build_cache::record_worktree_binding`, and `adapter/bridge::write_manifest` onto SSOT `hadron_lattice::json_store::write_json_atomic` (`crates/hadron-chamber/src/config.rs`, `crates/hadron-chamber/src/theme.rs`, `crates/hadron-lattice/src/artifacts.rs`, `crates/hadron-lattice/src/locks.rs`, `crates/hadron-gluon/src/worktree/build_cache.rs`, `crates/hadron-gluon/src/adapter/bridge.rs`).
+  - Pruned dead duplicate `crates/hadron-lattice/src/nucleus_lint.rs` (367 lines, zero production callers) and its re-export in `crates/hadron-lattice/src/lib.rs`.
+
+### Fixed
+- **Serialized `/clear` Worktree Reset & Bidirectional `/nucleus sync` Persistence (`hadron-chamber`)**:
+  - Serialized `hadron_gluon::worktree::reset_worktrees_on_clear` inside `FieldWriteQueue::enqueue` strictly before `perform_clear_field_with_events` and `notify_daemon_wake` via `clear_session_in_order`, eliminating the post-`/clear` detached-HEAD worktree refusal race while keeping instant optimistic UI reset and `/clear --soft` behavior intact (`crates/hadron-chamber/src/app/actions.rs`).
+  - Persisted `/nucleus sync` merged notes bidirectionally between local and global `.hadron/nucleus/notes/` directories via `sync_nucleus_notes` and `write_text_atomic` (propagating temp cleanup errors on rename failure, skipping non-`.md`/subdirs, and leaving existing files intact) (`crates/hadron-chamber/src/app/actions.rs`).
+- **Multi-Line Liveness Attribute Scanning, Hardened `InvariantLinter` & `DreamDaemon` Orphan Fidelity (`hadron-gatekeeper`, `hadron-gluon`)**:
+  - Fixed `liveness.rs::has_dispatching_attribute` to scan backward across multi-line `#[...]` attribute blocks so multi-line `#[tool(...)]` MCP handlers are recognized as dispatched while inert multi-line attributes remain audited (`crates/hadron-gatekeeper/src/liveness.rs`).
+  - Extended `InvariantLinter` `UI Render-Thread I/O Guard` to catch aliased `fs::` sync calls and UI-thread methods in `app/reload.rs` and `app/actions.rs`, and added `State Hooks Outside Render` flagging `window.use_state` / `window.use_keyed_state` inside event closures (`crates/hadron-gatekeeper/src/invariant_linter.rs`).
+  - Fixed `DreamDaemon` `parse_index_note_slugs` to allow `@`-bearing note slugs (`notes/([A-Za-z0-9][A-Za-z0-9._@-]*)\.md`) and scanned `.hadron/nucleus/invariants/*.md` links so graduated invariant notes are not reported as `orphan_notes`, while keeping `dead_index_links` and `duplicate_index_slugs` scoped to `index.md` (`crates/hadron-gluon/src/dream_daemon.rs`).
+
 ## [0.33.63] - 2026-11-30
 
 ### Changed
