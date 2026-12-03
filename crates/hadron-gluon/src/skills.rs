@@ -33,11 +33,9 @@ use hadron_lattice::Mode;
 
 mod parse;
 mod select;
-pub mod review_board;
 #[cfg(test)]
 mod tests;
 
-pub use review_board::*;
 pub use select::{
     description, index, is_implementation_gated_skill, plan_author, plan_ref, research_ref, render,
     select, select_for_target, select_for_turn, select_for_turn_with_explicit, Handoff, Match,
@@ -219,7 +217,16 @@ pub const SKILLS: &[Skill] = &[
     },
     Skill {
         id: "using-git-worktrees",
-        triggers: &["use worktree", "create worktree", "isolated workspace", "git worktree"],
+        // No bare "git worktree": engine-managed worktrees are routine in reports and
+        // Risks bullets, so prose mentions must not hijack `executing-plans`.
+        triggers: &[
+            "use worktree",
+            "create worktree",
+            "create a worktree",
+            "isolated worktree",
+            "isolated workspace",
+            "/using-git-worktrees",
+        ],
         body: include_str!("../invariants/skills/using-git-worktrees.md"),
         min_mode: Mode::Write,
     },
