@@ -15,6 +15,87 @@ fn append_line(path: &std::path::Path, line: &str) -> std::io::Result<()> {
     f.write_all(line.as_bytes())
 }
 
+/// Execute an async gluon future on a shared chamber Tokio runtime from a background
+/// thread, avoiding per-command runtime construction/teardown.
+fn block_on_shared_tokio<F, T>(fut: F) -> std::io::Result<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    static RT: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
+        std::sync::OnceLock::new();
+    match RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("chamber-tokio")
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(rt) => Ok(rt.block_on(fut)),
+        Err(msg) => Err(std::io::Error::other(msg.clone())),
+    }
+}
+
+/// Serializes and coalesces background `ChamberPrefs` writes via a monotonic generation
+/// sequence + mutex so superseded or out-of-order snapshots never overwrite newer state.
+struct PrefsSaveCoordinator {
+    latest_gen: std::sync::atomic::AtomicU64,
+    write_lock: std::sync::Mutex<u64>,
+}
+
+impl PrefsSaveCoordinator {
+    const fn new() -> Self {
+        Self {
+            latest_gen: std::sync::atomic::AtomicU64::new(0),
+            write_lock: std::sync::Mutex::new(0),
+        }
+    }
+
+    fn next_generation(&self) -> u64 {
+        self.latest_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+
+    fn save_if_latest<F>(&self, generation: u64, write_fn: F) -> std::io::Result<bool>
+    where
+        F: FnOnce() -> std::io::Result<()>,
+    {
+        use std::sync::atomic::Ordering;
+        if generation < self.latest_gen.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        let mut last_written = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let latest = self.latest_gen.load(Ordering::SeqCst);
+        if generation < latest || generation <= *last_written {
+            return Ok(false);
+        }
+        write_fn()?;
+        *last_written = generation;
+        Ok(true)
+    }
+}
+
+static PREFS_SAVE_COORDINATOR: PrefsSaveCoordinator = PrefsSaveCoordinator::new();
+
+/// Insert or update a custom theme in the in-memory UI cache, keeping entries sorted by name.
+/// Returns `true` when the cache contents changed.
+pub(super) fn upsert_custom_theme_in_cache(
+    cache: &mut Vec<config::ThemeDefinition>,
+    theme_def: config::ThemeDefinition,
+) -> bool {
+    if let Some(slot) = cache.iter_mut().find(|t| t.id == theme_def.id) {
+        if *slot == theme_def {
+            return false;
+        }
+        *slot = theme_def;
+    } else {
+        cache.push(theme_def);
+    }
+    cache.sort_by(|a, b| a.name.cmp(&b.name));
+    true
+}
+
 impl Chamber {
     /// Where `/clear` and `/resume` park archived sessions. Derived from the field path
     /// so nothing has to be told twice.
@@ -772,7 +853,10 @@ pub(super) fn perform_clear_field_with_events(
             out_summary: format!("Archiving session to {session_id}"),
         },
     );
-    let _ = io::append_event(field_path, &pre_clear_ev);
+    if let Err(e) = io::append_event(field_path, &pre_clear_ev) {
+        eprintln!("chamber: failed to append pre-clear event: {e}");
+        return Err(e);
+    }
 
     let archive_path = session_dir.join("field.jsonl");
     std::fs::copy(field_path, &archive_path)?;
@@ -952,14 +1036,21 @@ impl Chamber {
                             ok.then(|| crate::model::load_archives_and_sessions(&sessions_dir))
                         })
                         .await;
-                    if let Some((archived_messages, sessions)) = archived_and_sessions {
-                        let _ = this.update(cx, |chamber, cx| {
+                    let _ = this.update(cx, |chamber, cx| {
+                        if let Some((archived_messages, sessions)) = archived_and_sessions {
                             chamber.archived_messages = archived_messages;
                             chamber.sessions = sessions;
                             chamber.cached_stats.borrow_mut().clear();
-                            cx.notify();
-                        });
-                    }
+                        } else {
+                            chamber.show_toast(
+                                toasts::ToastKind::Error,
+                                "Failed to archive and clear field on disk",
+                                Some(5),
+                                cx,
+                            );
+                        }
+                        cx.notify();
+                    });
                 })
                 .detach();
                 true
@@ -972,10 +1063,9 @@ impl Chamber {
             // other three address the named quark, or the orchestrator when the
             // human names nobody.
             "commands" | "help" => {
-                let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
                 self.post_chat_message(
                     Actor::Gluon,
-                    crate::text::help_body_with_skills(Some(&repo_root)),
+                    crate::text::help_body_with_skill_ids(&self.cached_skill_ids),
                     cx,
                 );
                 true
@@ -1397,31 +1487,10 @@ impl Chamber {
             }
             "baseline" => {
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+                let team = self.team.clone();
                 self.spawn_background_command_notice(
                     move || {
-                        let mut cmd = hadron_lattice::wsl::wsl_aware_command(&repo_root, "cargo");
-                        cmd.args(["test", "--workspace", "--", "--test-threads=4"]);
-                        let target_dir = repo_root.join("target");
-                        if target_dir.is_dir() {
-                            let (cargo_target_dir, wslenv) =
-                                resolve_baseline_target_env(&repo_root, &target_dir);
-                            cmd.env("CARGO_TARGET_DIR", cargo_target_dir);
-                            if let Some(wslenv) = wslenv {
-                                cmd.env("WSLENV", wslenv);
-                            }
-                        }
-                        let outcome = match cmd.output() {
-                            Ok(o) => Ok((
-                                o.status.success(),
-                                o.status.code(),
-                                format!(
-                                    "{}\n{}",
-                                    String::from_utf8_lossy(&o.stdout),
-                                    String::from_utf8_lossy(&o.stderr)
-                                ),
-                            )),
-                            Err(e) => Err(e.to_string()),
-                        };
+                        let outcome = run_baseline_tests(&repo_root, &team);
                         format_baseline_outcome(outcome)
                     },
                     cx,
@@ -1438,14 +1507,16 @@ impl Chamber {
                 self.spawn_background_command_notice(
                     move || {
                         let invocation = hadron_gluon::scout::ScoutInvocation::new(&query);
-                        let rt = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build();
-                        match rt {
-                            Ok(runtime) => match runtime.block_on(hadron_gluon::scout::spawn_ephemeral_scout(&repo_root, &invocation)) {
-                                Ok(res) => format!("Ephemeral Scout Results: {}\nFindings:\n{}", res.summary, res.findings.join("\n")),
-                                Err(e) => format!("Ephemeral Scout failed: {e}"),
-                            },
+                        match block_on_shared_tokio(hadron_gluon::scout::spawn_ephemeral_scout(
+                            &repo_root,
+                            &invocation,
+                        )) {
+                            Ok(Ok(res)) => format!(
+                                "Ephemeral Scout Results: {}\nFindings:\n{}",
+                                res.summary,
+                                res.findings.join("\n")
+                            ),
+                            Ok(Err(e)) => format!("Ephemeral Scout failed: {e}"),
                             Err(e) => format!("Ephemeral Scout runtime error: {e}"),
                         }
                     },
@@ -1473,10 +1544,7 @@ impl Chamber {
                 || cmd == "deprecate"
                 || cmd == "benchmark"
                 || self.skill_corpus().iter().any(|s| s.id == cmd)
-                || crate::text::is_custom_skill_in(
-                    cmd,
-                    Some(crate::vcs::repo_root_of(&self.path)),
-                ) =>
+                || crate::text::is_custom_skill_in_list(cmd, &self.cached_skill_ids) =>
             {
                 let skill_id = match cmd {
                     "brainstorm" => "brainstorming",
@@ -2089,20 +2157,11 @@ impl Chamber {
                         .unwrap_or_else(|| target.to_string());
                     (format!("`{real_id}`"), Some(real_id))
                 };
-                cx.background_executor()
-                    .spawn(async move {
-                        if let Ok(conn) = rusqlite::Connection::open(&ledger_path) {
-                            if let Some(real_id) = target_quark_id {
-                                let _ = conn.execute("DELETE FROM usage WHERE quark_id = ?1", [&real_id]);
-                            } else {
-                                let _ = conn.execute("DELETE FROM usage", []);
-                            }
-                        }
-                    })
-                    .detach();
-                self.post_chat_message(
-                    Actor::Gluon,
-                    format!("Reset token usage ledger for {reset_label}."),
+                self.spawn_background_command_notice(
+                    move || {
+                        reset_energy_ledger(&ledger_path, target_quark_id.as_deref(), &reset_label)
+                            .unwrap_or_else(|e| e)
+                    },
                     cx,
                 );
                 true
@@ -2151,14 +2210,24 @@ impl Chamber {
             }
             "status" => {
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
-                let target = if args.trim().is_empty() { None } else { Some(args.trim()) };
-                let body = crate::text::status_body(
-                    &self.view.roster,
-                    self.view.global_mode,
-                    target,
-                    &repo_root,
+                let target = if args.trim().is_empty() {
+                    None
+                } else {
+                    Some(args.trim().to_string())
+                };
+                let roster = self.view.roster.clone();
+                let global_mode = self.view.global_mode;
+                self.spawn_background_command_notice(
+                    move || {
+                        crate::text::status_body(
+                            &roster,
+                            global_mode,
+                            target.as_deref(),
+                            &repo_root,
+                        )
+                    },
+                    cx,
                 );
-                self.post_chat_message(Actor::Gluon, body, cx);
                 true
             }
             "mode" => {
@@ -2202,10 +2271,21 @@ impl Chamber {
             }
             "theme" => {
                 let current = self.prefs.theme_preset.unwrap_or_default();
+                let active_custom = self.prefs.custom_theme.clone();
                 let trimmed = args.trim();
                 if trimmed.is_empty() {
-                    let body = crate::text::theme_body("", current);
-                    self.post_chat_message(Actor::Gluon, body, cx);
+                    self.spawn_background_command_notice(
+                        move || {
+                            let custom_themes = theme::load_custom_themes();
+                            crate::text::theme_body_with_custom_themes(
+                                "",
+                                current,
+                                active_custom.as_ref().map(|c| (c.id.as_str(), c.name.as_str())),
+                                &custom_themes,
+                            )
+                        },
+                        cx,
+                    );
                 } else if let Some(preset) = crate::config::ThemePreset::from_str(trimmed) {
                     self.prefs.theme_preset = Some(preset);
                     self.prefs.custom_theme = None;
@@ -2219,19 +2299,24 @@ impl Chamber {
                     );
                     cx.refresh_windows();
                     cx.notify();
-                    let body = crate::text::theme_body(trimmed, preset);
+                    let body = crate::text::theme_body_with_custom_themes(trimmed, preset, None, &[]);
                     self.post_chat_message(Actor::Gluon, body, cx);
                 } else {
                     let trimmed_owned = trimmed.to_string();
                     cx.spawn(async move |this, cx| {
                         let query = trimmed_owned.clone();
-                        let matched = cx
+                        let (matched, custom_themes) = cx
                             .background_executor()
                             .spawn(async move {
-                                theme::load_custom_themes().into_iter().find(|t| {
-                                    t.id.eq_ignore_ascii_case(&query)
-                                        || t.name.eq_ignore_ascii_case(&query)
-                                })
+                                let all = theme::load_custom_themes();
+                                let matched = all
+                                    .iter()
+                                    .find(|t| {
+                                        t.id.eq_ignore_ascii_case(&query)
+                                            || t.name.eq_ignore_ascii_case(&query)
+                                    })
+                                    .cloned();
+                                (matched, all)
                             })
                             .await;
                         let _ = this.update(cx, |chamber, cx| {
@@ -2252,7 +2337,16 @@ impl Chamber {
                                 let body = format!("Theme set to custom **{name}**.");
                                 chamber.post_chat_message(Actor::Gluon, body, cx);
                             } else {
-                                let body = crate::text::theme_body(&trimmed_owned, current);
+                                let body = crate::text::theme_body_with_custom_themes(
+                                    &trimmed_owned,
+                                    current,
+                                    chamber
+                                        .prefs
+                                        .custom_theme
+                                        .as_ref()
+                                        .map(|c| (c.id.as_str(), c.name.as_str())),
+                                    &custom_themes,
+                                );
                                 chamber.post_chat_message(Actor::Gluon, body, cx);
                             }
                         });
@@ -2384,13 +2478,16 @@ impl Chamber {
                         }
                         if let Some(slug) = trimmed.strip_prefix("note ") {
                             let slug = slug.trim();
-                            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
-                            return match rt {
-                                Ok(runtime) => match runtime.block_on(hadron_gluon::engine::nucleus::read_nucleus_lesson(&repo_root, slug)) {
-                                    Ok(content) => content,
-                                    Err(e) => format!("Nucleus note `{slug}` could not be read: {e}"),
-                                },
-                                Err(e) => format!("Nucleus note `{slug}` could not be read: {e}"),
+                            return match block_on_shared_tokio(
+                                hadron_gluon::engine::nucleus::read_nucleus_lesson(&repo_root, slug),
+                            ) {
+                                Ok(Ok(content)) => content,
+                                Ok(Err(e)) => {
+                                    format!("Nucleus note `{slug}` could not be read: {e}")
+                                }
+                                Err(e) => {
+                                    format!("Nucleus note `{slug}` could not be read: {e}")
+                                }
                             };
                         }
                         crate::text::nucleus_body(&repo_root, budget_bytes)
@@ -2931,13 +3028,19 @@ impl Chamber {
         }
     }
 
-    /// Persist user preferences on GPUI's background executor so `/theme` never blocks on disk.
-    fn save_prefs_in_background(&self, cx: &mut Context<Self>) {
+    /// Persist user preferences on GPUI's background executor so UI interactions never block on disk.
+    ///
+    /// Monotonic generation sequencing and mutex serialization coalesce superseded snapshots and
+    /// prevent an older background write from finishing last and overwriting newer preferences.
+    pub(super) fn save_prefs_in_background(&self, cx: &mut Context<Self>) {
         let prefs = self.prefs.clone();
+        let generation = PREFS_SAVE_COORDINATOR.next_generation();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { config::save(&prefs) })
+                .spawn(async move {
+                    PREFS_SAVE_COORDINATOR.save_if_latest(generation, || config::save(&prefs))
+                })
                 .await;
             if let Err(e) = res {
                 let _ = this.update(cx, |chamber, cx| {
@@ -2950,6 +3053,78 @@ impl Chamber {
             }
         })
         .detach();
+    }
+
+    pub(super) fn apply_cached_custom_themes(
+        &mut self,
+        themes: Vec<config::ThemeDefinition>,
+    ) -> bool {
+        if self.cached_custom_themes == themes {
+            return false;
+        }
+        self.cached_custom_themes = themes;
+        self.theme_preset_select_key = None;
+        true
+    }
+
+    pub(super) fn upsert_cached_custom_theme(&mut self, theme_def: config::ThemeDefinition) {
+        if upsert_custom_theme_in_cache(&mut self.cached_custom_themes, theme_def) {
+            self.theme_preset_select_key = None;
+        }
+    }
+
+    pub(super) fn refresh_custom_themes_in_background(&self, cx: &mut Context<Self>) {
+        let field_path = self.path.clone();
+        cx.spawn(async move |this, cx| {
+            let themes = cx
+                .background_executor()
+                .spawn(async move { theme::load_custom_themes_for_field(Some(&field_path)) })
+                .await;
+            let _ = this.update(cx, |chamber, cx| {
+                if chamber.apply_cached_custom_themes(themes) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn save_custom_theme_in_background(
+        &self,
+        theme_def: config::ThemeDefinition,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { theme::save_custom_theme(&theme_def) })
+                .await;
+            if let Err(e) = res {
+                let _ = this.update(cx, |chamber, cx| {
+                    chamber.post_chat_message(
+                        Actor::Gluon,
+                        format!("Failed to save custom theme: {e}"),
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn create_custom_theme_from(
+        &mut self,
+        mut new_theme: config::ThemeDefinition,
+        base_name: &str,
+        cx: &mut Context<Self>,
+    ) -> config::ThemeDefinition {
+        new_theme.id = format!("custom-{}", chrono::Utc::now().timestamp());
+        new_theme.name = theme::next_available_theme_name(base_name, &self.cached_custom_themes);
+        self.upsert_cached_custom_theme(new_theme.clone());
+        self.save_custom_theme_in_background(new_theme.clone(), cx);
+        self.prefs.custom_theme = Some(new_theme.clone());
+        self.prefs.theme_preset = None;
+        new_theme
     }
 
     /// Manage scheduled tasks defined in `.hadron/schedules/schedules.json`.
@@ -3528,7 +3703,7 @@ impl Chamber {
                     self.file_tree_open = Some((clean_path.to_string(), content));
                     self.right_rail_tab = RightRailTab::FileTree;
                     self.prefs.inspector_collapsed = false;
-                    let _ = config::save(&self.prefs);
+                    self.save_prefs_in_background(cx);
                     cx.notify();
                 } else {
                     eprintln!(
@@ -4185,7 +4360,7 @@ impl Chamber {
     /// Set the sandbox confinement mode explicitly, updating preferences and repo team.
     pub(super) fn set_sandbox_mode(&mut self, mode: SandboxMode, cx: &mut Context<Self>) {
         self.prefs.sandbox_mode = mode;
-        let _ = config::save(&self.prefs);
+        self.save_prefs_in_background(cx);
         self.team.sandbox_mode = Some(mode);
         self.save_repo_team(cx);
         cx.notify();
@@ -4535,7 +4710,7 @@ impl Chamber {
             Rail::Roster => self.prefs.roster_collapsed = !self.prefs.roster_collapsed,
             Rail::Inspector => self.prefs.inspector_collapsed = !self.prefs.inspector_collapsed,
         }
-        let _ = config::save(&self.prefs);
+        self.save_prefs_in_background(cx);
         cx.notify();
     }
 
@@ -6366,22 +6541,256 @@ error: could not compile `hadron` (lib test) due to 1 previous error
     }
 
     #[test]
-    fn resolve_baseline_target_env_translates_wsl_unc_and_sets_wslenv() {
+    fn build_baseline_command_spec_applies_limits_wsl_wrapping_and_test_threads() {
+        let env_val = |spec: &BaselineCommandSpec, key: &str| -> Option<String> {
+            spec.env
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+        };
+
         let wsl_repo = std::path::Path::new(r"\\wsl.localhost\Ubuntu\home\dev\hadron");
         let wsl_target = std::path::Path::new(r"\\wsl.localhost\Ubuntu\home\dev\hadron\target");
-        let (target_val, wslenv) = resolve_baseline_target_env(wsl_repo, wsl_target);
-        assert_eq!(target_val, "/home/dev/hadron/target");
-        let wslenv = wslenv.expect("WSLENV must be set when running under WSL");
-        assert!(
-            wslenv.contains("CARGO_TARGET_DIR/u"),
-            "WSLENV must forward CARGO_TARGET_DIR/u, got: {wslenv}"
+        let auto_team = Team::default();
+        let auto_threads = hadron_lattice::default_auto_test_max_threads().to_string();
+        let wsl_spec = build_baseline_command_spec(wsl_repo, Some(wsl_target), &auto_team);
+        assert_eq!(wsl_spec.program, "wsl.exe");
+        assert!(wsl_spec.low_priority);
+        assert!(wsl_spec.args.contains(&"--exec".to_string()));
+        assert!(wsl_spec.args.contains(&format!("--test-threads={auto_threads}")));
+        assert_eq!(env_val(&wsl_spec, "CARGO_INCREMENTAL").as_deref(), Some("0"));
+        assert_eq!(
+            env_val(&wsl_spec, "HADRON_TEST_LOW_PRIORITY").as_deref(),
+            Some("1")
         );
+        assert_eq!(
+            env_val(&wsl_spec, "CARGO_BUILD_JOBS").as_deref(),
+            Some(auto_threads.as_str())
+        );
+        assert_eq!(
+            env_val(&wsl_spec, "RUST_TEST_THREADS").as_deref(),
+            Some(auto_threads.as_str())
+        );
+        assert_eq!(
+            env_val(&wsl_spec, "RAYON_NUM_THREADS").as_deref(),
+            Some(auto_threads.as_str())
+        );
+        assert_eq!(
+            env_val(&wsl_spec, "CARGO_TARGET_DIR").as_deref(),
+            Some("/home/dev/hadron/target")
+        );
+        let wslenv = wsl_spec
+            .wslenv
+            .expect("WSLENV must be set when running under WSL");
+        for key in [
+            "CARGO_INCREMENTAL/u",
+            "HADRON_TEST_LOW_PRIORITY/u",
+            "CARGO_BUILD_JOBS/u",
+            "RUST_TEST_THREADS/u",
+            "RAYON_NUM_THREADS/u",
+            "CARGO_TARGET_DIR/u",
+        ] {
+            assert!(wslenv.contains(key), "WSLENV missing {key}: {wslenv}");
+        }
 
         let native_repo = std::path::Path::new("/home/dev/hadron");
         let native_target = std::path::Path::new("/home/dev/hadron/target");
-        let (native_val, native_wslenv) = resolve_baseline_target_env(native_repo, native_target);
-        assert_eq!(native_val, "/home/dev/hadron/target");
-        assert_eq!(native_wslenv, None);
+        let mut uncapped_team = Team::default();
+        uncapped_team.test_low_priority = Some(false);
+        uncapped_team.test_max_threads = Some(0);
+        let uncapped_spec =
+            build_baseline_command_spec(native_repo, Some(native_target), &uncapped_team);
+        assert_eq!(uncapped_spec.program, "cargo");
+        assert!(!uncapped_spec.low_priority);
+        assert_eq!(uncapped_spec.wslenv, None);
+        assert_eq!(uncapped_spec.args, vec!["test", "--workspace"]);
+        assert_eq!(
+            env_val(&uncapped_spec, "CARGO_INCREMENTAL").as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            env_val(&uncapped_spec, "HADRON_TEST_LOW_PRIORITY").as_deref(),
+            Some("0")
+        );
+        assert_eq!(env_val(&uncapped_spec, "CARGO_BUILD_JOBS"), None);
+        assert_eq!(env_val(&uncapped_spec, "RUST_TEST_THREADS"), None);
+        assert_eq!(env_val(&uncapped_spec, "RAYON_NUM_THREADS"), None);
+        assert_eq!(
+            env_val(&uncapped_spec, "CARGO_TARGET_DIR").as_deref(),
+            Some("/home/dev/hadron/target")
+        );
+    }
+
+    #[test]
+    fn reset_energy_ledger_clears_rows_and_surfaces_sqlite_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_dir_db = tmp.path().join("nonexistent-dir").join("ledger.db");
+        let open_err = reset_energy_ledger(&missing_dir_db, None, "all seats").unwrap_err();
+        assert!(
+            open_err.contains("Failed to open token usage ledger"),
+            "open failure must be surfaced: {open_err}"
+        );
+
+        let no_table_db = tmp.path().join("empty.db");
+        {
+            let _conn = rusqlite::Connection::open(&no_table_db).unwrap();
+        }
+        let exec_err = reset_energy_ledger(&no_table_db, Some("acp-agy"), "`acp-agy`").unwrap_err();
+        assert!(
+            exec_err.contains("Failed to reset token usage ledger"),
+            "missing table error must be surfaced: {exec_err}"
+        );
+
+        let db_path = tmp.path().join("ledger.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE usage (quark_id TEXT PRIMARY KEY, used_tokens INTEGER NOT NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO usage (quark_id, used_tokens) VALUES (?1, ?2), (?3, ?4)",
+            rusqlite::params!["acp-agy", 1000_i64, "cli-claude", 2000_i64],
+        )
+        .unwrap();
+        drop(conn);
+
+        let single_ok = reset_energy_ledger(&db_path, Some("acp-agy"), "`acp-agy`").unwrap();
+        assert!(single_ok.contains("Reset token usage ledger for `acp-agy`"));
+        assert!(single_ok.contains("1 record(s) cleared"));
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM usage", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 1);
+        drop(conn);
+
+        let all_ok = reset_energy_ledger(&db_path, None, "all seats").unwrap();
+        assert!(all_ok.contains("Reset token usage ledger for all seats"));
+        assert!(all_ok.contains("1 record(s) cleared"));
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let remaining_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM usage", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining_after, 0);
+    }
+
+    #[test]
+    fn perform_clear_field_with_events_surfaces_pre_clear_append_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_parent_field = tmp.path().join("missing").join("field.jsonl");
+        let session_dir = tmp.path().join("sessions").join("20261203_000000");
+        let err = perform_clear_field_with_events(
+            &missing_parent_field,
+            &session_dir,
+            "20261203_000000",
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn prefs_save_coordinator_skips_stale_generations_and_coalesces_concurrent_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefs_path = tmp.path().join("chamber.json");
+        let coord = PrefsSaveCoordinator::new();
+
+        // Out-of-order execution: newer generation finishes first; older generation must skip.
+        let mut stale = ChamberPrefs::default();
+        stale.roster_width = 200.0;
+        let mut newer = ChamberPrefs::default();
+        newer.roster_width = 340.0;
+
+        let gen1 = coord.next_generation();
+        let gen2 = coord.next_generation();
+        assert!(coord
+            .save_if_latest(gen2, || config::save_to(&prefs_path, &newer))
+            .unwrap());
+
+        let mut stale_invoked = false;
+        let stale_wrote = coord
+            .save_if_latest(gen1, || {
+                stale_invoked = true;
+                config::save_to(&prefs_path, &stale)
+            })
+            .unwrap();
+        assert!(!stale_wrote);
+        assert!(!stale_invoked, "superseded generation must be skipped before touching disk");
+        assert_eq!(config::load_from(&prefs_path).roster_width, 340.0);
+
+        // Concurrent serialization & coalescing: gen3 holds write_lock while gen4 and gen5 arrive.
+        let coord = std::sync::Arc::new(PrefsSaveCoordinator::new());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let mut p3 = ChamberPrefs::default();
+        p3.roster_width = 210.0;
+        let mut p4 = ChamberPrefs::default();
+        p4.roster_width = 220.0;
+        let mut p5 = ChamberPrefs::default();
+        p5.roster_width = 390.0;
+
+        let gen3 = coord.next_generation();
+        let c3 = std::sync::Arc::clone(&coord);
+        let path3 = prefs_path.clone();
+        let t3 = std::thread::spawn(move || {
+            c3.save_if_latest(gen3, || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                config::save_to(&path3, &p3)
+            })
+            .unwrap()
+        });
+
+        entered_rx.recv().unwrap();
+
+        let gen4 = coord.next_generation();
+        let gen5 = coord.next_generation();
+        let c4 = std::sync::Arc::clone(&coord);
+        let path4 = prefs_path.clone();
+        let t4 = std::thread::spawn(move || {
+            c4.save_if_latest(gen4, || config::save_to(&path4, &p4))
+                .unwrap()
+        });
+        let c5 = std::sync::Arc::clone(&coord);
+        let path5 = prefs_path.clone();
+        let t5 = std::thread::spawn(move || {
+            c5.save_if_latest(gen5, || config::save_to(&path5, &p5))
+                .unwrap()
+        });
+
+        release_tx.send(()).unwrap();
+        assert!(t3.join().unwrap(), "gen3 was latest when it acquired the write lock");
+        assert!(!t4.join().unwrap(), "gen4 was superseded by gen5 and must coalesce");
+        assert!(t5.join().unwrap(), "gen5 must serialize after gen3 and persist last");
+        assert_eq!(config::load_from(&prefs_path).roster_width, 390.0);
+    }
+
+    #[test]
+    fn upsert_custom_theme_in_cache_disambiguates_and_updates_without_disk_io() {
+        let mut cache = Vec::new();
+        let mut t1 = config::ThemeDefinition::preset_obsidian();
+        t1.id = "custom-1".to_string();
+        t1.name = theme::next_available_theme_name("Custom Obsidian Neutral", &cache);
+        assert_eq!(t1.name, "Custom Obsidian Neutral");
+        assert!(upsert_custom_theme_in_cache(&mut cache, t1.clone()));
+        assert!(!upsert_custom_theme_in_cache(&mut cache, t1.clone()));
+
+        let mut t2 = config::ThemeDefinition::preset_obsidian();
+        t2.id = "custom-2".to_string();
+        t2.name = theme::next_available_theme_name("Custom Obsidian Neutral", &cache);
+        assert_eq!(t2.name, "Custom Obsidian Neutral 2");
+        assert!(upsert_custom_theme_in_cache(&mut cache, t2));
+        assert_eq!(cache.len(), 2);
+
+        let mut renamed = t1;
+        renamed.name = "Alpha Theme".to_string();
+        assert!(upsert_custom_theme_in_cache(&mut cache, renamed));
+        assert_eq!(cache[0].name, "Alpha Theme");
+        assert_eq!(cache[1].name, "Custom Obsidian Neutral 2");
     }
 }
 
@@ -6439,6 +6848,31 @@ fn classify_chat_alert(
     }
 }
 
+/// Clear token usage rows from the SQLite energy ledger for one quark or all seats.
+/// Surfacing open/execute errors prevents `/reset-energy` from reporting false success.
+pub(super) fn reset_energy_ledger(
+    ledger_path: &std::path::Path,
+    target_quark_id: Option<&str>,
+    reset_label: &str,
+) -> Result<String, String> {
+    let conn = rusqlite::Connection::open(ledger_path).map_err(|e| {
+        format!(
+            "Failed to open token usage ledger `{}` for {reset_label}: {e}",
+            ledger_path.display()
+        )
+    })?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(2500));
+    let deleted = if let Some(real_id) = target_quark_id {
+        conn.execute("DELETE FROM usage WHERE quark_id = ?1", [real_id])
+    } else {
+        conn.execute("DELETE FROM usage", [])
+    }
+    .map_err(|e| format!("Failed to reset token usage ledger for {reset_label}: {e}"))?;
+    Ok(format!(
+        "Reset token usage ledger for {reset_label} ({deleted} record(s) cleared)."
+    ))
+}
+
 /// Write an Architectural Decision Record to `<repo_root>/.hadron/docs/adr/<today>-<slug>.md`.
 ///
 /// Returns `(Actor::Human, settled_message)` only when directory creation and file writing
@@ -6466,7 +6900,7 @@ pub(super) fn write_settle_adr(
          - Architectural alignment established across participating quarks.\n\
          - Ready for spec authoring via `/brainstorm` or implementation planning via `/writing-plans`.\n"
     );
-    if let Err(e) = std::fs::create_dir_all(&adr_dir).and_then(|()| std::fs::write(&filepath, adr_content)) {
+    if let Err(e) = hadron_lattice::json_store::write_text_atomic(&filepath, &adr_content) {
         return (
             Actor::Gluon,
             format!(
@@ -6588,7 +7022,7 @@ fn export_session_markdown(
     let markdown = crate::text::render_session_markdown(messages);
     let filename = format!("{label}-{timestamp}.md");
     let dest = exports_dir.join(&filename);
-    std::fs::write(&dest, markdown)
+    hadron_lattice::json_store::write_text_atomic(&dest, &markdown)
         .map_err(|e| format!("Failed to write export `{}`: {e}", dest.display()))?;
     Ok(crate::text::export_body(&dest, count))
 }
@@ -6666,7 +7100,7 @@ fn add_skill_to_repo(
         front.is_some_and(|f| hadron_gluon::skills::front_matter_value(f, "tools").is_some());
     let has_name =
         front.is_some_and(|f| hadron_gluon::skills::front_matter_value(f, "name").is_some());
-    std::fs::write(&dest, &content)
+    hadron_lattice::json_store::write_text_atomic(&dest, &content)
         .map_err(|e| format!("Failed to write skill `{}`: {e}", dest.display()))?;
     Ok(crate::text::add_skill_written_body(&dest, has_tools, has_name))
 }
@@ -6724,8 +7158,7 @@ fn learn_into_nucleus(
         );
         let notes = nucleus.join("notes");
         let note_path = notes.join(format!("{slug}.md"));
-        std::fs::create_dir_all(&notes)
-            .and_then(|()| std::fs::write(&note_path, note))
+        hadron_lattice::json_store::write_text_atomic(&note_path, &note)
             .map_err(|e| format!("Failed to write note `{}`: {e}", note_path.display()))?;
         append_line(&index_path, &index_line)
             .map_err(|e| format!("Failed to update `{}`: {e}", index_path.display()))?;
@@ -7311,24 +7744,116 @@ fn scan_file_tree_snapshot(
     (paths, statuses)
 }
 
-/// Resolve `CARGO_TARGET_DIR` (and optional `WSLENV`) for `/baseline`: when `repo_root` is a
-/// Windows WSL UNC path, translate `target_dir` into its in-distro Linux path and build a
-/// `WSLENV` forwarding `CARGO_TARGET_DIR/u` into `wsl.exe`.
-fn resolve_baseline_target_env(
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BaselineCommandSpec {
+    program: String,
+    args: Vec<String>,
+    current_dir: std::path::PathBuf,
+    env: Vec<(String, String)>,
+    wslenv: Option<String>,
+    low_priority: bool,
+}
+
+/// Build the command, arguments, working directory, and environment for `/baseline`.
+/// Aligns `--test-threads` and `CARGO_BUILD_JOBS`/`RUST_TEST_THREADS`/`RAYON_NUM_THREADS`
+/// with `team.effective_test_max_threads()`, sets `CARGO_INCREMENTAL=0`, forwards all env
+/// keys via `WSLENV` on WSL UNC paths, and wraps WSL commands with `nice`/`ionice` when
+/// `team.effective_test_low_priority()` is enabled.
+fn build_baseline_command_spec(
     repo_root: &std::path::Path,
-    target_dir: &std::path::Path,
-) -> (String, Option<String>) {
-    if let Some((distro, _)) = hadron_lattice::wsl::parse_wsl_unc_path(repo_root) {
-        let translated = hadron_lattice::wsl::translate_arg_for_wsl(
-            &distro,
-            &target_dir.to_string_lossy(),
-        );
-        let wslenv = hadron_lattice::wsl::wslenv_for_keys(["CARGO_TARGET_DIR"]);
-        let wslenv_opt = (!wslenv.is_empty()).then_some(wslenv);
-        (translated, wslenv_opt)
-    } else {
-        (target_dir.to_string_lossy().into_owned(), None)
+    target_dir: Option<&std::path::Path>,
+    team: &Team,
+) -> BaselineCommandSpec {
+    let mut args = vec!["test".to_string(), "--workspace".to_string()];
+    if let Some(threads) = team.effective_test_max_threads() {
+        args.push("--".to_string());
+        args.push(format!("--test-threads={threads}"));
     }
+
+    let low_priority = team.effective_test_low_priority();
+    let mut env = vec![("CARGO_INCREMENTAL".to_string(), "0".to_string())];
+    hadron_lattice::sys::apply_team_resource_limits(team, &mut env);
+    if let Some(td) = target_dir {
+        env.push((
+            "CARGO_TARGET_DIR".to_string(),
+            td.to_string_lossy().into_owned(),
+        ));
+    }
+
+    if let Some((distro, linux_cwd)) = hadron_lattice::wsl::parse_wsl_unc_path(repo_root) {
+        let (program, wrapped_args) = hadron_lattice::wsl::wrap_wsl_command_with_priority(
+            &distro,
+            &linux_cwd,
+            "cargo",
+            &args,
+            low_priority,
+        );
+        let mut keys = Vec::with_capacity(env.len());
+        for (k, v) in &mut env {
+            *v = hadron_lattice::wsl::translate_arg_for_wsl(&distro, v);
+            keys.push(k.as_str());
+        }
+        let wslenv = hadron_lattice::wsl::wslenv_for_keys(keys);
+        BaselineCommandSpec {
+            program,
+            args: wrapped_args,
+            current_dir: std::env::temp_dir(),
+            env,
+            wslenv: (!wslenv.is_empty()).then_some(wslenv),
+            low_priority,
+        }
+    } else {
+        BaselineCommandSpec {
+            program: "cargo".to_string(),
+            args,
+            current_dir: repo_root.to_path_buf(),
+            env,
+            wslenv: None,
+            low_priority,
+        }
+    }
+}
+
+fn run_baseline_tests(
+    repo_root: &std::path::Path,
+    team: &Team,
+) -> Result<(bool, Option<i32>, String), String> {
+    use hadron_lattice::sys::ConfigureProcessGroup;
+
+    let target_dir = repo_root.join("target");
+    let spec = build_baseline_command_spec(
+        repo_root,
+        target_dir.is_dir().then_some(target_dir.as_path()),
+        team,
+    );
+    let mut cmd = std::process::Command::new(&spec.program);
+    cmd.args(&spec.args)
+        .current_dir(&spec.current_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    for (k, v) in &spec.env {
+        cmd.env(k, v);
+    }
+    if let Some(wslenv) = &spec.wslenv {
+        cmd.env("WSLENV", wslenv);
+    }
+    cmd.set_process_group_with_priority(spec.low_priority);
+
+    let child = cmd.spawn().map_err(|e| e.to_string())?;
+    if spec.low_priority {
+        hadron_lattice::sys::lower_process_group_priority(child.id());
+    }
+    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    Ok((
+        output.status.success(),
+        output.status.code(),
+        format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    ))
 }
 
 /// Format `/baseline` command execution outcome truthfully: spawn errors and non-zero exits

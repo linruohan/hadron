@@ -733,14 +733,13 @@ impl super::Chamber {
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 let base_preset = this.prefs.theme_preset.unwrap_or_default();
-                                                let mut new_theme = config::ThemeDefinition::from_preset(base_preset);
-                                                new_theme.id = format!("custom-{}", chrono::Utc::now().timestamp());
-                                                let existing = theme::load_custom_themes();
-                                                new_theme.name = theme::next_available_theme_name(&format!("Custom {}", base_preset.label()), &existing);
-                                                let _ = theme::save_custom_theme(&new_theme);
-                                                this.prefs.custom_theme = Some(new_theme.clone());
-                                                this.prefs.theme_preset = None;
-                                                let _ = config::save(&this.prefs);
+                                                let base_name = format!("Custom {}", base_preset.label());
+                                                let new_theme = this.create_custom_theme_from(
+                                                    config::ThemeDefinition::from_preset(base_preset),
+                                                    &base_name,
+                                                    cx,
+                                                );
+                                                this.save_prefs_in_background(cx);
                                                 this.theme_name_input.update(cx, |s, cx| s.set_value(new_theme.name.clone(), window, cx));
                                                 this.theme_selected_token = Some(ThemeTokenKey::CanvasBase);
                                                 this.theme_color_hex_input.update(cx, |s, cx| s.set_value(new_theme.surfaces.canvas_base.clone(), window, cx));
@@ -763,14 +762,9 @@ impl super::Chamber {
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 let base_theme = this.prefs.custom_theme.clone().unwrap_or_default();
-                                                let mut new_theme = base_theme;
-                                                new_theme.id = format!("custom-{}", chrono::Utc::now().timestamp());
-                                                let existing = theme::load_custom_themes();
-                                                new_theme.name = theme::next_available_theme_name(&new_theme.name, &existing);
-                                                let _ = theme::save_custom_theme(&new_theme);
-                                                this.prefs.custom_theme = Some(new_theme.clone());
-                                                this.prefs.theme_preset = None;
-                                                let _ = config::save(&this.prefs);
+                                                let base_name = base_theme.name.clone();
+                                                let new_theme = this.create_custom_theme_from(base_theme, &base_name, cx);
+                                                this.save_prefs_in_background(cx);
                                                 this.theme_name_input.update(cx, |s, cx| s.set_value(new_theme.name.clone(), window, cx));
                                                 this.theme_selected_token = Some(ThemeTokenKey::CanvasBase);
                                                 this.theme_color_hex_input.update(cx, |s, cx| s.set_value(new_theme.surfaces.canvas_base.clone(), window, cx));
@@ -805,9 +799,10 @@ impl super::Chamber {
                                                         custom.id = clean_id;
                                                     }
                                                 }
-                                                if let Some(custom) = &this.prefs.custom_theme {
-                                                    let _ = theme::save_custom_theme(custom);
-                                                    let _ = config::save(&this.prefs);
+                                                if let Some(custom) = this.prefs.custom_theme.clone() {
+                                                    this.upsert_cached_custom_theme(custom.clone());
+                                                    this.save_custom_theme_in_background(custom.clone(), cx);
+                                                    this.save_prefs_in_background(cx);
                                                     theme::set_active_custom_theme(Some(custom.clone()));
                                                     let toast_msg = format!("Saved theme '{}' to ~/.hadron/themes/{}.json", custom.name, custom.id);
                                                     this.show_toast(
@@ -828,7 +823,7 @@ impl super::Chamber {
                                                 this.prefs.custom_theme = None;
                                                 this.prefs.theme_preset = Some(config::ThemePreset::Obsidian);
                                                 this.theme_selected_token = None;
-                                                let _ = config::save(&this.prefs);
+                                                this.save_prefs_in_background(cx);
                                                 theme::set_active_custom_theme(None);
                                                 Self::apply_theme_and_typography(cx, &this.prefs);
                                                 this.show_toast(
@@ -997,7 +992,7 @@ impl super::Chamber {
                         .checked(self.prefs.code_block_word_wrap)
                         .on_click(cx.listener(|this, checked, _window, cx| {
                             this.prefs.code_block_word_wrap = *checked;
-                            let _ = config::save(&this.prefs);
+                            this.save_prefs_in_background(cx);
                             cx.notify();
                         }))
                         .into_any_element(),
@@ -1009,7 +1004,7 @@ impl super::Chamber {
                         .checked(self.prefs.auto_fold_reasoning)
                         .on_click(cx.listener(|this, checked, _window, cx| {
                             this.prefs.auto_fold_reasoning = *checked;
-                            let _ = config::save(&this.prefs);
+                            this.save_prefs_in_background(cx);
                             cx.notify();
                         }))
                         .into_any_element(),
@@ -1087,7 +1082,7 @@ impl super::Chamber {
                             this.team.git_auto_prune_worktrees = Some(*checked);
                             this.prefs.git_auto_prune_worktrees = *checked;
                             this.save_repo_team(cx);
-                            let _ = config::save(&this.prefs);
+                            this.save_prefs_in_background(cx);
                             cx.notify();
                         }))
                         .into_any_element(),
@@ -1116,7 +1111,7 @@ impl super::Chamber {
                         .checked(self.prefs.repo_monitor)
                         .on_click(cx.listener(|this, checked, _window, cx| {
                             this.prefs.repo_monitor = *checked;
-                            let _ = config::save(&this.prefs);
+                            this.save_prefs_in_background(cx);
                             cx.notify();
                         }))
                         .into_any_element(),
@@ -1137,15 +1132,15 @@ impl super::Chamber {
         let active_batch_size = self.team.effective_gate_batch_size();
         let fast_path_docs = self.team.effective_fast_path_docs_only();
         let test_low_priority = self.team.effective_test_low_priority();
-        let active_test_threads = self.team.effective_test_max_threads();
+        let configured_test_threads = self.team.test_max_threads;
+        let wslconfig_advisory_hint = self
+            .cached_wslconfig_advisory
+            .as_ref()
+            .and_then(hadron_lattice::wsl::WslConfigAdvisory::hint);
 
-        let mut test_threads_pills = h_flex().gap_1p5().items_center();
-        for preset in [None, Some(1usize), Some(2), Some(4), Some(8), Some(16)] {
-            let is_active = active_test_threads == preset;
-            let (id_suffix, label) = match preset {
-                None => ("auto".to_string(), "Auto".to_string()),
-                Some(n) => (n.to_string(), n.to_string()),
-            };
+        let mut test_threads_pills = h_flex().flex_wrap().justify_end().gap_1p5().items_center();
+        for (preset, id_suffix, label) in cpu_test_threads_presets(self.cached_auto_test_max_threads) {
+            let is_active = configured_test_threads == preset;
             test_threads_pills = test_threads_pills.child(
                 div()
                     .id(SharedString::from(format!("cpu-test-threads-{id_suffix}")))
@@ -1200,7 +1195,7 @@ impl super::Chamber {
                 .gap_3()
                 .child(settings_field(
                     "Lower test & build process priority",
-                    Some("Run cargo test/build and Merge Gate subprocesses at lowered OS scheduling priority (nice +10 on Unix/WSL, BELOW_NORMAL_PRIORITY_CLASS on Windows) so your desktop stays responsive."),
+                    Some("Run cargo test/build, /baseline, and quark subprocesses at lowered OS priority (WSL guest nice +10 / ionice -c3, or Windows BELOW_NORMAL_PRIORITY_CLASS). Note: WSL2 guest priority cannot throttle WSL2 VM vCPUs on the Windows host—use thread caps or [wsl2] processors= in .wslconfig."),
                     Switch::new("test-low-priority-toggle")
                         .checked(test_low_priority)
                         .on_click(cx.listener(|this, checked, _window, cx| {
@@ -1212,14 +1207,52 @@ impl super::Chamber {
                 ))
                 .child(settings_field(
                     "Max test & build threads",
-                    Some("Cap CARGO_BUILD_JOBS, RUST_TEST_THREADS, and RAYON_NUM_THREADS per test/build invocation (Auto = uncapped default)."),
+                    Some("Cap CARGO_BUILD_JOBS, RUST_TEST_THREADS, and RAYON_NUM_THREADS per test/build invocation (Auto caps to half your cores, ≤8; Max removes the cap)."),
                     test_threads_pills.into_any_element(),
                 ))
                 .child(settings_field(
                     "Max concurrent merge gates",
                     Some("Maximum number of Merge Gate test runs allowed in parallel (set to 1 to serialize gate verification and prevent multi-gate CPU spikes)."),
                     cpu_gates_pills.into_any_element(),
-                )),
+                ))
+                .when_some(wslconfig_advisory_hint, |v, hint| {
+                    v.child(
+                        h_flex()
+                            .id("wslconfig-advisory-banner")
+                            .w_full()
+                            .items_start()
+                            .gap_2()
+                            .p_2p5()
+                            .rounded_md()
+                            .bg(theme::warning().opacity(0.10))
+                            .border_1()
+                            .border_color(theme::warning().opacity(0.35))
+                            .child(
+                                Icon::new(IconName::Info)
+                                    .small()
+                                    .text_color(theme::warning()),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme::warning())
+                                            .child("WSL2 Host CPU Cap Recommended (.wslconfig)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .child(hint),
+                                    ),
+                            ),
+                    )
+                }),
         );
 
         let mut turns_pills = h_flex().gap_1p5().items_center();
@@ -1416,7 +1449,7 @@ impl super::Chamber {
                         .checked(self.prefs.close_gluon_on_exit)
                         .on_click(cx.listener(|this, checked, _window, cx| {
                             this.prefs.close_gluon_on_exit = *checked;
-                            let _ = config::save(&this.prefs);
+                            this.save_prefs_in_background(cx);
                             cx.notify();
                         }))
                         .into_any_element(),
@@ -1429,7 +1462,7 @@ impl super::Chamber {
                         .on_click(cx.listener(|this, checked, _window, cx| {
                             this.prefs.show_console_window = *checked;
                             crate::sys::set_windows_console_visible(*checked);
-                            let _ = config::save(&this.prefs);
+                            this.save_prefs_in_background(cx);
                             cx.notify();
                         }))
                         .into_any_element(),
@@ -1449,7 +1482,7 @@ impl super::Chamber {
                         .on_click(cx.listener(|this, checked, _window, cx| {
                             this.prefs.audio.enabled = *checked;
                             this.audio_manager.config.enabled = *checked;
-                            let _ = config::save(&this.prefs);
+                            this.save_prefs_in_background(cx);
                             cx.notify();
                         }))
                         .into_any_element(),
@@ -1472,7 +1505,7 @@ impl super::Chamber {
                         .on_click(cx.listener(|this, checked, _window, cx| {
                             this.prefs.audio.haptic_enabled = *checked;
                             this.audio_manager.config.haptic_enabled = *checked;
-                            let _ = config::save(&this.prefs);
+                            this.save_prefs_in_background(cx);
                             cx.notify();
                         }))
                         .into_any_element(),
@@ -1485,7 +1518,7 @@ impl super::Chamber {
                         .on_click(cx.listener(|this, checked, _window, cx| {
                             this.prefs.audio.cue_message_received = *checked;
                             this.audio_manager.config.cue_message_received = *checked;
-                            let _ = config::save(&this.prefs);
+                            this.save_prefs_in_background(cx);
                             cx.notify();
                         }))
                         .into_any_element(),
@@ -1498,7 +1531,7 @@ impl super::Chamber {
                         .on_click(cx.listener(|this, checked, _window, cx| {
                             this.prefs.audio.cue_message_sent = *checked;
                             this.audio_manager.config.cue_message_sent = *checked;
-                            let _ = config::save(&this.prefs);
+                            this.save_prefs_in_background(cx);
                             cx.notify();
                         }))
                         .into_any_element(),
@@ -1511,7 +1544,7 @@ impl super::Chamber {
                         .on_click(cx.listener(|this, checked, _window, cx| {
                             this.prefs.audio.cue_gate_approval = *checked;
                             this.audio_manager.config.cue_gate_approval = *checked;
-                            let _ = config::save(&this.prefs);
+                            this.save_prefs_in_background(cx);
                             cx.notify();
                         }))
                         .into_any_element(),
@@ -1524,7 +1557,7 @@ impl super::Chamber {
                         .on_click(cx.listener(|this, checked, _window, cx| {
                             this.prefs.audio.cue_merge_collision = *checked;
                             this.audio_manager.config.cue_merge_collision = *checked;
-                            let _ = config::save(&this.prefs);
+                            this.save_prefs_in_background(cx);
                             cx.notify();
                         }))
                         .into_any_element(),
@@ -1537,7 +1570,7 @@ impl super::Chamber {
                         .on_click(cx.listener(|this, checked, _window, cx| {
                             this.prefs.audio.cue_turn_finish = *checked;
                             this.audio_manager.config.cue_turn_finish = *checked;
-                            let _ = config::save(&this.prefs);
+                            this.save_prefs_in_background(cx);
                             cx.notify();
                         }))
                         .into_any_element(),
@@ -1550,7 +1583,7 @@ impl super::Chamber {
                         .on_click(cx.listener(|this, checked, _window, cx| {
                             this.prefs.audio.cue_blocked_on_human = *checked;
                             this.audio_manager.config.cue_blocked_on_human = *checked;
-                            let _ = config::save(&this.prefs);
+                            this.save_prefs_in_background(cx);
                             cx.notify();
                         }))
                         .into_any_element(),
@@ -1602,7 +1635,7 @@ impl super::Chamber {
                         .checked(self.prefs.desktop_notifications)
                         .on_click(cx.listener(|this, checked, _window, cx| {
                             this.prefs.desktop_notifications = *checked;
-                            let _ = config::save(&this.prefs);
+                            this.save_prefs_in_background(cx);
                             cx.notify();
                         }))
                         .into_any_element(),
@@ -1614,7 +1647,7 @@ impl super::Chamber {
                         .checked(self.prefs.notify_on_blocked)
                         .on_click(cx.listener(|this, checked, _window, cx| {
                             this.prefs.notify_on_blocked = *checked;
-                            let _ = config::save(&this.prefs);
+                            this.save_prefs_in_background(cx);
                             cx.notify();
                         }))
                         .into_any_element(),
@@ -1626,7 +1659,7 @@ impl super::Chamber {
                         .checked(self.prefs.notify_on_turn_finish)
                         .on_click(cx.listener(|this, checked, _window, cx| {
                             this.prefs.notify_on_turn_finish = *checked;
-                            let _ = config::save(&this.prefs);
+                            this.save_prefs_in_background(cx);
                             cx.notify();
                         }))
                         .into_any_element(),
@@ -2165,7 +2198,7 @@ impl super::Chamber {
     pub(super) fn theme_preset_select(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let current_pref = self.prefs.theme_preset;
         let mut choices: Vec<String> = config::ThemePreset::ALL.iter().map(|p| p.label().to_string()).collect();
-        for custom in theme::load_custom_themes() {
+        for custom in &self.cached_custom_themes {
             let label = format!("Custom: {}", custom.name);
             if !choices.contains(&label) {
                 choices.push(label);
@@ -3262,14 +3295,13 @@ impl super::Chamber {
     pub(crate) fn select_theme_token(&mut self, token: ThemeTokenKey, window: &mut Window, cx: &mut Context<Self>) {
         if self.prefs.custom_theme.is_none() {
             let base_preset = self.prefs.theme_preset.unwrap_or_default();
-            let mut new_theme = config::ThemeDefinition::from_preset(base_preset);
-            new_theme.id = format!("custom-{}", chrono::Utc::now().timestamp());
-            let existing = theme::load_custom_themes();
-            new_theme.name = theme::next_available_theme_name(&format!("Custom {}", base_preset.label()), &existing);
-            let _ = theme::save_custom_theme(&new_theme);
-            self.prefs.custom_theme = Some(new_theme.clone());
-            self.prefs.theme_preset = None;
-            let _ = config::save(&self.prefs);
+            let base_name = format!("Custom {}", base_preset.label());
+            let new_theme = self.create_custom_theme_from(
+                config::ThemeDefinition::from_preset(base_preset),
+                &base_name,
+                cx,
+            );
+            self.save_prefs_in_background(cx);
             theme::set_active_custom_theme(Some(new_theme));
             Self::apply_theme_and_typography(cx, &self.prefs);
         }
@@ -3286,19 +3318,18 @@ impl super::Chamber {
     pub(crate) fn set_custom_theme_token_color(&mut self, token: ThemeTokenKey, hex: String, cx: &mut Context<Self>) {
         if self.prefs.custom_theme.is_none() {
             let base_preset = self.prefs.theme_preset.unwrap_or_default();
-            let mut new_theme = config::ThemeDefinition::from_preset(base_preset);
-            new_theme.id = format!("custom-{}", chrono::Utc::now().timestamp());
-            let existing = theme::load_custom_themes();
-            new_theme.name = theme::next_available_theme_name(&format!("Custom {}", base_preset.label()), &existing);
-            let _ = theme::save_custom_theme(&new_theme);
-            self.prefs.custom_theme = Some(new_theme);
-            self.prefs.theme_preset = None;
+            let base_name = format!("Custom {}", base_preset.label());
+            self.create_custom_theme_from(
+                config::ThemeDefinition::from_preset(base_preset),
+                &base_name,
+                cx,
+            );
         }
 
         if let Some(custom) = &mut self.prefs.custom_theme {
             token.set_hex(custom, hex);
         }
-        let _ = config::save(&self.prefs);
+        self.save_prefs_in_background(cx);
         theme::set_active_custom_theme(self.prefs.custom_theme.clone());
         Self::apply_theme_and_typography(cx, &self.prefs);
         cx.refresh_windows();
@@ -3669,5 +3700,70 @@ impl ThemeTokenKey {
                     | ThemeTokenKey::SyntaxPunctuation
             ),
         }
+    }
+}
+
+/// Presets for the `Max test & build threads` pill row: `(raw Team::test_max_threads, id suffix, label)`.
+/// `None` (`Auto (≤N)` / `Auto`) uses the off-thread cached `default_auto_test_max_threads()` value so
+/// render never reads Linux `/proc` or `/sys/fs/cgroup`; `Some(0)` (`Max`) removes the cap.
+fn cpu_test_threads_presets(auto_cap: Option<usize>) -> Vec<(Option<usize>, &'static str, String)> {
+    let auto_label = match auto_cap {
+        Some(n) => format!("Auto (≤{n})"),
+        None => "Auto".to_string(),
+    };
+    vec![
+        (None, "auto", auto_label),
+        (Some(1), "1", "1".to_string()),
+        (Some(2), "2", "2".to_string()),
+        (Some(4), "4", "4".to_string()),
+        (Some(8), "8", "8".to_string()),
+        (Some(16), "16", "16".to_string()),
+        (Some(0), "max", "Max".to_string()),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_test_threads_presets_cover_auto_caps_and_max_with_raw_team_values() {
+        let uncached = cpu_test_threads_presets(None);
+        assert_eq!(uncached[0], (None, "auto", "Auto".to_string()));
+
+        let presets = cpu_test_threads_presets(Some(8));
+        assert_eq!(presets.len(), 7);
+        assert_eq!(presets[0], (None, "auto", "Auto (≤8)".to_string()));
+        assert_eq!(presets[6], (Some(0), "max", "Max".to_string()));
+
+        // Selecting Auto (None) must match raw `Team::default().test_max_threads == None`
+        // even though `effective_test_max_threads()` returns `Some(auto_cap)`.
+        let default_team = Team::default();
+        assert_eq!(default_team.test_max_threads, None);
+        assert!(presets.iter().any(|(raw, _, _)| *raw == default_team.test_max_threads));
+
+        // Selecting Max (Some(0)) matches raw `Some(0)` without colliding with Auto.
+        let mut uncapped_team = Team::default();
+        uncapped_team.test_max_threads = Some(0);
+        let active: Vec<&str> = presets
+            .iter()
+            .filter(|(raw, _, _)| *raw == uncapped_team.test_max_threads)
+            .map(|(_, id, _)| *id)
+            .collect();
+        assert_eq!(active, vec!["max"]);
+    }
+
+    #[test]
+    fn wslconfig_advisory_hint_only_renders_for_uncapped_state() {
+        let capped = hadron_lattice::wsl::WslConfigAdvisory::Capped { processors: 16 };
+        assert_eq!(capped.hint(), None);
+
+        let uncapped = hadron_lattice::wsl::WslConfigAdvisory::Uncapped {
+            logical_cpus: 32,
+            suggested_processors: 24,
+        };
+        let hint = uncapped.hint().expect("uncapped WSL2 should emit hint");
+        assert!(hint.contains("processors=24"));
+        assert!(hint.contains(".wslconfig"));
     }
 }

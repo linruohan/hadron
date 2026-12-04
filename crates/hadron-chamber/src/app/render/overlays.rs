@@ -20,6 +20,34 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.68",
+        date: Some("2026-12-03"),
+        added: &[
+            "Read-Only WSL2 .wslconfig Advisory, WSL Priority Wrapper & Capacity Error Short-Circuit (hadron-lattice, hadron-chamber, hadron-gluon): Added read-only WslConfigAdvisory (OnceLock-cached off-thread polling + #wslconfig-advisory-banner in Settings > Executions), wrap_wsl_command_with_priority (nice -n 10 / ionice -c3 inside WSL), and is_model_capacity_error + should_auto_retry_turn_error to fail fast on 503 No capacity/overloaded errors without cooldowns.json benching",
+        ],
+        changed: &[
+            "Bounded Auto Test Thread Cap, SSOT Resource Limits & Unified WSL/Quark Low-Priority Execution (hadron-lattice, hadron-gluon, hadron-chamber, hadron-forge): Bounded Auto test_max_threads to (cores/2).clamp(1, 8) (OnceLock-cached logical_cpus, explicit Some(0) Max uncapped), moved apply_team_resource_limits SSOT into hadron-lattice, updated Settings > Executions thread pills using off-thread cached_auto_test_max_threads, and wired WSL/process-group low priority + CARGO_INCREMENTAL=0 + WSLENV across merge gates, quark CLI runners, /baseline, and hadron-forge",
+        ],
+        fixed: &[
+            "Eliminated Window Focus Stealing & Clipboard Clobbering During Tests (hadron-chamber, hadron-forge): Stopped sys.rs unit tests from spawning host Windows powershell.exe/clip.exe via WSL interop on every cargo test, added -WindowStyle Hidden + CREATE_NO_WINDOW via hidden_powershell_command, and delegated hadron-forge exec.rs process-group/priority setup to hadron_lattice::sys SSOT",
+            "Worker-Reply Skill Hijack Guard & 180s Identical-Failure Window (hadron-gluon): Added TurnPosture.from_worker_reply (mirrored in eval.rs) so worker report prose cannot hijack orchestrator skills while preserving explicit /skill and worker dispatches, and widened IDENTICAL_FAILURE_WINDOW from 30s to 180s",
+        ],
+    },
+    Release {
+        version: "0.33.67",
+        date: Some("2026-12-03"),
+        added: &[
+            "hadron-gluon audit-diff CLI, Shared Gatekeeper Diff Audit SSOT & Forge Pre-Flight Audit Parity (hadron-gluon, hadron-gatekeeper, hadron-forge): Added fail-closed hadron-gluon audit-diff [--base <ref>] [--repo <path>] CLI (exit 0/1/2/3), unified SSOT hadron_gatekeeper::{is_safe_git_ref, audit_diff_text} across gluon and forge, and added fail-fast pre-flight diff auditing to hadron-forge gate.rs before cargo execution",
+        ],
+        changed: &[
+            "Atomic Persistence, UNC Canonicalization, WSLENV Forwarding & Dead Code Cleanup (hadron-chamber, hadron-forge, hadron-forge-mcp): Migrated remaining raw/colliding file writes onto SSOT write_text_atomic, unified sys::paths::canonicalize and wsl_aware_command + WSLENV forwarding in forge process/pty, shared a single Chamber Tokio runtime, removed dead SCHEDULE_REGISTRY_CACHE, and gated test-only text.rs wrappers",
+        ],
+        fixed: &[
+            "Full-Workspace Streaming Gate Baseline Counts, Fail-Closed Pre-Gate Audit & Git Ref Option-Injection Guard (hadron-gluon, hadron-forge, hadron-gatekeeper): Accumulated GateTestTally across streamed multi-crate test runs (fixing 4 KiB tail undercounting), ran fail-closed diff audit in run_pre_gate before tests_streaming while preserving Rule 4 land-path checks, and blocked leading-dash --base option injection (--output=...) in forge and gluon",
+            "Chamber UI-Thread I/O Elimination, PrefsSaveCoordinator & Error Surfacing (hadron-chamber, hadron-forge-mcp): Routed all remaining UI config::save calls through generation-serialized PrefsSaveCoordinator, cached custom themes off the UI/render thread (cached_custom_themes), offloaded /status and /reset-energy, routed /help through cached_skill_ids, and surfaced SQLite /reset-energy, pre-clear append_event, and browser_screenshot write failures",
+        ],
+    },
+    Release {
         version: "0.33.66",
         date: Some("2026-12-02"),
         added: &[
@@ -3346,7 +3374,7 @@ impl super::Chamber {
                                                         move |this, _, _window, cx| {
                                                             cx.stop_propagation();
                                                             this.prefs.remove_project(&path_to_del);
-                                                            let _ = config::save(&this.prefs);
+                                                            this.save_prefs_in_background(cx);
                                                             cx.notify();
                                                         }
                                                     }))

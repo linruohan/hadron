@@ -2926,7 +2926,7 @@ dependencies = [
 
 [[package]]
 name = "hadron"
-version = "0.33.66"
+version = "0.33.68"
 dependencies = [
  "agent-client-protocol",
  "alacritty_terminal",
@@ -2959,9 +2959,10 @@ dependencies = [
 
 [[package]]
 name = "hadron-forge"
-version = "0.33.66"
+version = "0.33.68"
 dependencies = [
  "blake3",
+ "hadron-gatekeeper",
  "hadron-lattice",
  "libc",
  "rusqlite",
@@ -2988,7 +2989,7 @@ dependencies = [
 
 [[package]]
 name = "hadron-forge-mcp"
-version = "0.33.66"
+version = "0.33.68"
 dependencies = [
  "anyhow",
  "base64",
@@ -3006,7 +3007,7 @@ dependencies = [
 
 [[package]]
 name = "hadron-gatekeeper"
-version = "0.33.66"
+version = "0.33.68"
 dependencies = [
  "hadron-lattice",
  "regex",
@@ -3017,7 +3018,7 @@ dependencies = [
 
 [[package]]
 name = "hadron-gluon"
-version = "0.33.66"
+version = "0.33.68"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -3044,7 +3045,7 @@ dependencies = [
 
 [[package]]
 name = "hadron-lattice"
-version = "0.33.66"
+version = "0.33.68"
 dependencies = [
  "anyhow",
  "bytes",

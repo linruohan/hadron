@@ -30,6 +30,8 @@ pub(super) struct WorkspaceScan {
     pub(super) nucleus_docs: (Option<String>, Option<String>, Option<String>),
     pub(super) nucleus_fingerprint: u64,
     pub(super) dream_summary: Option<hadron_lattice::dream::DreamSummary>,
+    pub(super) wslconfig_advisory: Option<hadron_lattice::wsl::WslConfigAdvisory>,
+    pub(super) auto_test_max_threads: usize,
 }
 
 /// Resolve which commit hashes referenced by an active plan have landed in `main`.
@@ -190,6 +192,8 @@ impl WorkspaceScan {
         let nucleus_fingerprint =
             crate::app::render::visualizer::compute_nucleus_graph_fingerprint(repo_root);
         let dream_summary = gather_dream_summary(repo_root);
+        let wslconfig_advisory = hadron_lattice::wsl::detect_wslconfig_advisory(repo_root);
+        let auto_test_max_threads = hadron_lattice::default_auto_test_max_threads();
         Some(Self {
             files,
             git_ready,
@@ -211,6 +215,8 @@ impl WorkspaceScan {
             nucleus_docs,
             nucleus_fingerprint,
             dream_summary,
+            wslconfig_advisory,
+            auto_test_max_threads,
         })
     }
 }
@@ -418,6 +424,7 @@ pub(super) struct FieldPoll {
     pub(super) global_team: Option<Team>,
     pub(super) is_over_budget: bool,
     pub(super) custom_skill_ids: Vec<String>,
+    pub(super) custom_themes: Option<Vec<crate::config::ThemeDefinition>>,
     pub(super) scan: Option<WorkspaceScan>,
     pub(super) live_activities: Vec<(String, Option<hadron_lattice::live::Activity>)>,
     pub(super) gate_activities: Vec<hadron_lattice::live::Activity>,
@@ -480,6 +487,8 @@ impl FieldPoll {
             hadron_gluon::nucleus_status::resolve_budget_bytes(budget_team),
         );
         let custom_skill_ids = crate::text::custom_skill_names(Some(root));
+        let custom_themes = do_workspace_scan
+            .then(|| crate::theme::load_custom_themes_for_field(Some(path)));
 
         let scan = if do_workspace_scan {
             WorkspaceScan::gather(
@@ -543,6 +552,7 @@ impl FieldPoll {
             global_team,
             is_over_budget,
             custom_skill_ids,
+            custom_themes,
             scan,
             live_activities,
             gate_activities,
@@ -876,6 +886,11 @@ impl super::Chamber {
             self.cached_skill_ids = poll.custom_skill_ids;
             changed = true;
         }
+        if let Some(custom_themes) = poll.custom_themes {
+            if self.apply_cached_custom_themes(custom_themes) {
+                changed = true;
+            }
+        }
 
         // Only reproject on a successful, fresh read — a transient read error or an
         // in-flight poll that raced with a local UI write/clear must not clobber the
@@ -978,6 +993,16 @@ impl super::Chamber {
 
                 if scan.dream_summary != self.cached_dream_summary {
                     self.cached_dream_summary = scan.dream_summary;
+                    changed = true;
+                }
+
+                if scan.wslconfig_advisory != self.cached_wslconfig_advisory {
+                    self.cached_wslconfig_advisory = scan.wslconfig_advisory;
+                    changed = true;
+                }
+
+                if self.cached_auto_test_max_threads != Some(scan.auto_test_max_threads) {
+                    self.cached_auto_test_max_threads = Some(scan.auto_test_max_threads);
                     changed = true;
                 }
 

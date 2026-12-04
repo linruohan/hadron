@@ -727,6 +727,23 @@ fn configure_gate_test_env(
     }
 }
 
+/// The gate's argv. A WSL UNC tree runs inside its distro via `wsl.exe`, under
+/// `nice`/`ionice` when `low_priority` — the host-side `BELOW_NORMAL` on `wsl.exe`
+/// never reaches the Linux processes doing the work.
+fn gate_command(path: &Path, program: &str, args: &[&str], low_priority: bool) -> (String, Vec<String>) {
+    let string_args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    match hadron_lattice::wsl::parse_wsl_unc_path(path) {
+        Some((distro, linux_cwd)) => hadron_lattice::wsl::wrap_wsl_command_with_priority(
+            &distro,
+            &linux_cwd,
+            program,
+            &string_args,
+            low_priority,
+        ),
+        None => (program.to_string(), string_args),
+    }
+}
+
 /// Line-streaming variant of [`run_tests_within`]. Streams stdout and stderr lines
 /// incrementally to `sink` while preserving bounded tail accumulation, process-group
 /// isolation, `kill_on_drop`, `QuarkProbe` timeout dumps, and hard deadline killing.
@@ -737,12 +754,13 @@ pub async fn run_tests_within_streaming(
     deadline: std::time::Duration,
     sink: Option<GateLineSink>,
 ) -> anyhow::Result<(bool, String)> {
-    let (actual_prog, actual_args) = if let Some((distro, linux_cwd)) = hadron_lattice::wsl::parse_wsl_unc_path(&wt.path) {
-        let string_args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        hadron_lattice::wsl::wrap_wsl_command(&distro, &linux_cwd, program, &string_args)
-    } else {
-        (program.to_string(), args.iter().map(|s| s.to_string()).collect())
-    };
+    // **The gate's cost lives or dies on this line** — and so does the disk. See
+    // `worktree::shared_build_env` for why; the quark's own subprocess gets the very
+    // same env, which is the point of it living in one place. Resolved before the
+    // argv, which needs `low_priority` to wrap WSL runs in `nice`/`ionice`.
+    let build_env = crate::worktree::shared_build_env(&wt.path);
+    let low_priority = crate::adapter::runner::env_low_priority(&build_env);
+    let (actual_prog, actual_args) = gate_command(&wt.path, program, args, low_priority);
     let is_wsl = hadron_lattice::wsl::is_wsl_unc_path(&wt.path);
 
     if is_cargo_program(program) {
@@ -772,15 +790,6 @@ pub async fn run_tests_within_streaming(
         cmd.env(k, v);
     }
 
-    // **The gate's cost lives or dies on this line** — and so does the disk. See
-    // `worktree::shared_build_env` for why; the quark's own subprocess gets the very
-    // same env, which is the point of it living in one place.
-    let build_env = crate::worktree::shared_build_env(&wt.path);
-    let low_priority = build_env
-        .iter()
-        .find(|(k, _)| k == "HADRON_TEST_LOW_PRIORITY")
-        .map(|(_, v)| v != "0" && v != "false")
-        .unwrap_or(true);
     let isolate_cache = should_inject_cache_isolation(program, &build_env);
     configure_gate_test_env(cmd.as_std_mut(), &wt.path, program, build_env, isolate_cache);
 
@@ -884,47 +893,120 @@ pub async fn run_tests_within_streaming(
 pub(crate) use hadron_lattice::sys::kill_process_group;
 
 
-/// Shared pre-landing diff audit across all [`MergeStrategy`] paths:
-/// runs [`hadron_gatekeeper::RedTeamAuditor`] (Rule 7) and
-/// [`hadron_gatekeeper::lint_candidate_diff`] (Rules 2 & 3), surfacing
-/// structured, secret-redacted findings on rejection.
-fn audit_pre_land_diff(wt: &Worktree, base: &str) -> Option<Landed> {
-    let diff_bytes = git(&wt.path, &["diff", &format!("{base}...{}", wt.branch)]).ok()?;
-    if diff_bytes.is_empty() {
-        return None;
+/// Verdict of the static diff audit ([`audit_branch_diff`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffAudit {
+    /// Neither auditor found anything blocking (or the branch has no diff).
+    Clean,
+    /// [`hadron_gatekeeper::RedTeamAuditor`] or the invariant linter rejected the diff.
+    Rejected(String),
+    /// The diff could not be computed, so nothing was audited. Callers must treat
+    /// this as a rejection (fail closed): an audit that silently passes whenever
+    /// `git diff` errors is an audit that can be skipped by breaking `git`.
+    Unavailable(String),
+}
+
+impl DiffAudit {
+    /// The gate's rejection reason, or `None` when clean. Every reason opens with
+    /// `Merge gate rejected` so [`Landed::describe`] reports it as a rejection,
+    /// never as a rebase conflict.
+    pub fn rejection(self) -> Option<String> {
+        match self {
+            DiffAudit::Clean => None,
+            DiffAudit::Rejected(reason) => Some(reason),
+            DiffAudit::Unavailable(err) => Some(format!(
+                "Merge gate rejected: the branch diff could not be computed, so it was not \
+                 audited (fail-closed).\n\n{err}"
+            )),
+        }
+    }
+}
+
+/// The single static diff audit, shared by the pre-gate (before tests), every
+/// [`MergeStrategy`] land path, and `hadron-gluon audit-diff`: audits
+/// `git diff <base>...<head>` in `repo` via [`hadron_gatekeeper::audit_diff_text`],
+/// failing closed when the diff cannot be computed — including when `base` or `head`
+/// is not a [`hadron_gatekeeper::is_safe_git_ref`] (`--output=<path>` would make
+/// `git diff` write a file instead of auditing anything).
+pub fn audit_branch_diff(repo: &Path, base: &str, head: &str) -> DiffAudit {
+    if let Some(bad) = [base, head].into_iter().find(|r| !hadron_gatekeeper::is_safe_git_ref(r)) {
+        return DiffAudit::Unavailable(format!("refusing to diff unsafe git ref {bad:?}"));
+    }
+    match git(repo, &["diff", &format!("{base}...{head}"), "--"]) {
+        Ok(diff) => match hadron_gatekeeper::audit_diff_text(&diff, "Merge gate") {
+            Ok(()) => DiffAudit::Clean,
+            Err(reason) => DiffAudit::Rejected(reason),
+        },
+        Err(e) => DiffAudit::Unavailable(format!("git diff {base}...{head} failed: {e:#}")),
+    }
+}
+
+/// Pre-landing audit of `wt.branch` against `base`; `Some(reason)` rejects.
+///
+/// Runs twice per gate on purpose (Rule 4): once in `run_pre_gate` before the test
+/// suite, so a rejection costs milliseconds instead of a full workspace test run,
+/// and again in every land path, because `land` may rebase onto a `base` that moved.
+pub(crate) fn audit_pre_land_diff(wt: &Worktree, base: &str) -> Option<String> {
+    audit_branch_diff(&wt.path, base, &wt.branch).rejection()
+}
+
+/// Aggregate libtest totals of one gate run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GateTotals {
+    pub passed: usize,
+    pub failed: usize,
+    pub ignored: usize,
+}
+
+/// Running libtest tally over a WHOLE gate run, fed line by line.
+///
+/// Exists because the output the gate keeps is a 4 KB tail ([`TAIL_BYTES`]): a
+/// `cargo test --workspace` tail only holds the LAST test binary's `test result:`
+/// line, so counting from it recorded `304 passed` (one crate) for a ~2265-test
+/// workspace. Fed from the streaming sink, it sees every binary's summary.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GateTestTally {
+    /// `None` until a `test result:` line is seen — "no summary" is not "0 passed".
+    totals: Option<GateTotals>,
+    failures: Vec<String>,
+}
+
+impl GateTestTally {
+    /// Fold one output line in (non-libtest lines are ignored).
+    pub fn observe_line(&mut self, line: &str) {
+        use hadron_lattice::wire::{parse_cargo_test_line, GateTestEvent, GateTestOutcome};
+        match parse_cargo_test_line(line) {
+            Some(GateTestEvent::Summary { passed, failed, ignored }) => {
+                let t = self.totals.get_or_insert_with(GateTotals::default);
+                t.passed += passed;
+                t.failed += failed;
+                t.ignored += ignored;
+            }
+            Some(GateTestEvent::Case { name, outcome: GateTestOutcome::Failed }) => {
+                if !self.failures.contains(&name) {
+                    self.failures.push(name);
+                }
+            }
+            _ => {}
+        }
     }
 
-    let auditor = hadron_gatekeeper::RedTeamAuditor::new();
-    let report = auditor.audit_diff(&diff_bytes);
-    if let hadron_gatekeeper::AuditVerdict::Rejected {
-        critical_count,
-        high_count,
-    } = report.verdict
-    {
-        return Some(Landed::Conflicted(format!(
-            "Merge gate rejected by RedTeamAuditor: {critical_count} critical, {high_count} high security vulnerability(ies) found.\n\n{}",
-            report.to_markdown().trim()
-        )));
+    /// Tally a complete (or tail-only) block of output.
+    pub fn from_output(text: &str) -> Self {
+        let mut tally = Self::default();
+        text.lines().for_each(|l| tally.observe_line(l));
+        tally
     }
 
-    let violations = hadron_gatekeeper::lint_candidate_diff(&diff_bytes);
-    if !violations.is_empty() {
-        let details = violations
-            .iter()
-            .map(|v| {
-                format!(
-                    "- Invariant `{}` violated in `{}:{}`: {}",
-                    v.rule_name, v.file_path, v.line_number, v.snippet
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        return Some(Landed::Conflicted(format!(
-            "Merge gate rejected by InvariantLinter:\n{details}"
-        )));
+    /// Summed totals, or `None` when no `test result:` line was seen.
+    pub fn totals(&self) -> Option<GateTotals> {
+        self.totals
     }
 
-    None
+    /// Names of failed test cases, first-seen order, deduplicated.
+    pub fn failures(&self) -> &[String] {
+        &self.failures
+    }
 }
 
 /// Land `wt.branch` on `base` in the parent repo.
@@ -945,8 +1027,8 @@ pub fn land(repo_root: &Path, wt: &Worktree, base: &str) -> anyhow::Result<Lande
         return Ok(Landed::AlreadyLanded);
     }
 
-    if let Some(rejected) = audit_pre_land_diff(wt, base) {
-        return Ok(rejected);
+    if let Some(reason) = audit_pre_land_diff(wt, base) {
+        return Ok(Landed::Conflicted(reason));
     }
 
     if let Ok(()) = ff_only(repo_root, &wt.branch) {
@@ -985,8 +1067,8 @@ fn land_squash(repo_root: &Path, wt: &Worktree, base: &str) -> anyhow::Result<La
     if git(repo_root, &["merge-base", "--is-ancestor", &wt.branch, base]).is_ok() {
         return Ok(Landed::AlreadyLanded);
     }
-    if let Some(rejected) = audit_pre_land_diff(wt, base) {
-        return Ok(rejected);
+    if let Some(reason) = audit_pre_land_diff(wt, base) {
+        return Ok(Landed::Conflicted(reason));
     }
     if let Err(e) = git(&wt.path, &["rebase", base]) {
         if !matches!(ast_healer::heal_rebase_conflicts(&wt.path), Ok(true)) {
@@ -1001,8 +1083,8 @@ fn land_squash(repo_root: &Path, wt: &Worktree, base: &str) -> anyhow::Result<La
 }
 
 fn land_github_pr(_repo_root: &Path, wt: &Worktree, base: &str) -> anyhow::Result<Landed> {
-    if let Some(rejected) = audit_pre_land_diff(wt, base) {
-        return Ok(rejected);
+    if let Some(reason) = audit_pre_land_diff(wt, base) {
+        return Ok(Landed::Conflicted(reason));
     }
     if !has_remote(&wt.path) {
         return Ok(Landed::GitHubPrOpened(format!("No remote origin configured for branch {}", wt.branch)));
@@ -1552,6 +1634,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn gate_command_wraps_wsl_trees_in_nice_ionice_only_when_low_priority() {
+        let wsl = Path::new(r"\\wsl.localhost\Ubuntu\home\u\repo");
+        let (prog, low) = gate_command(wsl, "/bin/cargo", &["test", "--workspace"], true);
+        assert_eq!(prog, "wsl.exe");
+        // Off-Windows `resolve_wsl_program_path` echoes its input, so both tools "resolve".
+        assert_eq!(
+            &low[4..],
+            ["--exec", "nice", "-n", "10", "ionice", "-c3", "/bin/cargo", "test", "--workspace"]
+        );
+
+        let (_, plain) = gate_command(wsl, "/bin/cargo", &["test", "--workspace"], false);
+        assert_eq!(&plain[4..], ["--exec", "/bin/cargo", "test", "--workspace"]);
+
+        // A native tree is never wrapped; its priority is lowered at spawn instead.
+        let (prog, args) = gate_command(Path::new("/tmp/repo"), "cargo", &["test"], true);
+        assert_eq!((prog.as_str(), args), ("cargo", vec!["test".to_string()]));
+    }
+
     #[tokio::test]
     async fn run_tests_within_streaming_delivers_live_lines_and_enforces_timeout() {
         let repo = git_repo();
@@ -1960,6 +2061,104 @@ mod tests {
         let (prog2, args2) = detect_affected_runner(&wt.path, &base);
         assert_eq!(prog2, "cargo");
         assert_eq!(args2, vec!["test", "--workspace"]);
+    }
+
+    /// A multi-crate `cargo test --workspace` run, larger than [`TAIL_BYTES`]: the
+    /// streamed tally must sum EVERY binary's `test result:` line, whereas the
+    /// gate's bounded tail only keeps the last one (the `304 passed` bug).
+    #[test]
+    fn gate_test_tally_sums_every_crate_beyond_the_tail_window() {
+        let mut out = String::new();
+        for (krate, passed, failed, ignored) in
+            [("alpha", 700usize, 0usize, 3usize), ("beta", 850, 1, 15), ("gamma", 304, 0, 0)]
+        {
+            out.push_str(&format!("     Running unittests src/lib.rs ({krate})\n"));
+            out.push_str(&format!("running {} tests\n", passed + failed + ignored));
+            for i in 0..passed {
+                out.push_str(&format!("test {krate}::case_{i} ... ok\n"));
+            }
+            if failed > 0 {
+                out.push_str(&format!("test {krate}::broken ... FAILED\n"));
+            }
+            out.push_str(&format!(
+                "test result: {}. {passed} passed; {failed} failed; {ignored} ignored; 0 measured; 0 filtered out\n\n",
+                if failed > 0 { "FAILED" } else { "ok" }
+            ));
+        }
+        assert!(out.len() > TAIL_BYTES * 10, "fixture must dwarf the tail window");
+
+        let mut streamed = GateTestTally::default();
+        out.lines().for_each(|l| streamed.observe_line(l));
+        assert_eq!(
+            streamed.totals(),
+            Some(GateTotals { passed: 1854, failed: 1, ignored: 18 })
+        );
+        assert_eq!(streamed.failures(), ["beta::broken".to_string()]);
+        assert_eq!(GateTestTally::from_output(&out), streamed);
+
+        // The bounded tail loses earlier crates' summaries — the regression this replaces.
+        let tail_only = GateTestTally::from_output(&combine_output_tails(&out, ""));
+        let tail_passed = tail_only.totals().map_or(0, |t| t.passed);
+        assert!(tail_passed < 1854, "tail must undercount (got {tail_passed}); else the fixture is too small");
+
+        assert_eq!(GateTestTally::from_output("compiling...\nno summary\n").totals(), None);
+    }
+
+    #[test]
+    fn audit_branch_diff_refuses_leading_dash_base_without_writing_a_file() {
+        let repo = git_repo();
+        let out = tempfile::tempdir().unwrap();
+        let target = out.path().join("escape");
+        let base = format!("--output={}", target.display());
+        let audit = audit_branch_diff(repo.path(), &base, "HEAD");
+        assert!(matches!(audit, DiffAudit::Unavailable(ref e) if e.contains("unsafe git ref")), "got {audit:?}");
+        assert!(audit.rejection().is_some(), "an injected base must fail closed");
+        assert!(!target.exists(), "git diff must never run with an option-shaped base");
+        assert!(!out.path().join("escape...HEAD").exists());
+        assert!(matches!(audit_branch_diff(repo.path(), "main", "--output=x"), DiffAudit::Unavailable(_)));
+    }
+
+    #[test]
+    fn audit_branch_diff_fails_closed_when_the_diff_cannot_be_computed() {
+        let repo = git_repo();
+        let audit = audit_branch_diff(repo.path(), "no-such-base-ref", "HEAD");
+        assert!(matches!(audit, DiffAudit::Unavailable(_)), "got {audit:?}");
+        let reason = audit.rejection().expect("an un-auditable diff must reject");
+        assert!(reason.starts_with("Merge gate rejected"), "got: {reason}");
+        assert!(
+            Landed::Conflicted(reason).describe("b", "main").contains("could not be computed"),
+            "must read as a rejection, not a rebase conflict"
+        );
+
+        let wt = worktree::ensure(repo.path(), &q("opus"), "01FAILCLOSED").unwrap();
+        let broken = Worktree { branch: "quark/does-not-exist".into(), ..wt };
+        assert!(audit_pre_land_diff(&broken, "main").is_some(), "fail closed, never `.ok()?`");
+    }
+
+    #[test]
+    fn audit_branch_diff_passes_clean_work_and_rejects_a_leaked_secret() {
+        let repo = git_repo();
+        let wt = worktree::ensure(repo.path(), &q("opus"), "01AUDCLEAN").unwrap();
+        std::fs::create_dir_all(wt.path.join("src")).unwrap();
+        std::fs::write(wt.path.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
+        worktree::commit_turn(&wt, "opus: clean").unwrap();
+        assert_eq!(audit_branch_diff(&wt.path, "main", "HEAD"), DiffAudit::Clean);
+        assert_eq!(audit_pre_land_diff(&wt, "main"), None);
+
+        let fake_secret = concat!("sk-", "ant-neverleak9876543210abcdef");
+        std::fs::write(
+            wt.path.join("src/key.rs"),
+            format!("pub fn key() -> &'static str {{ \"{fake_secret}\" }}\n"),
+        )
+        .unwrap();
+        worktree::commit_turn(&wt, "opus: secret").unwrap();
+        match audit_branch_diff(&wt.path, "main", "HEAD") {
+            DiffAudit::Rejected(msg) => {
+                assert!(msg.starts_with("Merge gate rejected by RedTeamAuditor"), "got: {msg}");
+                assert!(!msg.contains(fake_secret), "findings must stay redacted");
+            }
+            other => panic!("expected rejection, got {other:?}"),
+        }
     }
 
     #[test]

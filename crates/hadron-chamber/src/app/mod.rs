@@ -447,6 +447,11 @@ struct Chamber {
     eval_computing: std::cell::Cell<bool>,
     /// Latest `DreamDaemon` summary loaded off-thread from `.hadron/nucleus/dream_summary.json`.
     cached_dream_summary: Option<hadron_lattice::dream::DreamSummary>,
+    /// Read-only `.wslconfig` host vCPU cap advisory polled off-thread in `WorkspaceScan::gather`.
+    pub(super) cached_wslconfig_advisory: Option<hadron_lattice::wsl::WslConfigAdvisory>,
+    /// Bounded default Auto thread cap (`default_auto_test_max_threads()`) computed off-thread in `WorkspaceScan::gather`
+    /// so `settings/providers.rs` never triggers Linux `/proc` & `/sys/fs/cgroup` reads on the render thread.
+    pub(super) cached_auto_test_max_threads: Option<usize>,
     /// A debounced window-bounds save is already in flight, so a drag (which
     /// re-renders every frame) coalesces into one write instead of one per frame.
     bounds_save_pending: bool,
@@ -760,6 +765,7 @@ struct Chamber {
     pub(super) field_write_queue: reload::FieldWriteQueue,
     pub(super) cached_skill_ids: Vec<String>,
     pub(super) cached_custom_skills: Vec<settings::SkillInfo>,
+    pub(super) cached_custom_themes: Vec<config::ThemeDefinition>,
     pub(super) cached_plan_paths: Vec<(std::time::SystemTime, String)>,
     pub(super) cached_active_plan_content: Option<(String, String)>,
     pub(super) cached_plan_landed_commits: std::collections::HashSet<String>,
@@ -1147,7 +1153,7 @@ impl Chamber {
                     _ => Err(()),
                 } {
                     this.prefs.default_mode = m;
-                    let _ = config::save(&this.prefs);
+                    this.save_prefs_in_background(cx);
                 }
                 cx.notify();
             }),
@@ -1156,7 +1162,7 @@ impl Chamber {
                 let val = selected.as_ref().map(|v| v.as_ref()).unwrap_or("");
                 if let Some(choice) = crate::sys::EDITOR_LADDER.iter().find(|e| e.label() == val) {
                     this.prefs.editor = choice.clone();
-                    let _ = config::save(&this.prefs);
+                    this.save_prefs_in_background(cx);
                 }
                 cx.notify();
             }),
@@ -1187,16 +1193,68 @@ impl Chamber {
                 let SelectEvent::Confirm(selected) = event;
                 let val = selected.as_ref().map(|v| v.as_ref()).unwrap_or("");
                 if let Some(custom_name) = val.strip_prefix("Custom: ") {
-                    let custom_themes = theme::load_custom_themes();
-                    if let Some(found) = custom_themes.into_iter().find(|t| t.name == custom_name) {
+                    if let Some(found) = this
+                        .cached_custom_themes
+                        .iter()
+                        .find(|t| t.name == custom_name)
+                        .cloned()
+                    {
+                        let label = format!("Custom Theme ({})", found.name);
                         this.prefs.custom_theme = Some(found);
                         this.prefs.theme_preset = None;
+                        this.save_prefs_in_background(cx);
+                        Self::apply_theme_and_typography(cx, &this.prefs);
+                        this.show_toast(
+                            toasts::ToastKind::Success,
+                            format!("Theme set to {label}"),
+                            Some(3),
+                            cx,
+                        );
+                        cx.refresh_windows();
+                        cx.notify();
+                        return;
                     }
+                    let custom_name = custom_name.to_string();
+                    let field_path = this.path.clone();
+                    cx.spawn(async move |this, cx| {
+                        let all_themes = cx
+                            .background_executor()
+                            .spawn(async move { theme::load_custom_themes_for_field(Some(&field_path)) })
+                            .await;
+                        let found = all_themes.iter().find(|t| t.name == custom_name).cloned();
+                        let _ = this.update(cx, |this, cx| {
+                            this.apply_cached_custom_themes(all_themes);
+                            if let Some(found) = found {
+                                let label = format!("Custom Theme ({})", found.name);
+                                this.prefs.custom_theme = Some(found);
+                                this.prefs.theme_preset = None;
+                                this.save_prefs_in_background(cx);
+                                Self::apply_theme_and_typography(cx, &this.prefs);
+                                this.show_toast(
+                                    toasts::ToastKind::Success,
+                                    format!("Theme set to {label}"),
+                                    Some(3),
+                                    cx,
+                                );
+                                cx.refresh_windows();
+                            } else {
+                                this.show_toast(
+                                    toasts::ToastKind::Warning,
+                                    "Custom theme not found on disk",
+                                    Some(4),
+                                    cx,
+                                );
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                    return;
                 } else if let Some(preset) = config::ThemePreset::from_str(val) {
                     this.prefs.theme_preset = Some(preset);
                     this.prefs.custom_theme = None;
                 }
-                let _ = config::save(&this.prefs);
+                this.save_prefs_in_background(cx);
                 Self::apply_theme_and_typography(cx, &this.prefs);
                 let label = if let Some(c) = &this.prefs.custom_theme {
                     format!("Custom Theme ({})", c.name)
@@ -1217,7 +1275,7 @@ impl Chamber {
                 let val = selected.as_ref().map(|v| v.as_ref()).unwrap_or("");
                 let accent = config::AccentChoice::from_str(val);
                 this.prefs.accent_choice = accent;
-                let _ = config::save(&this.prefs);
+                this.save_prefs_in_background(cx);
                 Self::apply_theme_and_typography(cx, &this.prefs);
                 let label = accent.unwrap_or_default().label();
                 this.show_toast(
@@ -1237,7 +1295,7 @@ impl Chamber {
                 } else {
                     this.prefs.ui_font_family = Some(val.to_string());
                 }
-                let _ = config::save(&this.prefs);
+                this.save_prefs_in_background(cx);
                 Self::apply_theme_and_typography(cx, &this.prefs);
                 cx.refresh_windows();
                 cx.notify();
@@ -1252,7 +1310,7 @@ impl Chamber {
                     } else {
                         this.prefs.ui_font_size = Some(sz);
                     }
-                    let _ = config::save(&this.prefs);
+                    this.save_prefs_in_background(cx);
                     Self::apply_theme_and_typography(cx, &this.prefs);
                     cx.refresh_windows();
                     cx.notify();
@@ -1266,7 +1324,7 @@ impl Chamber {
                 } else {
                     this.prefs.mono_font_family = Some(val.to_string());
                 }
-                let _ = config::save(&this.prefs);
+                this.save_prefs_in_background(cx);
                 Self::apply_theme_and_typography(cx, &this.prefs);
                 cx.refresh_windows();
                 cx.notify();
@@ -1281,7 +1339,7 @@ impl Chamber {
                     } else {
                         this.prefs.mono_font_size = Some(sz);
                     }
-                    let _ = config::save(&this.prefs);
+                    this.save_prefs_in_background(cx);
                     Self::apply_theme_and_typography(cx, &this.prefs);
                     cx.refresh_windows();
                     cx.notify();
@@ -1336,7 +1394,7 @@ impl Chamber {
                 if let Some(custom) = &mut this.prefs.custom_theme {
                     custom.name = if name.is_empty() { "Custom Theme".into() } else { name };
                 }
-                let _ = config::save(&this.prefs);
+                this.save_prefs_in_background(cx);
                 theme::set_active_custom_theme(this.prefs.custom_theme.clone());
                 cx.notify();
             }),
@@ -1368,7 +1426,7 @@ impl Chamber {
                 let val = selected.as_ref().map(|v| v.as_ref()).unwrap_or("");
                 if let Some(density) = config::ChatDensity::from_str(val) {
                     this.prefs.chat_density = density;
-                    let _ = config::save(&this.prefs);
+                    this.save_prefs_in_background(cx);
                     cx.refresh_windows();
                     cx.notify();
                 }
@@ -1378,7 +1436,7 @@ impl Chamber {
                 let val = selected.as_ref().map(|v| v.as_ref()).unwrap_or("");
                 if let Some(fmt) = config::TimestampFormat::from_str(val) {
                     this.prefs.timestamp_format = fmt;
-                    let _ = config::save(&this.prefs);
+                    this.save_prefs_in_background(cx);
                     cx.refresh_windows();
                     cx.notify();
                 }
@@ -1388,7 +1446,7 @@ impl Chamber {
                 let val = selected.as_ref().map(|v| v.as_ref()).unwrap_or("");
                 if let Some(style) = config::TerminalCursorStyle::from_str(val) {
                     this.prefs.terminal_cursor_style = style;
-                    let _ = config::save(&this.prefs);
+                    this.save_prefs_in_background(cx);
                     cx.refresh_windows();
                     cx.notify();
                 }
@@ -1398,7 +1456,7 @@ impl Chamber {
                 let val = selected.as_ref().map(|v| v.as_ref()).unwrap_or("");
                 let num: usize = val.replace(',', "").split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(5000);
                 this.prefs.terminal_scrollback = num;
-                let _ = config::save(&this.prefs);
+                this.save_prefs_in_background(cx);
                 cx.notify();
             }),
             cx.subscribe_in(&volume_select_state, window, |this, _, event: &SelectEvent<ModelSelectDelegate>, _window, cx| {
@@ -1408,7 +1466,7 @@ impl Chamber {
                 let vol = pct / 100.0;
                 this.prefs.audio.volume = vol;
                 this.audio_manager.config.volume = vol;
-                let _ = config::save(&this.prefs);
+                this.save_prefs_in_background(cx);
                 this.audio_manager.trigger_cue(crate::app::audio::AudioCue::TurnFinish);
                 cx.notify();
             }),
@@ -1418,7 +1476,7 @@ impl Chamber {
                 if let Some(theme) = config::SoundTheme::from_str(val) {
                     this.prefs.audio.sound_theme = theme;
                     this.audio_manager.config.sound_theme = theme;
-                    let _ = config::save(&this.prefs);
+                    this.save_prefs_in_background(cx);
                     this.audio_manager.trigger_cue(crate::app::audio::AudioCue::MessageReceived);
                     cx.notify();
                 }
@@ -1431,7 +1489,7 @@ impl Chamber {
                 this.team.turn_deadline_secs = Some(secs);
                 this.prefs.turn_deadline_secs = Some(secs);
                 this.save_repo_team(cx);
-                let _ = config::save(&this.prefs);
+                this.save_prefs_in_background(cx);
                 cx.notify();
             }),
             cx.subscribe_in(&max_turn_wall_clock_select_state, window, |this, _, event: &SelectEvent<ModelSelectDelegate>, _window, cx| {
@@ -1442,7 +1500,7 @@ impl Chamber {
                 this.team.max_turn_wall_clock_secs = Some(secs);
                 this.prefs.max_turn_wall_clock_secs = Some(secs);
                 this.save_repo_team(cx);
-                let _ = config::save(&this.prefs);
+                this.save_prefs_in_background(cx);
                 cx.notify();
             }),
             cx.subscribe_in(&repo_monitor_interval_select_state, window, |this, _, event: &SelectEvent<ModelSelectDelegate>, _window, cx| {
@@ -1451,7 +1509,7 @@ impl Chamber {
                 let mins: u64 = val.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(5);
                 let secs = mins * 60;
                 this.prefs.repo_monitor_interval_secs = secs;
-                let _ = config::save(&this.prefs);
+                this.save_prefs_in_background(cx);
                 cx.notify();
             }),
             cx.subscribe_in(&sandbox_mode_select_state, window, |this, _, event: &SelectEvent<ModelSelectDelegate>, _window, cx| {
@@ -1469,7 +1527,7 @@ impl Chamber {
             cx.subscribe_in(&settings_terminal_shell, window, |this, _, _: &InputEvent, _, cx| {
                 let val = this.settings_terminal_shell.read(cx).value().trim().to_string();
                 this.prefs.terminal_shell = if val.is_empty() { None } else { Some(val) };
-                let _ = config::save(&this.prefs);
+                this.save_prefs_in_background(cx);
                 cx.notify();
             }),
             cx.subscribe_in(&settings_git_author_name, window, |this, _, _: &InputEvent, _, cx| {
@@ -1477,7 +1535,7 @@ impl Chamber {
                 this.prefs.git_author_name = if val.is_empty() { None } else { Some(val.clone()) };
                 this.team.git_author_name = if val.is_empty() { None } else { Some(val) };
                 this.save_repo_team(cx);
-                let _ = config::save(&this.prefs);
+                this.save_prefs_in_background(cx);
                 cx.notify();
             }),
             cx.subscribe_in(&settings_git_author_email, window, |this, _, _: &InputEvent, _, cx| {
@@ -1485,7 +1543,7 @@ impl Chamber {
                 this.prefs.git_author_email = if val.is_empty() { None } else { Some(val.clone()) };
                 this.team.git_author_email = if val.is_empty() { None } else { Some(val) };
                 this.save_repo_team(cx);
-                let _ = config::save(&this.prefs);
+                this.save_prefs_in_background(cx);
                 cx.notify();
             }),
         ];
@@ -1760,6 +1818,11 @@ impl Chamber {
             Vec::new()
         } else {
             crate::text::custom_skill_names(Some(&repo_root))
+        };
+        let cached_custom_themes = if workspace_mode == WorkspaceMode::Selector || is_wsl {
+            Vec::new()
+        } else {
+            theme::load_custom_themes_for_field(Some(&path))
         };
         let (
             cached_plan_paths,
@@ -2170,6 +2233,7 @@ impl Chamber {
             field_write_queue: reload::FieldWriteQueue::new(),
             cached_skill_ids,
             cached_custom_skills: Vec::new(),
+            cached_custom_themes,
             cached_plan_paths,
             cached_active_plan_content,
             cached_plan_landed_commits,
@@ -2182,6 +2246,8 @@ impl Chamber {
             cached_schedule_due_statuses,
             cached_artifacts,
             cached_dream_summary,
+            cached_wslconfig_advisory: None,
+            cached_auto_test_max_threads: None,
             cached_research_titles: std::collections::HashMap::new(),
             pending_research_title_paths: std::collections::HashSet::new(),
             visualizer_last_tick: None,
@@ -2198,6 +2264,9 @@ impl Chamber {
         }
         if workspace_mode != WorkspaceMode::Selector && is_wsl {
             chamber.reload_archives_in_background(cx);
+        }
+        if workspace_mode == WorkspaceMode::Selector || is_wsl {
+            chamber.refresh_custom_themes_in_background(cx);
         }
         chamber.check_for_updates(cx);
         chamber

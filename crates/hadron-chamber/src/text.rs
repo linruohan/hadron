@@ -331,6 +331,7 @@ pub(crate) fn note_body(
 }
 
 /// Look a command up by the name typed after the slash.
+#[cfg(test)]
 pub fn command(name: &str) -> Option<&'static Command> {
     command_in(name, None)
 }
@@ -461,6 +462,7 @@ pub fn command_with_skills(name: &str, custom_skills: &[String]) -> Option<&'sta
 
 /// Look a command up by the name typed after the slash, including custom skills
 /// resolved from `<repo_root>/.hadron/skills/*.md` and `~/.hadron/skills/*.md`.
+#[cfg(test)]
 pub fn command_in(name: &str, repo_root: Option<&std::path::Path>) -> Option<&'static Command> {
     if let Some(cmd) = COMMANDS.iter().find(|c| c.name == name) {
         return Some(cmd);
@@ -529,6 +531,15 @@ pub fn custom_skill_names(repo_root: Option<&std::path::Path>) -> Vec<String> {
     names
 }
 
+/// Pure check whether `name` is a safe custom skill identifier present in `custom_skills`.
+pub fn is_custom_skill_in_list(name: &str, custom_skills: &[String]) -> bool {
+    if name.is_empty() || contains_path_escape(name) {
+        return false;
+    }
+    custom_skills.iter().any(|s| s == name)
+}
+
+#[cfg(test)]
 pub fn is_custom_skill_in(name: &str, repo_root: Option<&std::path::Path>) -> bool {
     if name.is_empty() || contains_path_escape(name) {
         return false;
@@ -548,13 +559,13 @@ pub fn is_custom_skill_in(name: &str, repo_root: Option<&std::path::Path>) -> bo
 /// posted by `Actor::Gluon`, and the only way such an event reaches a seat is an
 /// addressee parsed out of the body — so a stray leading mention would turn the
 /// help text into a dispatch.
+#[cfg(test)]
 pub fn help_body() -> String {
-    help_body_with_skills(None)
+    help_body_with_skill_ids(&[])
 }
 
-/// The markdown `/help` prints, including any custom skills discovered in `repo_root`
-/// or `~/.hadron/skills/`.
-pub fn help_body_with_skills(repo_root: Option<&std::path::Path>) -> String {
+/// The markdown `/help` prints using a pre-scanned list of custom skill IDs (zero disk I/O).
+pub fn help_body_with_skill_ids(custom_skills: &[String]) -> String {
     let mut out = String::from("**Chat commands**\n\n");
     for c in COMMANDS.iter().filter(|c| c.listed) {
         let arg = match (c.name, c.arity) {
@@ -564,10 +575,13 @@ pub fn help_body_with_skills(repo_root: Option<&std::path::Path>) -> String {
         };
         out.push_str(&format!("- `/{}{}` — {}\n", c.name, arg, c.detail));
     }
-    let custom: Vec<String> = custom_skill_names(repo_root)
-        .into_iter()
-        .filter(|name| !COMMANDS.iter().any(|c| c.name == name))
+    let mut custom: Vec<&str> = custom_skills
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !COMMANDS.iter().any(|c| c.name == *name))
         .collect();
+    custom.sort_unstable();
+    custom.dedup();
     if !custom.is_empty() {
         out.push_str("\n**Custom Skills**\n\n");
         for name in custom {
@@ -580,6 +594,14 @@ pub fn help_body_with_skills(repo_root: Option<&std::path::Path>) -> String {
          plain text.\n",
     );
     out
+}
+
+/// The markdown `/help` prints, including any custom skills discovered in `repo_root`
+/// or `~/.hadron/skills/`.
+#[cfg(test)]
+pub fn help_body_with_skills(repo_root: Option<&std::path::Path>) -> String {
+    let custom = custom_skill_names(repo_root);
+    help_body_with_skill_ids(&custom)
 }
 
 /// The exact prefix `engine::run.rs`'s superseded-assignment arm posts before it
@@ -1227,13 +1249,17 @@ pub fn export_body(dest: &std::path::Path, count: usize) -> String {
     format!("**Exported** {count} message(s) to `{}`\n", dest.display())
 }
 
-/// The markdown `/theme` prints.
-pub fn theme_body(arg: &str, current: crate::config::ThemePreset) -> String {
+/// The markdown `/theme` prints, using pre-loaded custom themes (zero disk I/O).
+pub fn theme_body_with_custom_themes(
+    arg: &str,
+    current: crate::config::ThemePreset,
+    active_custom: Option<(&str, &str)>,
+    custom_themes: &[crate::config::ThemeDefinition],
+) -> String {
     let trimmed = arg.trim();
     if trimmed.is_empty() {
-        let active_custom = crate::theme::active_custom_theme();
-        let header = if let Some(ref c) = active_custom {
-            format!("**Current Theme:** {} (custom)\n\n", c.name)
+        let header = if let Some((_, name)) = active_custom {
+            format!("**Current Theme:** {name} (custom)\n\n")
         } else {
             format!("**Current Theme:** {}\n\n", current.label())
         };
@@ -1248,11 +1274,10 @@ pub fn theme_body(arg: &str, current: crate::config::ThemePreset) -> String {
             out.push_str(&format!("- `{}` — {}{}\n", p.id(), p.label(), marker));
         }
 
-        let custom_themes = crate::theme::load_custom_themes();
         if !custom_themes.is_empty() {
             out.push_str("\n**Custom Themes (`~/.hadron/themes/`):**\n");
-            for t in &custom_themes {
-                let is_active = active_custom.as_ref().map(|c| c.id == t.id).unwrap_or(false);
+            for t in custom_themes {
+                let is_active = active_custom.map(|(id, _)| id == t.id).unwrap_or(false);
                 let marker = if is_active { " (active)" } else { "" };
                 out.push_str(&format!("- `{}` — {}{}\n", t.id, t.name, marker));
             }
@@ -1260,27 +1285,35 @@ pub fn theme_body(arg: &str, current: crate::config::ThemePreset) -> String {
         out
     } else if let Some(preset) = crate::config::ThemePreset::from_str(trimmed) {
         format!("Theme set to **{}** (`{}`).", preset.label(), preset.id())
+    } else if let Some(custom) = custom_themes
+        .iter()
+        .find(|t| t.id.eq_ignore_ascii_case(trimmed) || t.name.eq_ignore_ascii_case(trimmed))
+    {
+        format!("Theme set to custom **{}** (`{}`).", custom.name, custom.id)
     } else {
-        let custom_themes = crate::theme::load_custom_themes();
-        if let Some(custom) = custom_themes
+        let mut available: Vec<String> = crate::config::ThemePreset::ALL
             .iter()
-            .find(|t| t.id.eq_ignore_ascii_case(trimmed) || t.name.eq_ignore_ascii_case(trimmed))
-        {
-            format!("Theme set to custom **{}** (`{}`).", custom.name, custom.id)
-        } else {
-            let mut available: Vec<String> = crate::config::ThemePreset::ALL
-                .iter()
-                .map(|p| format!("`{}`", p.id()))
-                .collect();
-            for t in &custom_themes {
-                available.push(format!("`{}`", t.id));
-            }
-            format!(
-                "Unknown theme preset `{trimmed}`. Available: {}.",
-                available.join(", ")
-            )
+            .map(|p| format!("`{}`", p.id()))
+            .collect();
+        for t in custom_themes {
+            available.push(format!("`{}`", t.id));
         }
+        format!(
+            "Unknown theme preset `{trimmed}`. Available: {}.",
+            available.join(", ")
+        )
     }
+}
+
+/// The markdown `/theme` prints.
+#[cfg(test)]
+pub fn theme_body(arg: &str, current: crate::config::ThemePreset) -> String {
+    let active_custom = crate::theme::active_custom_theme();
+    let active_pair = active_custom
+        .as_ref()
+        .map(|c| (c.id.as_str(), c.name.as_str()));
+    let custom_themes = crate::theme::load_custom_themes();
+    theme_body_with_custom_themes(arg, current, active_pair, &custom_themes)
 }
 
 /// What `/add-skill`'s captured `Arity::Body` argument turned out to name.
@@ -3939,6 +3972,41 @@ mod tests {
         assert_eq!(
             format_cooldown_remaining(now - chrono::Duration::minutes(5), now),
             "<1m"
+        );
+    }
+
+    #[test]
+    fn pure_cached_skill_lookup_and_help_body_avoid_disk_io() {
+        let cached = vec![
+            "z-custom".to_string(),
+            "help".to_string(), // collides with built-in command
+            "a-custom".to_string(),
+            "a-custom".to_string(),
+        ];
+
+        assert!(is_custom_skill_in_list("a-custom", &cached));
+        assert!(is_custom_skill_in_list("z-custom", &cached));
+        assert!(!is_custom_skill_in_list("missing", &cached));
+        assert!(!is_custom_skill_in_list("", &cached));
+        assert!(!is_custom_skill_in_list("../escape", &cached));
+
+        let help = help_body_with_skill_ids(&cached);
+        assert!(help.contains("**Custom Skills**"));
+        let pos_a = help.find("`/a-custom <…>`").expect("a-custom listed");
+        let pos_z = help.find("`/z-custom <…>`").expect("z-custom listed");
+        assert!(pos_a < pos_z, "custom skills should be sorted");
+        assert_eq!(
+            help.matches("`/a-custom <…>`").count(),
+            1,
+            "duplicate custom skill IDs should be deduplicated"
+        );
+        assert!(
+            !help.contains("`/help <…>` — Custom skill procedure"),
+            "built-in command collision must not be duplicated under Custom Skills"
+        );
+        assert!(
+            !help.lines().any(|l| l.trim_start().starts_with('@')),
+            "help output must never contain a leading @mention"
         );
     }
 }
