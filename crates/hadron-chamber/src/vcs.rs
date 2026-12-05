@@ -55,6 +55,9 @@ pub fn working_diff(repo_root: &Path) -> Option<Vec<FileDiff>> {
 /// uncommitted working-tree changes and untracked files in that worktree so in-flight
 /// quark edits appear in `Git > Worktrees` before the turn commits.
 pub fn branch_diff(repo_root: &Path, base: &str, branch: &str) -> Option<Vec<FileDiff>> {
+    if !hadron_gatekeeper::is_safe_git_ref(base) || !hadron_gatekeeper::is_safe_git_ref(branch) {
+        return None;
+    }
     if branch != base {
         if let Some(wt) = list_worktrees(repo_root)
             .into_iter()
@@ -79,6 +82,9 @@ pub fn branch_diff(repo_root: &Path, base: &str, branch: &str) -> Option<Vec<Fil
 /// Diff a worktree at `wt_path` against its merge-base with `base`, combining
 /// committed branch changes, staged/unstaged working-tree edits, and untracked files.
 pub fn worktree_diff(repo_root: &Path, wt_path: &str, base: &str) -> Option<Vec<FileDiff>> {
+    if !hadron_gatekeeper::is_safe_git_ref(base) {
+        return None;
+    }
     let mb_out = hadron_lattice::wsl::git_command(repo_root)
         .args(["-C", wt_path, "merge-base", base, "HEAD"])
         .output()
@@ -87,7 +93,7 @@ pub fn worktree_diff(repo_root: &Path, wt_path: &str, base: &str) -> Option<Vec<
         let mb = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&mb_out.stdout))
             .trim()
             .to_string();
-        if mb.is_empty() {
+        if mb.is_empty() || !hadron_gatekeeper::is_safe_git_ref(&mb) {
             base.to_string()
         } else {
             mb
@@ -141,6 +147,9 @@ pub fn worktree_diff(repo_root: &Path, wt_path: &str, base: &str) -> Option<Vec<
 
 /// How many commits the branch/worktree at `wt_path` is ahead of `base`.
 pub fn commits_ahead(wt_path: &Path, base: &str) -> Option<usize> {
+    if !hadron_gatekeeper::is_safe_git_ref(base) {
+        return None;
+    }
     let range = format!("{base}..HEAD");
     let out = hadron_lattice::wsl::git_command(wt_path)
         .args(["rev-list", "--count", &range])
@@ -157,6 +166,9 @@ pub fn commits_ahead(wt_path: &Path, base: &str) -> Option<usize> {
 
 /// The patch diff for a single commit (`git show --patch <commit>`).
 pub fn commit_diff(repo_root: &Path, commit: &str) -> Option<Vec<FileDiff>> {
+    if !hadron_gatekeeper::is_safe_git_ref(commit) {
+        return None;
+    }
     let out = hadron_lattice::wsl::git_command(repo_root)
         .args(["show", "--patch", commit])
         .output()
@@ -204,6 +216,11 @@ pub fn is_commit_merged(repo_root: &Path, commit: &str, target_branch: &str) -> 
 }
 
 fn is_single_commit_merged(repo_root: &Path, clean_commit: &str, target_branch: &str) -> bool {
+    if !hadron_gatekeeper::is_safe_git_ref(clean_commit)
+        || !hadron_gatekeeper::is_safe_git_ref(target_branch)
+    {
+        return false;
+    }
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -236,6 +253,9 @@ fn is_single_commit_merged(repo_root: &Path, clean_commit: &str, target_branch: 
 
 /// The full raw commit message for a single commit (`git show -s --format=%B <commit>`).
 pub fn commit_message(repo_root: &Path, commit: &str) -> Option<String> {
+    if !hadron_gatekeeper::is_safe_git_ref(commit) {
+        return None;
+    }
     let out = hadron_lattice::wsl::git_command(repo_root)
         .args(["show", "-s", "--format=%B", commit])
         .output()
@@ -248,6 +268,13 @@ pub fn commit_message(repo_root: &Path, commit: &str) -> Option<String> {
 
 /// Read a file's content at a specific git ref (`git show <ref>:<path>`).
 pub fn show_file_at_ref(repo_root: &Path, git_ref: &str, file_path: &str) -> Option<String> {
+    if !hadron_gatekeeper::is_safe_git_ref(git_ref)
+        || file_path.is_empty()
+        || file_path.starts_with('-')
+        || file_path.contains('\0')
+    {
+        return None;
+    }
     let spec = format!("{git_ref}:{file_path}");
     let out = hadron_lattice::wsl::git_command(repo_root)
         .args(["show", &spec])
@@ -1444,12 +1471,16 @@ pub fn get_remote_tracking_info(repo_root: &Path) -> RemoteTrackingInfo {
         }
     }
 
-    let (ahead, behind) = if !tracking_branch.is_empty() {
-        let rev_list = run_git(repo_root, &["rev-list", "--left-right", "--count", &format!("HEAD...{tracking_branch}")]);
-        parse_ahead_behind(&rev_list)
-    } else {
-        (0, 0)
-    };
+    let (ahead, behind) =
+        if !tracking_branch.is_empty() && hadron_gatekeeper::is_safe_git_ref(&tracking_branch) {
+            let rev_list = run_git(
+                repo_root,
+                &["rev-list", "--left-right", "--count", &format!("HEAD...{tracking_branch}")],
+            );
+            parse_ahead_behind(&rev_list)
+        } else {
+            (0, 0)
+        };
 
     RemoteTrackingInfo {
         remote_name,
@@ -3428,6 +3459,22 @@ index a1b2c3d..e4f5g6h 100644
         assert!(prompt.contains("Review comments:"));
         assert!(prompt.contains("@reviewer1 (CHANGES_REQUESTED): Handle stderr throttling"));
         assert!(prompt.contains("@alice: Check windows build"));
+    }
+
+    #[test]
+    fn branch_diff_and_worktree_diff_reject_unsafe_git_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("pwned.txt");
+        let unsafe_ref = format!("--output={}", marker.display());
+        assert!(branch_diff(dir.path(), &unsafe_ref, "main").is_none());
+        assert!(branch_diff(dir.path(), "main", &unsafe_ref).is_none());
+        assert!(worktree_diff(dir.path(), &dir.path().to_string_lossy(), &unsafe_ref).is_none());
+        assert!(commits_ahead(dir.path(), &unsafe_ref).is_none());
+        assert!(commit_diff(dir.path(), &unsafe_ref).is_none());
+        assert!(commit_message(dir.path(), &unsafe_ref).is_none());
+        assert!(show_file_at_ref(dir.path(), &unsafe_ref, "Cargo.toml").is_none());
+        assert!(!is_commit_merged(dir.path(), "abcdef0", &unsafe_ref));
+        assert!(!marker.exists(), "unsafe git ref must never invoke git");
     }
 }
 

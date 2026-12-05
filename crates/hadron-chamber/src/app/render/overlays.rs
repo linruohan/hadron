@@ -20,6 +20,59 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.72",
+        date: Some("2026-12-04"),
+        added: &[
+            "Two-Lane Async TeamSaveCoordinator & Expanded Persistence Guard (hadron-chamber, hadron-gatekeeper): Added two-lane (Repo/Global) generation-serialized TeamSaveCoordinator sharing SaveLane with PrefsSaveCoordinator for off-thread team.json saves with ordering guarantees and ToastKind::Error surfacing, and extended InvariantLinter's Silent Persistence Error Drop Guard to cover config::save, .save_to, save_custom_theme_to_dir, disk_cache.save, .save_to_file, and .save_to_path",
+        ],
+        changed: &[
+            "Off-Thread Quick REPL & Chamber Dead-Code Pruning (hadron-chamber): Offloaded ?query/note: Quick REPL nucleus scans onto background_executor with repl_query_seq and workspace-root guards, and pruned remaining zero-caller dead code and stale #[allow(dead_code)] across widgets.rs, model/{tasks,breadcrumb,mod}.rs, config.rs, and fonts.rs",
+        ],
+        fixed: &[
+            "Live UTF-8 Mention-Scanner Panic, Corrupt Schedule Guard & Backend Error Surfacing (hadron-gluon, hadron-lattice, hadron-forge-mcp, hadron-chamber): Fixed live UTF-8 char-boundary panics on multi-byte prefixes (e.g. '— @quark') and overlapping bold delimiters (**@worker**@orch) across router/mod.rs mention scanners, prevented corrupt schedules.json overwrites in overlay/CLI upserts, surfaced open_in_editor errors via ToastKind::Error, propagated peer lease save_to_file failures, and logged schedule/semantic/cache persistence errors instead of dropping them",
+        ],
+    },
+    Release {
+        version: "0.33.71",
+        date: Some("2026-12-04"),
+        added: &[
+            "Silent Persistence Error-Drop Merge-Gate Guard (hadron-gatekeeper): Extended InvariantLinter::lint_diff with a CfgTestTracker-scoped production guard blocking let _ = discards on secret_store.{set,delete}, ScheduleRegistry::save_task_markdown, reg.save/registry.save, and save_team",
+        ],
+        changed: &[
+            "MCP Tool-Schema Pruning & Chamber Dead-Code Cleanup (hadron-forge-mcp, hadron-chamber, hadron-forge): Categorized 15 unconditional routers, gated 9 stateless/stub routers behind ToolCategory::Experimental excluded from ToolFilter::default_profile(), pruned unwired ToolFilter::matches_tool, deleted dead quark_theme.rs/delegation.rs/terminal scrubber/git_delegation_section/trigger_agy_bridge_upgrade (-1,051 lines), and cleaned unread VcrInstance fields",
+        ],
+        fixed: &[
+            "Quark-Removal Secret Cleanup, Off-Thread Onboarding, Schedule Error Propagation & Zero-Warning Windows Gate (hadron-chamber, hadron-lattice): Captured secret_env before seat erasure in remove_quark, surfaced secret_store errors on delete/duplicate, offloaded onboarding Git init and Quark auto-detect off the UI thread with concurrency guards, propagated schedule load/save/markdown errors across Settings and Mission rails, and cleared the final Windows cross-target test warning in inspect.rs",
+        ],
+    },
+    Release {
+        version: "0.33.70",
+        date: Some("2026-12-04"),
+        added: &[
+            "Promoted Pain-Ledger Merge-Gate Invariants (hadron-gatekeeper): Extended InvariantLinter::lint_diff with CfgTestTracker/path-scoped guards for available_parallelism() in UI paths, GPUI .absolute()->.relative() render chains, and raw powershell.exe spawns outside sys.rs",
+        ],
+        changed: &[
+            "Shared-Target Race Self-Healing, Unified Hidden PowerShell & Dead-Code Hygiene (hadron-gluon, hadron-chamber, hadron-lattice): Added single-retry recovery with workspace entrypoint mtime refresh for shared-target extern location races in merge.rs, routed remaining powershell.exe/git/CPU calls through hidden_powershell_base_command(), wsl::git_command, and OnceLock-cached team::logical_cpus(), and pruned dead ThreeWayFileDiff plus 11 stale #[allow(dead_code)] attributes",
+        ],
+        fixed: &[
+            "Credit-Quota / Non-Retryable CLI Classification & Nucleus/Radar Input Hardening (hadron-gluon, hadron-chamber, hadron-lattice): Classified AI credit/billing exhaustion as hard quota, guarded is_retryable_cli_error and should_auto_retry_turn_error against explicit retryable:false envelopes, unified NucleusStore onto SSOT validate_nucleus_slug/truncate_hook/write_text_atomic, and guarded /nucleus note slugs plus /radar quark_id and base git refs",
+        ],
+    },
+    Release {
+        version: "0.33.69",
+        date: Some("2026-12-04"),
+        added: &[
+            "Post-Update Unread Changelog Badge (hadron-chamber): Added ChamberPrefs.last_seen_changelog_version (schema v1 compatible, monotonic merge_max_version across multi-window saves, never unread on fresh install or downgrade) with unread accent indicators on the 3-line menu button, dropdown and F10 Changelog items, and clickable Project Selector version chip",
+            "Fast WSL Startup Skill Loading & Roster Readiness Indicator (hadron-chamber): Added immediate WSL startup background skill loading (refresh_custom_skill_ids_in_background), WSL home ~/.hadron/skills autocomplete discovery in custom_skill_dirs, and a typed in-memory StartupReadiness status/progress indicator under Settings in both expanded and folded Roster rails",
+        ],
+        changed: &[
+            "Light-Poll Skill Scan Gating & Eval Selector-Drift Separation (hadron-chamber, hadron-gluon): Gated FieldPoll::custom_skill_ids to workspace-scan ticks once loaded so 400ms light polls skip redundant disk scans, and separated historical #[serde(default)] selector_version_drift from live skill_misfires in hadron-gluon eval",
+        ],
+        fixed: &[
+            "LoopWatchdog Status-Poll Tolerance, Complete is_safe_git_ref Closure & Causality-Bounded Claim Audits (hadron-gluon, hadron-chamber): Raised LoopWatchdog ceiling to 16 for read-only manage_task status polling while keeping 4 for mutating/other calls, guarded remaining git ref/range helpers across merge.rs, worktree.rs, engine/merge.rs, and vcs.rs with is_safe_git_ref, and bounded find_turn_claim_message to explicit answers or post-assignment messages",
+        ],
+    },
+    Release {
         version: "0.33.68",
         date: Some("2026-12-03"),
         added: &[
@@ -2131,6 +2184,30 @@ impl super::Chamber {
             )
     }
 
+    /// True while the running build is newer than the last Changelog the human opened.
+    /// Pure over in-memory prefs, so it is safe to call from render.
+    pub(in crate::app) fn has_unread_changelog(&self) -> bool {
+        crate::config::has_unread_changelog_version(
+            self.prefs.last_seen_changelog_version.as_deref(),
+            env!("CARGO_PKG_VERSION"),
+        )
+    }
+
+    /// Open the Changelog overlay and mark the running version as seen. The single entry
+    /// point for every "Changelog" affordance (app menu, F10 menu, selector version chip);
+    /// the prefs write goes through [`Self::save_prefs_in_background`], never the UI thread.
+    pub(in crate::app) fn open_changelog(&mut self, cx: &mut Context<Self>) {
+        self.changelog_open = true;
+        if self.has_unread_changelog() {
+            self.prefs.last_seen_changelog_version = crate::config::merge_max_version(
+                self.prefs.last_seen_changelog_version.as_deref(),
+                Some(env!("CARGO_PKG_VERSION")),
+            );
+            self.save_prefs_in_background(cx);
+        }
+        cx.notify();
+    }
+
     /// The Changelog overlay modal displaying release history back to v0.1.0.
     pub(super) fn changelog_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let render_section = |release: &'static Release| {
@@ -3075,7 +3152,7 @@ impl super::Chamber {
     pub(super) fn app_menu_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         fn item(
             id: &'static str,
-            label: &'static str,
+            label: impl IntoElement,
             on_click: impl Fn(&mut Chamber, &mut Window, &mut Context<Chamber>) + 'static,
             cx: &mut Context<Chamber>,
         ) -> gpui::AnyElement {
@@ -3152,6 +3229,15 @@ impl super::Chamber {
                         cx,
                     ))
                     .child(sep())
+                    .child(item(
+                        "menu-changelog",
+                        crate::app::widgets::label_with_unread_dot(
+                            "Changelog",
+                            self.has_unread_changelog(),
+                        ),
+                        |this, _w, cx| this.open_changelog(cx),
+                        cx,
+                    ))
                     .child(item(
                         "menu-about",
                         "About Hadron",

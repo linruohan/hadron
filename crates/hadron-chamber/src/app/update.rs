@@ -43,7 +43,7 @@ impl Default for UpdateState {
 /// Returning the components rather than the string is what lets the caller order them
 /// NUMERICALLY: `git ls-remote` sorts its output lexicographically, under which
 /// `v0.10.0` sorts before `v0.9.0`, so "the last line" is not "the newest release".
-fn release_version(tag: &str) -> Option<Vec<u64>> {
+pub(crate) fn release_version(tag: &str) -> Option<Vec<u64>> {
     // `git ls-remote` emits a peeled `refs/tags/v1.0^{}` line beside each annotated tag.
     let tag = tag.strip_suffix("^{}").unwrap_or(tag);
     let rest = tag.strip_prefix('v')?;
@@ -683,9 +683,8 @@ pub fn perform_binary_install(target_version: &str, exe_path: &Path) -> UpdateSt
     prepare_windows_bin_overwrite_in(parent);
 
     let mut cmd = if is_windows {
-        let mut c = Command::new("powershell.exe");
+        let mut c = crate::sys::hidden_powershell_base_command();
         c.args([
-            "-NoProfile",
             "-ExecutionPolicy",
             "Bypass",
             "-File",

@@ -550,6 +550,40 @@ fn gate_baseline_counts(
     )
 }
 
+/// Find the latest chat message authored by `target` for `assignment` to audit for
+/// evidence claims. Prefers explicitly answered replies (`e.answers == Some(assignment)`)
+/// and only falls back to unaddressed messages strictly after `assignment` (preventing
+/// stale pre-assignment messages or concurrent-gate later unaddressed messages from
+/// shadowing this turn's reply).
+pub(super) fn find_turn_claim_message<'a>(
+    events: &'a [Event],
+    target: &QuarkId,
+    assignment: ulid::Ulid,
+) -> Option<&'a str> {
+    if let Some(explicit) = events.iter().rev().find_map(|e| {
+        if e.from == Actor::Quark(target.clone()) && e.answers == Some(assignment) {
+            if let Kind::Message { body } = &e.kind {
+                return Some(body.as_str());
+            }
+        }
+        None
+    }) {
+        return Some(explicit);
+    }
+    let assign_idx = events.iter().position(|e| e.id == assignment);
+    events.iter().enumerate().rev().find_map(|(idx, e)| {
+        if e.from != Actor::Quark(target.clone()) || e.answers.is_some() {
+            return None;
+        }
+        if assign_idx.map_or_else(|| e.id > assignment, |a_idx| idx > a_idx) {
+            if let Kind::Message { body } = &e.kind {
+                return Some(body.as_str());
+            }
+        }
+        None
+    })
+}
+
 /// Format non-blocking Rule 1 Liveness & Evidence Claim advisories for a merge-gate run.
 /// Returns `None` when neither auditor found anything actionable.
 pub(super) fn format_gate_advisory(
@@ -954,40 +988,47 @@ impl super::Engine {
                 .signed_duration_since(heartbeat.started)
                 .num_milliseconds()
                 .max(0) as u64;
+            let safe_refs = hadron_gatekeeper::is_safe_git_ref(&t.base)
+                && hadron_gatekeeper::is_safe_git_ref(&t.wt.branch);
             let diff_range = format!("{}...{}", t.base, t.wt.branch);
-            let (lines_added, lines_removed) = crate::snapshot::git_ok(
-                &t.wt.path,
-                &["diff", "--numstat", &diff_range],
-            )
-            .ok()
-            .flatten()
-            .map(|numstat| {
-                let mut added = 0usize;
-                let mut removed = 0usize;
-                for line in numstat.lines() {
-                    let mut cols = line.split_whitespace();
-                    if let (Some(a), Some(r)) = (cols.next(), cols.next()) {
-                        added += a.parse::<usize>().unwrap_or(0);
-                        removed += r.parse::<usize>().unwrap_or(0);
-                    }
-                }
-                (added, removed)
-            })
-            .unwrap_or((0, 0));
-            let tests_added = crate::snapshot::git_ok(&t.wt.path, &["diff", "-U0", &diff_range])
-                .ok()
-                .flatten()
-                .map(|patch| {
-                    patch
-                        .lines()
-                        .filter(|l| {
-                            l.starts_with('+')
-                                && !l.starts_with("+++")
-                                && (l.contains("#[test]") || l.contains("#[tokio::test]"))
-                        })
-                        .count()
-                })
-                .unwrap_or(0);
+            let (lines_added, lines_removed) = if safe_refs {
+                crate::snapshot::git_ok(&t.wt.path, &["diff", "--numstat", &diff_range])
+                    .ok()
+                    .flatten()
+                    .map(|numstat| {
+                        let mut added = 0usize;
+                        let mut removed = 0usize;
+                        for line in numstat.lines() {
+                            let mut cols = line.split_whitespace();
+                            if let (Some(a), Some(r)) = (cols.next(), cols.next()) {
+                                added += a.parse::<usize>().unwrap_or(0);
+                                removed += r.parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                        (added, removed)
+                    })
+                    .unwrap_or((0, 0))
+            } else {
+                (0, 0)
+            };
+            let tests_added = if safe_refs {
+                crate::snapshot::git_ok(&t.wt.path, &["diff", "-U0", &diff_range])
+                    .ok()
+                    .flatten()
+                    .map(|patch| {
+                        patch
+                            .lines()
+                            .filter(|l| {
+                                l.starts_with('+')
+                                    && !l.starts_with("+++")
+                                    && (l.contains("#[test]") || l.contains("#[tokio::test]"))
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0)
+            } else {
+                0
+            };
 
             match crate::bakeoff::BakeOffManager::record_turn_if_active(
                 &hadron_dir,
@@ -1054,52 +1095,45 @@ impl super::Engine {
             }
         }
 
+        let advisory_safe_refs = hadron_gatekeeper::is_safe_git_ref(&t.base)
+            && hadron_gatekeeper::is_safe_git_ref(&t.wt.branch);
         let advisory_diff_range = format!("{}...{}", t.base, t.wt.branch);
         let wt_path = t.wt.path.clone();
-        let liveness_report = match tokio::task::spawn_blocking(move || {
-            crate::snapshot::git(&wt_path, &["diff", &advisory_diff_range])
-                .ok()
-                .filter(|d| !d.is_empty())
-                .map(|diff_str| {
-                    hadron_gatekeeper::audit_diff_liveness(
-                        &wt_path,
-                        &diff_str,
-                        Some(&ast_reference_lines),
-                    )
-                })
-        })
-        .await
-        {
-            Ok(report) => report,
-            Err(e) => {
-                self.warn_state_io_failure(&format!(
-                    "Rule 1 liveness audit task failed (non-fatal): {e}"
-                ))
-                .await;
-                None
-            }
-        };
-        let claim_report = events
-            .iter()
-            .rev()
-            .find_map(|e| {
-                if e.from == Actor::Quark(target.clone())
-                    && (e.answers == Some(t.assignment) || e.answers.is_none())
-                {
-                    if let Kind::Message { body } = &e.kind {
-                        return Some(body.as_str());
-                    }
-                }
-                None
+        let liveness_report = if advisory_safe_refs {
+            match tokio::task::spawn_blocking(move || {
+                crate::snapshot::git(&wt_path, &["diff", &advisory_diff_range])
+                    .ok()
+                    .filter(|d| !d.is_empty())
+                    .map(|diff_str| {
+                        hadron_gatekeeper::audit_diff_liveness(
+                            &wt_path,
+                            &diff_str,
+                            Some(&ast_reference_lines),
+                        )
+                    })
             })
-            .map(|body| {
-                hadron_gatekeeper::audit_evidence_claims_with_ledger(
-                    body,
-                    tests_passed,
-                    &gate_cmd,
-                    &evidence_entries,
-                )
-            });
+            .await
+            {
+                Ok(report) => report,
+                Err(e) => {
+                    self.warn_state_io_failure(&format!(
+                        "Rule 1 liveness audit task failed (non-fatal): {e}"
+                    ))
+                    .await;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let claim_report = find_turn_claim_message(&events, target, t.assignment).map(|body| {
+            hadron_gatekeeper::audit_evidence_claims_with_ledger(
+                body,
+                tests_passed,
+                &gate_cmd,
+                &evidence_entries,
+            )
+        });
         if let Some(advisory) = format_gate_advisory(
             target.as_str(),
             liveness_report.as_ref(),
@@ -2237,6 +2271,74 @@ error: doctest failed, to rerun pass `-p hadron-gluon --doc`
         let empty = crate::merge::GateTestTally::default();
         assert_eq!(gate_baseline_counts(Some(&empty), tail), expected);
         assert_eq!(gate_baseline_counts(None, "no summary"), (None, None, None, vec![]));
+    }
+
+    #[test]
+    fn find_turn_claim_message_ignores_stale_unaddressed_messages_before_assignment() {
+        let q = QuarkId::new("opus");
+        let stale = Event::new(
+            Actor::Quark(q.clone()),
+            None,
+            Kind::Message {
+                body: "old turn claimed cargo test passed".into(),
+            },
+        );
+        let assign = Event::new(
+            Actor::Gluon,
+            Some(q.clone()),
+            Kind::Assign {
+                task: "new turn".into(),
+                invariants: vec![],
+            },
+        );
+        // No post-assignment reply yet: stale unaddressed message must NOT be audited.
+        assert_eq!(
+            find_turn_claim_message(&[stale.clone(), assign.clone()], &q, assign.id),
+            None
+        );
+
+        // An unaddressed message AFTER the assignment still matches.
+        let post_unaddressed = Event::new(
+            Actor::Quark(q.clone()),
+            None,
+            Kind::Message {
+                body: "post-assign unaddressed reply".into(),
+            },
+        );
+        assert_eq!(
+            find_turn_claim_message(
+                &[stale.clone(), assign.clone(), post_unaddressed.clone()],
+                &q,
+                assign.id
+            ),
+            Some("post-assign unaddressed reply")
+        );
+
+        // An explicitly answered message matches directly and takes priority over
+        // any later unaddressed message (e.g. under concurrent gate JoinSet).
+        let answered = Event::new(
+            Actor::Quark(q.clone()),
+            None,
+            Kind::Message {
+                body: "explicitly answered reply".into(),
+            },
+        )
+        .with_answers(assign.id);
+        let later_unaddressed = Event::new(
+            Actor::Quark(q.clone()),
+            None,
+            Kind::Message {
+                body: "later unaddressed message".into(),
+            },
+        );
+        assert_eq!(
+            find_turn_claim_message(
+                &[stale, assign.clone(), post_unaddressed, answered, later_unaddressed],
+                &q,
+                assign.id
+            ),
+            Some("explicitly answered reply")
+        );
     }
 }
 
