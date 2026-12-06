@@ -1963,12 +1963,26 @@ impl super::Chamber {
                             let from_id = this.resolve_identity(&m.from);
                             let to_id = m.to.as_deref().map(|t| this.resolve_identity(t));
                             let human_name = this.resolve_identity("human").name;
-                            let repo_root = crate::vcs::repo_root_of(&this.path);
-                            let resolved_body = resolve_mention_names_with_human(
-                                &m.body,
+                            let file_link_hex = crate::theme::file_link_hex();
+                            let identity_fp = compute_markdown_identity_fingerprint(
                                 &this.view.roster,
-                                Some(repo_root),
-                                Some(&human_name),
+                                &human_name,
+                                &file_link_hex,
+                            );
+                            let resolved_body = this.log_resolved_mentions.borrow_mut().get_or_resolve(
+                                ix,
+                                &m.body,
+                                identity_fp,
+                                || {
+                                    let repo_root = crate::vcs::repo_root_of(&this.path);
+                                    resolve_mention_names_with_files(
+                                        &m.body,
+                                        &this.view.roster,
+                                        Some(repo_root),
+                                        Some(&human_name),
+                                        &this.file_tree_paths,
+                                    )
+                                },
                             );
                             let entity = view.clone();
                             let msg_body = m.body.clone();
@@ -2256,7 +2270,13 @@ impl super::Chamber {
         let mut cache = self.parsed_markdown.borrow_mut();
         let content = cache.get_or_resolve(ix, body, identity_fp, || {
             let repo_root = crate::vcs::repo_root_of(&self.path);
-            let resolved = resolve_mention_names_with_human(body, roster, Some(repo_root), Some(&human_name));
+            let resolved = resolve_mention_names_with_files(
+                body,
+                roster,
+                Some(repo_root),
+                Some(&human_name),
+                &self.file_tree_paths,
+            );
             crate::syntax::annotate_bare_code_fences(&resolved)
         });
 
@@ -2544,36 +2564,15 @@ impl super::Chamber {
                 ));
                 menu.item(PopupMenuItem::new("Promote to Nucleus Lesson").on_click(
                     move |_, window, cx| {
-                        let first_line = text.lines().next().unwrap_or("lesson").trim();
-                        let slug = first_line
-                            .chars()
-                            .filter(|c| c.is_alphanumeric() || c.is_whitespace() || *c == '-')
-                            .collect::<String>()
-                            .split_whitespace()
-                            .take(4)
-                            .collect::<Vec<_>>()
-                            .join("-")
-                            .to_ascii_lowercase();
-                        let desc = if first_line.len() > 80 {
-                            format!("{}…", &first_line[..80])
-                        } else {
-                            first_line.to_string()
-                        };
+                        let (slug, desc) =
+                            promote_lesson_fields(&text, chrono::Utc::now().timestamp());
                         ent.update(cx, |this, cx| {
                             this.handle_context_menu_action(
                                 ContextMenuAction::PromoteToNucleus {
-                                    slug: if slug.is_empty() {
-                                        format!("lesson-{}", chrono::Utc::now().timestamp())
-                                    } else {
-                                        slug
-                                    },
+                                    slug,
                                     fact: text.clone(),
-                                    description: if desc.is_empty() {
-                                        "Lesson learned".to_string()
-                                    } else {
-                                        desc
-                                    },
-                                    },
+                                    description: desc,
+                                },
                                 cx,
                             );
                         });
@@ -2873,8 +2872,8 @@ impl super::Chamber {
         body: &str,
         ent: Entity<Self>,
     ) -> impl IntoElement {
-        let button = |id: &str, label: &'static str, danger: bool| {
-            let color = if danger { theme::danger() } else { theme::accent() };
+        let button = |id: &str, label: &'static str, is_error: bool| {
+            let color = if is_error { theme::error() } else { theme::accent() };
             h_flex()
                 .id(SharedString::from(format!("gate-triage-{id}-{ix}")))
                 .cursor_pointer()
@@ -3050,6 +3049,36 @@ fn severity_accent(severity: Option<hadron_lattice::Severity>) -> Option<gpui::R
         hadron_lattice::Severity::Warning => Some(crate::theme::warning()),
         hadron_lattice::Severity::Info => Some(crate::theme::info()),
     }
+}
+
+fn promote_lesson_fields(text: &str, fallback_ts: i64) -> (String, String) {
+    let first_line = text.lines().next().unwrap_or("lesson").trim();
+    let slug = first_line
+        .chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace() || *c == '-')
+        .collect::<String>()
+        .split_whitespace()
+        .take(4)
+        .collect::<Vec<_>>()
+        .join("-")
+        .to_ascii_lowercase();
+    let desc = if first_line.len() > 80 {
+        format!("{}…", crate::vcs::truncate_utf8_bytes(first_line, 80))
+    } else {
+        first_line.to_string()
+    };
+    (
+        if slug.is_empty() {
+            format!("lesson-{fallback_ts}")
+        } else {
+            slug
+        },
+        if desc.is_empty() {
+            "Lesson learned".to_string()
+        } else {
+            desc
+        },
+    )
 }
 
 #[cfg(test)]
@@ -3770,6 +3799,22 @@ mod milestone_3_tests {
         assert!(renamed_human.contains("@Alice"));
         assert!(!renamed_human.contains("@Jake"));
         assert_eq!(resolve_calls, 3);
+    }
+
+    #[test]
+    fn promote_lesson_fields_clips_multibyte_utf8_on_char_boundary() {
+        // 79 ASCII bytes + a 3-byte em-dash ('—') puts byte 80 strictly mid-character.
+        let prefix = "a".repeat(79);
+        let text = format!("{prefix}—tail beyond eighty bytes");
+        assert!(!text.is_char_boundary(80));
+        let (slug, desc) = super::promote_lesson_fields(&text, 42);
+        assert_eq!(slug, format!("{prefix}tail-beyond-eighty-bytes"));
+        assert_eq!(desc, format!("{prefix}…"));
+
+        // Empty/whitespace message falls back safely without panicking.
+        let (empty_slug, empty_desc) = super::promote_lesson_fields("   \nsecond line", 99);
+        assert_eq!(empty_slug, "lesson-99");
+        assert_eq!(empty_desc, "Lesson learned");
     }
 }
 

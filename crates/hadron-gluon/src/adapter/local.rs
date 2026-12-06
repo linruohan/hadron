@@ -730,6 +730,11 @@ impl Quark for LocalQuark {
 
         let system_prompt = crate::adapter::prompt::build_cache_stable_prefix(&turn);
         let mut user_prompt = crate::adapter::prompt::build_dynamic_suffix(&turn, &self.id);
+        crate::adapter::prompt::record_injected_nucleus_opens(
+            &turn.nucleus_notes_dir,
+            &user_prompt,
+            &self.id,
+        );
         let root = hadron_forge::file::Root::new(turn.cwd.clone());
         let quark_id = self.id.clone();
         let dir = self.live_dir.clone();
@@ -740,7 +745,12 @@ impl Quark for LocalQuark {
         }
         if let Some(dir) = &self.prompt_cost_dir {
             let breakdown = crate::adapter::prompt::measure(&turn, &self.id);
-            let _ = hadron_lattice::prompt_cost::save(dir, &self.id, &breakdown);
+            if let Err(e) = hadron_lattice::prompt_cost::save(dir, &self.id, &breakdown) {
+                hadron_lattice::term::warn(
+                    hadron_lattice::term::Source::Gluon,
+                    &format!("{}: saving prompt cost failed (non-fatal): {e:#}", self.id.as_str()),
+                );
+            }
         }
         let mut messages = vec![
             json!({ "role": "system", "content": system_prompt }),
@@ -1494,6 +1504,7 @@ mod tests {
             last_turn_outcome: None,
             rotation_handoff: None,
             peer_touched_files: vec![],
+            project_gate_rules: vec![],
         }
     }
 

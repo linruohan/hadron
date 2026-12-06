@@ -111,6 +111,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "goal", detail: "Launch an autonomous end-to-end swarm mission (e.g. /goal Build user auth with JWT)", arity: Arity::Body, arg: ArgSource::None, listed: true },
     Command { name: "loop", detail: "Execute an iterative autonomous loop until a condition or count (e.g. /loop 5 fix compiler errors)", arity: Arity::Body, arg: ArgSource::None, listed: true },
     Command { name: "schedule", detail: "Manage scheduled tasks: /schedule [list|add|remove|run|skip|enable|disable|settings]", arity: Arity::Line, arg: ArgSource::None, listed: true },
+    Command { name: "rules", detail: "Manage declarative project merge-gate rules (.hadron/rules.json): /rules [list|add|remove|enable|disable|preset|test|settings]", arity: Arity::Line, arg: ArgSource::None, listed: true },
     // The skill commands. Each posts a message carrying the skill's own canonical
     // trigger, so the engine selects the procedure — see `skill_command_body`.
     Command { name: "brainstorm", detail: "Explore a design before any code (e.g. /brainstorm @Quark the new menu)", arity: Arity::Body, arg: ArgSource::Quark, listed: true },
@@ -196,7 +197,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "retry", detail: "Re-dispatch the last failed message or turn for a seat or global", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
     Command { name: "doctor", detail: "Run automated system diagnostics on daemon, locks, nucleus, fonts, and git worktrees", arity: Arity::None, arg: ArgSource::None, listed: true },
     Command { name: "bridge", detail: "Manage Antigravity Python bridge dependencies (status | update)", arity: Arity::Line, arg: ArgSource::None, listed: true },
-    Command { name: "prune", detail: "Preview or clean up merged/stale quark worktrees and branches safely", arity: Arity::Line, arg: ArgSource::None, listed: true },
+    Command { name: "prune", detail: "Preview or clean up merged/patch-equivalent quark branches (/prune [confirm [--patch-equivalent]])", arity: Arity::Line, arg: ArgSource::None, listed: true },
     Command { name: "compact-nucleus", detail: "Audit and compact nucleus index against target budget limit", arity: Arity::Line, arg: ArgSource::None, listed: true },
     Command { name: "stop", detail: "Stop a quark's in-flight turn and clear its queued work (e.g. /stop @Quark or /stop all)", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
     Command { name: "kill", detail: "Immediately force-kill a quark's subprocess group", arity: Arity::Line, arg: ArgSource::Quark, listed: false },
@@ -214,7 +215,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "research", detail: "Research a topic or architecture and save findings to .hadron/docs/research/", arity: Arity::Body, arg: ArgSource::None, listed: true },
     Command { name: "home", detail: "Open Quark personal home & telemetry dashboard (e.g. /home @Quark)", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
     Command { name: "canvas", detail: "Open interactive GPUI canvas preview", arity: Arity::None, arg: ArgSource::None, listed: true },
-    Command { name: "intercom", detail: "Toggle audio intercom voice bridge (e.g. /intercom or /intercom @Quark)", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
+    Command { name: "intercom", detail: "Cycle local software intercom queue state (no OS audio I/O bridge yet; e.g. /intercom @Quark)", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
     Command { name: "dream", detail: "Trigger an immediate idle workspace maintenance cycle", arity: Arity::None, arg: ArgSource::None, listed: true },
     Command { name: "timelapse", detail: "Generate visual architectural feature time-lapse", arity: Arity::None, arg: ArgSource::None, listed: true },
     Command { name: "radar", detail: "Run human intent drift radar against in-flight git diff (e.g. /radar or /radar @Quark)", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
@@ -1025,8 +1026,18 @@ pub fn health_body(
     )
 }
 
-/// Format `/doctor` diagnostic suite output.
+/// Format `/doctor` diagnostic suite output using default bundled fonts.
 pub fn doctor_body(repo_root: &std::path::Path, roster: &[crate::model::RosterRow]) -> String {
+    doctor_body_with_fonts(repo_root, roster, crate::fonts::UI_FAMILY, crate::fonts::MONO_FAMILY)
+}
+
+/// Format `/doctor` diagnostic suite output with the active configured UI and monospace font families.
+pub fn doctor_body_with_fonts(
+    repo_root: &std::path::Path,
+    roster: &[crate::model::RosterRow],
+    ui_font: &str,
+    mono_font: &str,
+) -> String {
     let mut out = String::from("**Hadron Diagnostics System Report**\n\n");
 
     // 1. Daemon lock check
@@ -1051,8 +1062,29 @@ pub fn doctor_body(repo_root: &std::path::Path, roster: &[crate::model::RosterRo
     };
     out.push_str(&format!("- **Nucleus**: {}\n", nucleus_status));
 
-    // 3. Font boldness resolution
-    out.push_str("- **Fonts**: [ok] System font bold face resolved\n");
+    // 3. Configured font validation (One Font Family invariant + bundled Regular/Bold check)
+    let ui_trimmed = ui_font.trim();
+    let mono_trimmed = mono_font.trim();
+    let font_status = if ui_trimmed.is_empty() || mono_trimmed.is_empty() {
+        format!("[warn] Empty font family configured (UI: `{ui_trimmed}`, Mono: `{mono_trimmed}`)")
+    } else if ui_trimmed.contains(',') || mono_trimmed.contains(',') {
+        format!(
+            "[warn] Comma-separated font stack violates GPUI single-family rule (UI: `{ui_trimmed}`, Mono: `{mono_trimmed}`)"
+        )
+    } else {
+        let ui_kind = if crate::fonts::BUNDLED_UI_FAMILIES.contains(&ui_trimmed) {
+            "bundled Regular+Bold"
+        } else {
+            "custom system font"
+        };
+        let mono_kind = if crate::fonts::BUNDLED_MONO_FAMILIES.contains(&mono_trimmed) {
+            "bundled Regular+Bold"
+        } else {
+            "custom system font"
+        };
+        format!("[ok] UI `{ui_trimmed}` ({ui_kind}) · Mono `{mono_trimmed}` ({mono_kind})")
+    };
+    out.push_str(&format!("- **Fonts**: {}\n", font_status));
 
     // 4. Active seats
     let active_seats = roster.iter().filter(|r| r.adopted).count();
@@ -1310,6 +1342,355 @@ pub fn theme_body_with_custom_themes(
             available.join(", ")
         )
     }
+}
+
+/// Usage help for the `/rules` chat command.
+pub const RULES_USAGE: &str = "Usage: `/rules [list | add <id> [--warn|--block] [--glob <pattern>] [--exclude <pattern>] [--skip-tests] <regex> [-- <message>] | remove <id> | enable <id> | disable <id> | preset <rust|typescript|python|general> | test <file_path> <sample_line> | settings]`";
+
+/// Parsed subcommand for the `/rules` chat command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RulesSubcommand {
+    List,
+    Settings,
+    Preset { name: String },
+    Enable { id: String },
+    Disable { id: String },
+    Remove { id: String },
+    Add(hadron_lattice::gate_rules::ProjectGateRule),
+    Test { file_path: String, sample: String },
+}
+
+/// Parse arguments passed to `/rules ...` into a typed [`RulesSubcommand`].
+pub fn parse_rules_subcommand(args: &str) -> Result<RulesSubcommand, String> {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        return Ok(RulesSubcommand::List);
+    }
+    let mut split = trimmed.splitn(2, char::is_whitespace);
+    let sub = split.next().unwrap_or("").trim().to_ascii_lowercase();
+    let rest = split.next().unwrap_or("").trim();
+
+    match sub.as_str() {
+        "list" | "ls" => Ok(RulesSubcommand::List),
+        "settings" | "manage" | "ui" => Ok(RulesSubcommand::Settings),
+        "preset" => {
+            let name = rest.split_whitespace().next().unwrap_or("").trim();
+            if name.is_empty() {
+                return Err("Usage: `/rules preset <rust|typescript|python|general>`".to_string());
+            }
+            Ok(RulesSubcommand::Preset {
+                name: name.to_ascii_lowercase(),
+            })
+        }
+        "enable" => {
+            let id = rest.split_whitespace().next().unwrap_or("").trim();
+            if id.is_empty() {
+                return Err("Usage: `/rules enable <id>`".to_string());
+            }
+            hadron_lattice::gate_rules::validate_rule_id(id)?;
+            Ok(RulesSubcommand::Enable { id: id.to_string() })
+        }
+        "disable" => {
+            let id = rest.split_whitespace().next().unwrap_or("").trim();
+            if id.is_empty() {
+                return Err("Usage: `/rules disable <id>`".to_string());
+            }
+            hadron_lattice::gate_rules::validate_rule_id(id)?;
+            Ok(RulesSubcommand::Disable { id: id.to_string() })
+        }
+        "remove" | "delete" | "rm" => {
+            let id = rest.split_whitespace().next().unwrap_or("").trim();
+            if id.is_empty() {
+                return Err("Usage: `/rules remove <id>`".to_string());
+            }
+            hadron_lattice::gate_rules::validate_rule_id(id)?;
+            Ok(RulesSubcommand::Remove { id: id.to_string() })
+        }
+        "test" => {
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            let file_path = parts.next().unwrap_or("").trim();
+            let sample = parts.next().unwrap_or("").trim();
+            if file_path.is_empty() || sample.is_empty() {
+                return Err("Usage: `/rules test <file_path> <sample_line>`".to_string());
+            }
+            Ok(RulesSubcommand::Test {
+                file_path: file_path.to_string(),
+                sample: sample.to_string(),
+            })
+        }
+        "add" => parse_rules_add_args(rest),
+        _ => Err(RULES_USAGE.to_string()),
+    }
+}
+
+/// Split `/rules add` arguments respecting single and double quotes while preserving
+/// regex backslash escapes (only `\"` inside double quotes is unescaped).
+fn tokenize_rules_args(input: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if q == '"' && ch == '\\' && matches!(chars.peek(), Some('"')) {
+                    current.push('"');
+                    chars.next();
+                } else if ch == q {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    in_token = true;
+                } else if ch.is_whitespace() {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                } else {
+                    current.push(ch);
+                    in_token = true;
+                }
+            }
+        }
+    }
+
+    if quote.is_some() {
+        return Err("Unclosed quote in `/rules add` arguments.".to_string());
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    Ok(tokens)
+}
+
+fn parse_rules_add_args(rest: &str) -> Result<RulesSubcommand, String> {
+    if rest.is_empty() {
+        return Err(
+            "Usage: `/rules add <id> [--warn|--block] [--glob <pattern>] [--exclude <pattern>] [--skip-tests] <regex> [-- <message>]`"
+                .to_string(),
+        );
+    }
+
+    let (head, explicit_message) = match rest.find(" -- ") {
+        Some(idx) => (&rest[..idx], Some(rest[idx + 4..].trim().to_string())),
+        None => (rest, None),
+    };
+
+    let tokens = tokenize_rules_args(head)?;
+    let Some(id) = tokens.first().map(String::as_str) else {
+        return Err("Missing rule ID for `/rules add`.".to_string());
+    };
+    hadron_lattice::gate_rules::validate_rule_id(id)?;
+
+    let mut severity = hadron_lattice::gate_rules::RuleSeverity::Block;
+    let mut path_globs: Vec<String> = Vec::new();
+    let mut exclude_globs: Vec<String> = Vec::new();
+    let mut skip_tests = false;
+    let mut pattern_tokens: Vec<&str> = Vec::new();
+
+    let mut i = 1usize;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if pattern_tokens.is_empty() {
+            if tok == "--warn" {
+                severity = hadron_lattice::gate_rules::RuleSeverity::Warn;
+                i += 1;
+                continue;
+            }
+            if tok == "--block" {
+                severity = hadron_lattice::gate_rules::RuleSeverity::Block;
+                i += 1;
+                continue;
+            }
+            if tok == "--skip-tests" {
+                skip_tests = true;
+                i += 1;
+                continue;
+            }
+            if let Some(g) = tok.strip_prefix("--glob=") {
+                if g.is_empty() {
+                    return Err("Flag `--glob=` requires a non-empty glob pattern.".to_string());
+                }
+                path_globs.push(g.to_string());
+                i += 1;
+                continue;
+            }
+            if tok == "--glob" {
+                let Some(g) = tokens.get(i + 1).map(String::as_str).filter(|s| !s.is_empty()) else {
+                    return Err("Flag `--glob` requires a glob pattern argument.".to_string());
+                };
+                path_globs.push(g.to_string());
+                i += 2;
+                continue;
+            }
+            if let Some(g) = tok.strip_prefix("--exclude=") {
+                if g.is_empty() {
+                    return Err("Flag `--exclude=` requires a non-empty glob pattern.".to_string());
+                }
+                exclude_globs.push(g.to_string());
+                i += 1;
+                continue;
+            }
+            if tok == "--exclude" {
+                let Some(g) = tokens.get(i + 1).map(String::as_str).filter(|s| !s.is_empty()) else {
+                    return Err("Flag `--exclude` requires a glob pattern argument.".to_string());
+                };
+                exclude_globs.push(g.to_string());
+                i += 2;
+                continue;
+            }
+        }
+        pattern_tokens.push(tok);
+        i += 1;
+    }
+
+    let pattern = pattern_tokens.join(" ").trim().to_string();
+    if pattern.is_empty() {
+        return Err(
+            "Missing regex pattern. Usage: `/rules add <id> [--warn|--block] [--glob <pattern>] [--exclude <pattern>] [--skip-tests] <regex> [-- <message>]`"
+                .to_string(),
+        );
+    }
+
+    let message = explicit_message
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| format!("Matched project gate rule `{id}`"));
+
+    let rule = hadron_lattice::gate_rules::ProjectGateRule {
+        id: id.to_string(),
+        name: id.to_string(),
+        enabled: true,
+        pattern,
+        path_globs,
+        exclude_globs,
+        skip_tests,
+        severity,
+        message,
+    };
+    // Validate regex compiles under gatekeeper's bounded RegexBuilder before accepting.
+    hadron_gatekeeper::lint_candidate_diff_with_rules("", std::slice::from_ref(&rule))?;
+    Ok(RulesSubcommand::Add(rule))
+}
+
+/// Idempotently merge starter preset rules into `file`, skipping any IDs that already exist.
+/// Returns `(added_count, skipped_count)`.
+pub fn merge_preset_rules(
+    file: &mut hadron_lattice::gate_rules::ProjectRulesFile,
+    preset_rules: Vec<hadron_lattice::gate_rules::ProjectGateRule>,
+) -> (usize, usize) {
+    let existing: std::collections::HashSet<String> =
+        file.rules.iter().map(|r| r.id.clone()).collect();
+    let mut added = 0usize;
+    let mut skipped = 0usize;
+    for rule in preset_rules {
+        if existing.contains(&rule.id) {
+            skipped += 1;
+        } else {
+            file.rules.push(rule);
+            added += 1;
+        }
+    }
+    (added, skipped)
+}
+
+/// Format `.hadron/rules.json` contents into concise Markdown for `/rules list`.
+pub fn format_rules_list_markdown(file: &hadron_lattice::gate_rules::ProjectRulesFile) -> String {
+    if file.rules.is_empty() {
+        return "**Project Gate Rules (`.hadron/rules.json`)**: _No custom rules configured._\n\n\
+                Quick start:\n\
+                - `/rules preset rust` (or `typescript`, `python`, `general`)\n\
+                - `/rules add no-console --glob src/**/*.ts console\\.log\\( -- Remove console.log`\n\
+                - `/rules settings` to manage rules and open the Live Rule Tester"
+            .to_string();
+    }
+    let enabled_count = file.rules.iter().filter(|r| r.enabled).count();
+    let mut out = format!(
+        "**Project Gate Rules (`.hadron/rules.json`)** — {enabled_count}/{} enabled:\n",
+        file.rules.len()
+    );
+    for rule in &file.rules {
+        let sev = match rule.severity {
+            hadron_lattice::gate_rules::RuleSeverity::Block => "BLOCK",
+            hadron_lattice::gate_rules::RuleSeverity::Warn => "WARN",
+        };
+        let state = if rule.enabled { "on" } else { "off" };
+        let scope = if rule.path_globs.is_empty() {
+            "*".to_string()
+        } else {
+            rule.path_globs.join(", ")
+        };
+        let tests_note = if rule.skip_tests { " · skip-tests" } else { "" };
+        out.push_str(&format!(
+            "- **[{sev}]** `{}` ({state} · `{scope}`{tests_note}) — `{}`",
+            rule.id, rule.pattern
+        ));
+        if !rule.message.trim().is_empty() {
+            out.push_str(&format!(" — {}", rule.message.trim()));
+        }
+        out.push('\n');
+    }
+    out.push_str("\nManage: `/rules test <path> <line>`, `/rules disable <id>`, `/rules settings`.");
+    out
+}
+
+/// Evaluate a synthetic added-line diff for `file_path` + `sample` purely in memory
+/// against built-in invariants and `rules` (zero disk I/O).
+pub fn evaluate_live_rule_sample(
+    rules: &[hadron_lattice::gate_rules::ProjectGateRule],
+    file_path: &str,
+    sample: &str,
+) -> Result<hadron_gatekeeper::CustomRuleEvaluation, String> {
+    let clean_path = file_path.trim().replace('\\', "/");
+    let clean_path = clean_path.trim_start_matches("./");
+    if clean_path.is_empty() {
+        return Err("Provide a sample file path (e.g. `src/app.ts`).".to_string());
+    }
+    let lines: Vec<&str> = sample.lines().collect();
+    let count = lines.len().max(1);
+    let mut diff = format!(
+        "diff --git a/{clean_path} b/{clean_path}\n--- a/{clean_path}\n+++ b/{clean_path}\n@@ -0,0 +1,{count} @@\n"
+    );
+    if lines.is_empty() {
+        diff.push_str("+\n");
+    } else {
+        for line in lines {
+            diff.push('+');
+            diff.push_str(line);
+            diff.push('\n');
+        }
+    }
+    hadron_gatekeeper::lint_candidate_diff_with_rules(&diff, rules)
+}
+
+/// Format an in-memory [`evaluate_live_rule_sample`] result into concise Markdown for `/rules test`.
+pub fn format_live_rule_test_markdown(
+    file_path: &str,
+    eval: &hadron_gatekeeper::CustomRuleEvaluation,
+) -> String {
+    if eval.blocks.is_empty() && eval.warnings.is_empty() {
+        return format!("**Gate Rule Test (`{file_path}`):** PASS — no blocking or warning rules matched.");
+    }
+    let mut out = format!("**Gate Rule Test (`{file_path}`):**\n");
+    for v in &eval.blocks {
+        out.push_str(&format!(
+            "- **[BLOCK]** `{}` (line {}): `{}`\n",
+            v.rule_name, v.line_number, v.snippet
+        ));
+    }
+    for v in &eval.warnings {
+        out.push_str(&format!(
+            "- **[WARN]** `{}` (line {}): `{}`\n",
+            v.rule_name, v.line_number, v.snippet
+        ));
+    }
+    out.trim_end().to_string()
 }
 
 /// The markdown `/theme` prints.
@@ -3532,6 +3913,26 @@ mod tests {
         assert!(body.contains("Daemon"));
         assert!(body.contains("Nucleus"));
         assert!(body.contains("Fonts"));
+        assert!(body.contains("bundled Regular+Bold"), "body:\n{body}");
+
+        let comma = doctor_body_with_fonts(
+            std::path::Path::new("/tmp"),
+            &[],
+            "Inter, sans-serif",
+            "Cascadia Code",
+        );
+        assert!(
+            comma.contains("[warn] Comma-separated font stack"),
+            "comma-list font must warn:\n{comma}"
+        );
+
+        let custom = doctor_body_with_fonts(
+            std::path::Path::new("/tmp"),
+            &[],
+            "MyCustomUI",
+            "Cascadia Code",
+        );
+        assert!(custom.contains("custom system font"), "custom:\n{custom}");
     }
 
     #[test]
@@ -4041,6 +4442,120 @@ mod tests {
                 .any(|d| d.to_string_lossy().contains("wsl.localhost")),
             "non-WSL path must not add WSL skills dir: {local_dirs:?}"
         );
+    }
+
+    #[test]
+    fn rules_command_is_registered_in_commands_table() {
+        let cmd = COMMANDS.iter().find(|c| c.name == "rules");
+        assert!(cmd.is_some(), "/rules must be registered in COMMANDS");
+        assert!(cmd.unwrap().listed);
+    }
+
+    #[test]
+    fn parse_rules_subcommand_handles_all_variants() {
+        assert_eq!(parse_rules_subcommand("").unwrap(), RulesSubcommand::List);
+        assert_eq!(parse_rules_subcommand("list").unwrap(), RulesSubcommand::List);
+        assert_eq!(
+            parse_rules_subcommand("settings").unwrap(),
+            RulesSubcommand::Settings
+        );
+        assert_eq!(
+            parse_rules_subcommand("preset Rust").unwrap(),
+            RulesSubcommand::Preset {
+                name: "rust".to_string()
+            }
+        );
+        assert_eq!(
+            parse_rules_subcommand("disable no-console").unwrap(),
+            RulesSubcommand::Disable {
+                id: "no-console".to_string()
+            }
+        );
+        assert_eq!(
+            parse_rules_subcommand("enable no-console").unwrap(),
+            RulesSubcommand::Enable {
+                id: "no-console".to_string()
+            }
+        );
+        assert_eq!(
+            parse_rules_subcommand("rm no-console").unwrap(),
+            RulesSubcommand::Remove {
+                id: "no-console".to_string()
+            }
+        );
+        assert_eq!(
+            parse_rules_subcommand("test src/app.ts console.log(1)").unwrap(),
+            RulesSubcommand::Test {
+                file_path: "src/app.ts".to_string(),
+                sample: "console.log(1)".to_string(),
+            }
+        );
+
+        let added = parse_rules_subcommand(
+            "add no-console --warn --glob src/**/*.ts --skip-tests console\\.log\\( -- Avoid console.log",
+        )
+        .unwrap();
+        match added {
+            RulesSubcommand::Add(rule) => {
+                assert_eq!(rule.id, "no-console");
+                assert_eq!(rule.severity, hadron_lattice::gate_rules::RuleSeverity::Warn);
+                assert_eq!(rule.path_globs, vec!["src/**/*.ts"]);
+                assert!(rule.skip_tests);
+                assert_eq!(rule.pattern, r"console\.log\(");
+                assert_eq!(rule.message, "Avoid console.log");
+            }
+            other => panic!("expected Add, got {other:?}"),
+        }
+
+        // Quoted globs (including spaces) and quoted regex patterns strip outer quotes
+        // without corrupting regex backslash escapes.
+        let quoted = parse_rules_subcommand(
+            r#"add no-console-q --glob "my dir/**/*.ts" --exclude="my dir/gen/**" "console\.log\(" -- No logs"#,
+        )
+        .unwrap();
+        match quoted {
+            RulesSubcommand::Add(rule) => {
+                assert_eq!(rule.id, "no-console-q");
+                assert_eq!(rule.path_globs, vec!["my dir/**/*.ts"]);
+                assert_eq!(rule.exclude_globs, vec!["my dir/gen/**"]);
+                assert_eq!(rule.pattern, r"console\.log\(");
+                assert_eq!(rule.message, "No logs");
+            }
+            other => panic!("expected Add, got {other:?}"),
+        }
+        // Unclosed quotes fail cleanly.
+        assert!(parse_rules_subcommand(r#"add bad-quote --glob "src/**/*.ts console"#).is_err());
+
+        // Invalid regex is rejected early at parse time.
+        assert!(parse_rules_subcommand("add bad-re [unclosed").is_err());
+        // Invalid rule ID is rejected.
+        assert!(parse_rules_subcommand("add ../evil foo").is_err());
+    }
+
+    #[test]
+    fn merge_preset_rules_is_idempotent_and_live_tester_matches_block_and_warn() {
+        let mut file = hadron_lattice::gate_rules::ProjectRulesFile::default();
+        let ts_rules = hadron_lattice::gate_rules::starter_preset_rules("typescript").unwrap();
+        let count = ts_rules.len();
+        assert_eq!(merge_preset_rules(&mut file, ts_rules.clone()), (count, 0));
+        assert_eq!(merge_preset_rules(&mut file, ts_rules), (0, count));
+
+        let md = format_rules_list_markdown(&file);
+        assert!(md.contains("Project Gate Rules"));
+        assert!(md.contains("ts-no-console-log"));
+
+        let eval = evaluate_live_rule_sample(&file.rules, "src/index.ts", "console.log('hi');")
+            .unwrap();
+        assert!(
+            !eval.warnings.is_empty() || !eval.blocks.is_empty(),
+            "expected typescript preset rule to match console.log"
+        );
+        let test_md = format_live_rule_test_markdown("src/index.ts", &eval);
+        assert!(test_md.contains("src/index.ts"));
+
+        let clean = evaluate_live_rule_sample(&file.rules, "src/index.ts", "const x = 42;").unwrap();
+        assert!(clean.blocks.is_empty() && clean.warnings.is_empty());
+        assert!(format_live_rule_test_markdown("src/index.ts", &clean).contains("PASS"));
     }
 }
 

@@ -1,7 +1,10 @@
 use crate::cfg_test::{count_code_braces, hunk_context_after_at, is_comment_or_string_line, CfgTestTracker};
-use regex::Regex;
+use hadron_lattice::gate_rules::{glob_matches, ProjectGateRule, RuleSeverity};
+use regex::{Regex, RegexBuilder};
 
-#[derive(Debug, Clone)]
+const PROJECT_RULE_REGEX_SIZE_LIMIT: usize = 1 << 20;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvariantViolation {
     pub rule_name: String,
     pub file_path: String,
@@ -9,8 +12,88 @@ pub struct InvariantViolation {
     pub snippet: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CustomRuleEvaluation {
+    pub blocks: Vec<InvariantViolation>,
+    pub warnings: Vec<InvariantViolation>,
+}
+
+struct CompiledProjectRule {
+    id: String,
+    name: String,
+    regex: Regex,
+    path_globs: Vec<String>,
+    exclude_globs: Vec<String>,
+    skip_tests: bool,
+    severity: RuleSeverity,
+    message: String,
+}
+
 pub struct InvariantLinter {
     rules: Vec<(String, Regex)>,
+    project_rules: Vec<CompiledProjectRule>,
+}
+
+fn is_common_test_path(path: &str) -> bool {
+    if is_test_or_build_path(path)
+        && !path.ends_with("/build.rs")
+        && path != "build.rs"
+        && !path.contains("/examples/")
+    {
+        return true;
+    }
+    let norm = path.replace('\\', "/").to_ascii_lowercase();
+    if norm.contains("/test/")
+        || norm.starts_with("test/")
+        || norm.contains("/__tests__/")
+        || norm.starts_with("__tests__/")
+        || norm.contains("/spec/")
+        || norm.starts_with("spec/")
+    {
+        return true;
+    }
+    const TEST_SUFFIXES: [&str; 13] = [
+        "_test.rs",
+        ".test.ts",
+        ".test.tsx",
+        ".test.js",
+        ".test.jsx",
+        ".test.mjs",
+        ".test.cjs",
+        ".spec.ts",
+        ".spec.tsx",
+        ".spec.js",
+        ".spec.jsx",
+        "_test.go",
+        "_test.py",
+    ];
+    if TEST_SUFFIXES.iter().any(|s| norm.ends_with(s)) {
+        return true;
+    }
+    let file_name = norm.rsplit('/').next().unwrap_or(&norm);
+    file_name.starts_with("test_") && file_name.ends_with(".py")
+}
+
+fn rule_applies_to_file(
+    rule: &CompiledProjectRule,
+    file_path: &str,
+    in_test_context: bool,
+) -> bool {
+    if file_path == "/dev/null" {
+        return false;
+    }
+    if rule.skip_tests && in_test_context {
+        return false;
+    }
+    if !rule.path_globs.is_empty()
+        && !rule.path_globs.iter().any(|g| glob_matches(g, file_path))
+    {
+        return false;
+    }
+    if rule.exclude_globs.iter().any(|g| glob_matches(g, file_path)) {
+        return false;
+    }
+    true
 }
 
 fn is_test_or_build_path(path: &str) -> bool {
@@ -79,6 +162,11 @@ fn is_chamber_sys_path(path: &str) -> bool {
     path.ends_with("crates/hadron-chamber/src/sys.rs") || path == "sys.rs"
 }
 
+fn is_danger_token_exempt_path(path: &str) -> bool {
+    path.ends_with("crates/hadron-chamber/src/app/widgets.rs")
+        || path.ends_with("crates/hadron-chamber/src/theme.rs")
+}
+
 fn is_chamber_ui_method_path(path: &str) -> bool {
     is_chamber_ui_path(path)
         || path.ends_with("crates/hadron-chamber/src/app/reload.rs")
@@ -131,19 +219,30 @@ fn has_silent_persistence_error_drop(trimmed: &str) -> bool {
     const DISK_CACHE_SAVE: &str = concat!("disk_cache.", "save(");
     const SAVE_TO_FILE: &str = concat!(".save_to_", "file(");
     const SAVE_TO_PATH: &str = concat!(".save_to_", "path(");
-    trimmed.contains(LET_DISCARD)
-        && (trimmed.contains(SECRET_SET)
-            || trimmed.contains(SECRET_DELETE)
-            || trimmed.contains(SAVE_TASK_MD)
-            || trimmed.contains(REG_SAVE)
-            || trimmed.contains(REGISTRY_SAVE)
-            || trimmed.contains(SAVE_TEAM)
-            || trimmed.contains(CONFIG_SAVE)
-            || trimmed.contains(SAVE_TO)
-            || trimmed.contains(SAVE_CUSTOM_THEME)
-            || trimmed.contains(DISK_CACHE_SAVE)
-            || trimmed.contains(SAVE_TO_FILE)
-            || trimmed.contains(SAVE_TO_PATH))
+    const QUOTA_SAVE: &str = concat!("quota::", "save(");
+    const PROMPT_COST_SAVE: &str = concat!("prompt_cost::", "save(");
+    const WRITE_JSON_ATOMIC: &str = concat!("write_json_", "atomic(");
+    const WRITE_TEXT_ATOMIC: &str = concat!("write_text_", "atomic(");
+    const WRITE_NUCLEUS_LESSON: &str = concat!("write_nucleus_", "lesson(");
+    let code = strip_line_comments_and_strings(trimmed);
+    code.contains(LET_DISCARD)
+        && (code.contains(SECRET_SET)
+            || code.contains(SECRET_DELETE)
+            || code.contains(SAVE_TASK_MD)
+            || code.contains(REG_SAVE)
+            || code.contains(REGISTRY_SAVE)
+            || code.contains(SAVE_TEAM)
+            || code.contains(CONFIG_SAVE)
+            || code.contains(SAVE_TO)
+            || code.contains(SAVE_CUSTOM_THEME)
+            || code.contains(DISK_CACHE_SAVE)
+            || code.contains(SAVE_TO_FILE)
+            || code.contains(SAVE_TO_PATH)
+            || code.contains(QUOTA_SAVE)
+            || code.contains(PROMPT_COST_SAVE)
+            || code.contains(WRITE_JSON_ATOMIC)
+            || code.contains(WRITE_TEXT_ATOMIC)
+            || code.contains(WRITE_NUCLEUS_LESSON))
 }
 
 fn update_absolute_chain_on_line(trimmed: &str, in_absolute_chain: &mut bool) -> bool {
@@ -263,9 +362,204 @@ fn has_window_state_hook(trimmed: &str) -> bool {
     trimmed.contains("use_state(") || trimmed.contains("use_keyed_state(")
 }
 
+/// Strip comments (`//`, inline `/* ... */`) from a single source line while preserving
+/// string and char literals so allowlisted string arguments remain inspectable.
+fn strip_line_comments_only(line: &str) -> String {
+    strip_line_impl(line, false)
+}
+
+/// Strip comments (`//`, inline `/* ... */`) and string literals (`"..."`, `r#"..."#`)
+/// from a single source line so prose/changelog mentions never trigger code token guards.
+fn strip_line_comments_and_strings(line: &str) -> String {
+    strip_line_impl(line, true)
+}
+
+fn strip_line_impl(line: &str, strip_strings: bool) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    let mut in_string = false;
+
+    while let Some(c) = chars.next() {
+        if in_string {
+            if !strip_strings {
+                out.push(c);
+            }
+            if c == '\\' {
+                if let Some(esc) = chars.next() {
+                    if !strip_strings {
+                        out.push(esc);
+                    }
+                }
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '/' if chars.peek() == Some(&'/') => break,
+            '/' if chars.peek() == Some(&'*') => {
+                let _ = chars.next();
+                while let Some(bc) = chars.next() {
+                    if bc == '*' && chars.peek() == Some(&'/') {
+                        let _ = chars.next();
+                        break;
+                    }
+                }
+            }
+            'r' if chars.peek().is_some_and(|&n| n == '#' || n == '"') => {
+                let mut lookahead = chars.clone();
+                let mut hashes = 0usize;
+                while lookahead.peek() == Some(&'#') {
+                    let _ = lookahead.next();
+                    hashes += 1;
+                }
+                if lookahead.peek() == Some(&'"') {
+                    if !strip_strings {
+                        out.push(c);
+                    }
+                    for _ in 0..=hashes {
+                        if let Some(ch) = chars.next() {
+                            if !strip_strings {
+                                out.push(ch);
+                            }
+                        }
+                    }
+                    while let Some(rc) = chars.next() {
+                        if !strip_strings {
+                            out.push(rc);
+                        }
+                        if rc == '"' {
+                            let mut end_lookahead = chars.clone();
+                            let mut matched = 0usize;
+                            while matched < hashes && end_lookahead.peek() == Some(&'#') {
+                                let _ = end_lookahead.next();
+                                matched += 1;
+                            }
+                            if matched == hashes {
+                                for _ in 0..hashes {
+                                    if let Some(ch) = chars.next() {
+                                        if !strip_strings {
+                                            out.push(ch);
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            '\'' => {
+                // Skip Rust character literals (`'a'`, `'"'`, `'\''`) without consuming lifetimes (`'a`).
+                let mut lookahead = chars.clone();
+                let mut consumed = 0usize;
+                match lookahead.next() {
+                    Some('\\') => {
+                        if lookahead.next().is_some() && lookahead.next() == Some('\'') {
+                            consumed = 3;
+                        }
+                    }
+                    Some(ch) if ch != '\'' => {
+                        if lookahead.next() == Some('\'') {
+                            consumed = 2;
+                        }
+                    }
+                    _ => {}
+                }
+                if consumed > 0 {
+                    if !strip_strings {
+                        out.push(c);
+                    }
+                    for _ in 0..consumed {
+                        if let Some(ch) = chars.next() {
+                            if !strip_strings {
+                                out.push(ch);
+                            }
+                        }
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            '"' => {
+                in_string = true;
+                if !strip_strings {
+                    out.push(c);
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn has_sync_path_stat(trimmed: &str) -> bool {
+    let code = strip_line_comments_and_strings(trimmed);
+    const PATH_STAT_CALLS: [&str; 6] = [
+        ".exists()",
+        ".is_file()",
+        ".is_dir()",
+        ".metadata()",
+        ".symlink_metadata()",
+        ".read_dir()",
+    ];
+    PATH_STAT_CALLS.iter().any(|needle| code.contains(needle))
+}
+
+fn has_prod_lock_unwrap_or_expect(trimmed: &str) -> bool {
+    let code: String = strip_line_comments_and_strings(trimmed)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    const PATTERNS: [&str; 6] = [
+        ".lock().unwrap()",
+        ".lock().expect(",
+        ".read().unwrap()",
+        ".read().expect(",
+        ".write().unwrap()",
+        ".write().expect(",
+    ];
+    PATTERNS.iter().any(|pat| code.contains(pat))
+}
+
+fn is_mcp_tools_path(path: &str) -> bool {
+    path.ends_with(".rs") && path.contains("crates/hadron-forge-mcp/src/tools/")
+}
+
+fn is_mcp_root_join_exempt_path(path: &str) -> bool {
+    path.ends_with("crates/hadron-forge-mcp/src/tools/inspect.rs")
+        || path.ends_with("crates/hadron-forge-mcp/src/tools/screenshot.rs")
+}
+
+fn has_unjailed_mcp_root_join(trimmed: &str) -> bool {
+    let no_comments = strip_line_comments_only(trimmed);
+    let sanitized = no_comments
+        .replace("self.root.path().join(\".hadron\")", "__ALLOWLISTED_HADRON_JOIN__")
+        .replace("self.root.join(\".hadron\")", "__ALLOWLISTED_HADRON_JOIN__");
+    let code = strip_line_comments_and_strings(&sanitized);
+    code.contains("self.root.join(") || code.contains("self.root.path().join(")
+}
+
+fn has_prod_danger_token_call(trimmed: &str) -> bool {
+    const DANGER_CALL: &str = concat!("theme::", "danger(");
+    let code = strip_line_comments_and_strings(trimmed);
+    code.contains(DANGER_CALL)
+}
+
+impl Default for InvariantLinter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl InvariantLinter {
     pub fn new() -> Self {
-        Self { rules: Vec::new() }
+        Self {
+            rules: Vec::new(),
+            project_rules: Vec::new(),
+        }
     }
 
     pub fn add_forbidden_pattern(&mut self, rule_name: &str, pattern: &str) {
@@ -274,8 +568,45 @@ impl InvariantLinter {
         }
     }
 
+    /// Compile and register declarative project gate rules using bounded `RegexBuilder` limits.
+    /// Disabled rules are skipped; invalid regexes or empty patterns fail closed with `Err`.
+    pub fn add_project_rules(&mut self, rules: &[ProjectGateRule]) -> Result<(), String> {
+        for rule in rules {
+            if !rule.enabled {
+                continue;
+            }
+            if rule.pattern.trim().is_empty() {
+                return Err(format!(
+                    "invalid empty regex pattern in project gate rule {:?}",
+                    rule.id
+                ));
+            }
+            let regex = RegexBuilder::new(&rule.pattern)
+                .size_limit(PROJECT_RULE_REGEX_SIZE_LIMIT)
+                .dfa_size_limit(PROJECT_RULE_REGEX_SIZE_LIMIT)
+                .build()
+                .map_err(|e| format!("invalid regex in project gate rule {:?}: {e}", rule.id))?;
+            self.project_rules.push(CompiledProjectRule {
+                id: rule.id.clone(),
+                name: rule.name.clone(),
+                regex,
+                path_globs: rule.path_globs.clone(),
+                exclude_globs: rule.exclude_globs.clone(),
+                skip_tests: rule.skip_tests,
+                severity: rule.severity,
+                message: rule.message.clone(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn lint_diff(&self, diff: &str) -> Vec<InvariantViolation> {
+        self.lint_diff_split(diff).blocks
+    }
+
+    pub fn lint_diff_split(&self, diff: &str) -> CustomRuleEvaluation {
         let mut violations = Vec::new();
+        let mut warnings = Vec::new();
         let mut current_file = String::from("unknown");
         let mut current_line = 0;
         let mut cfg_test = CfgTestTracker::new();
@@ -444,6 +775,7 @@ impl InvariantLinter {
                         || (in_ui_render_fn
                             && !in_background_exec
                             && (has_sync_fs_io(trimmed)
+                                || has_sync_path_stat(trimmed)
                                 || has_raw_command_new(trimmed)
                                 || has_available_parallelism(trimmed))))
                 {
@@ -530,7 +862,55 @@ impl InvariantLinter {
                     });
                 }
 
-                // 7. Any additional custom regex rules registered in self.rules
+                // 8. Danger Color Token Guard: `theme::danger()` (#ef4444) is reserved strictly
+                // for window close-button hover in `app/widgets.rs`; UI alerts/errors must use
+                // `theme::error()`.
+                if is_prod_rs
+                    && is_chamber_source_path(&current_file)
+                    && !is_danger_token_exempt_path(&current_file)
+                    && !is_comment_or_string_line(trimmed)
+                    && has_prod_danger_token_call(trimmed)
+                {
+                    violations.push(InvariantViolation {
+                        rule_name: "Danger Color Token Guard".to_string(),
+                        file_path: current_file.clone(),
+                        line_number: current_line,
+                        snippet: format!("{trimmed} // use theme::error() instead of theme::danger()"),
+                    });
+                }
+
+                // 9. Production Lock Unwrap/Expect Guard: production mutex/rwlock calls must
+                // recover from poisoning (`.unwrap_or_else(|e| e.into_inner())` or `?`),
+                // never panic via `.unwrap()` / `.expect(...)`.
+                if is_prod_rs
+                    && !is_comment_or_string_line(trimmed)
+                    && has_prod_lock_unwrap_or_expect(trimmed)
+                {
+                    violations.push(InvariantViolation {
+                        rule_name: "Production Lock Unwrap/Expect Guard".to_string(),
+                        file_path: current_file.clone(),
+                        line_number: current_line,
+                        snippet: trimmed.to_string(),
+                    });
+                }
+
+                // 10. MCP Tool Root Jail Guard: `hadron-forge-mcp/src/tools/` must route paths
+                // through `resolve_jailed_path*`, never raw `self.root.join(...)` / `self.root.path().join(...)`.
+                if is_prod_rs
+                    && is_mcp_tools_path(&current_file)
+                    && !is_mcp_root_join_exempt_path(&current_file)
+                    && !is_comment_or_string_line(trimmed)
+                    && has_unjailed_mcp_root_join(trimmed)
+                {
+                    violations.push(InvariantViolation {
+                        rule_name: "MCP Tool Root Jail Guard".to_string(),
+                        file_path: current_file.clone(),
+                        line_number: current_line,
+                        snippet: trimmed.to_string(),
+                    });
+                }
+
+                // 11. Any additional custom regex rules registered in self.rules
                 for (name, re) in &self.rules {
                     if name == "Ban Allow Dead Code" || name == "One Font Family" {
                         continue;
@@ -542,6 +922,40 @@ impl InvariantLinter {
                             line_number: current_line,
                             snippet: trimmed.to_string(),
                         });
+                    }
+                }
+
+                // 12. Declarative project gate rules (.hadron/rules.json)
+                if !self.project_rules.is_empty() {
+                    let raw_line = code_line.strip_suffix('\r').unwrap_or(code_line);
+                    let in_test_context = is_common_test_path(&current_file)
+                        || (current_file.ends_with(".rs") && in_cfg_test);
+                    for rule in &self.project_rules {
+                        if !rule_applies_to_file(rule, &current_file, in_test_context) {
+                            continue;
+                        }
+                        if rule.regex.is_match(raw_line) {
+                            let rule_name = if rule.name.trim().is_empty() {
+                                rule.id.clone()
+                            } else {
+                                rule.name.clone()
+                            };
+                            let snippet = if rule.message.trim().is_empty() {
+                                trimmed.to_string()
+                            } else {
+                                format!("{trimmed} — {}", rule.message.trim())
+                            };
+                            let violation = InvariantViolation {
+                                rule_name,
+                                file_path: current_file.clone(),
+                                line_number: current_line,
+                                snippet,
+                            };
+                            match rule.severity {
+                                RuleSeverity::Block => violations.push(violation),
+                                RuleSeverity::Warn => warnings.push(violation),
+                            }
+                        }
                     }
                 }
             }
@@ -565,7 +979,10 @@ impl InvariantLinter {
             cfg_test.finish_line(brace_scan_text);
         }
 
-        violations
+        CustomRuleEvaluation {
+            blocks: violations,
+            warnings,
+        }
     }
 
     pub fn lint_file(&self, path: &str, content: &str) -> Vec<InvariantViolation> {
@@ -575,8 +992,10 @@ impl InvariantLinter {
         }
 
         let mut violations = Vec::new();
+        let mut cfg_test = CfgTestTracker::new();
         for (idx, line) in content.lines().enumerate() {
             let trimmed = line.trim();
+            let (brace_scan_text, in_cfg_test) = cfg_test.begin_line(line);
 
             if path.ends_with(".rs") && !path.contains("tests/") && !path.contains("benches/") {
                 if (trimmed.starts_with("#[allow(") || trimmed.starts_with("#![allow("))
@@ -604,6 +1023,37 @@ impl InvariantLinter {
                     });
                 }
             }
+
+            if !self.project_rules.is_empty() {
+                let raw_line = line.strip_suffix('\r').unwrap_or(line);
+                let in_test_context =
+                    is_common_test_path(path) || (path.ends_with(".rs") && in_cfg_test);
+                for rule in &self.project_rules {
+                    if rule.severity != RuleSeverity::Block
+                        || !rule_applies_to_file(rule, path, in_test_context)
+                    {
+                        continue;
+                    }
+                    if rule.regex.is_match(raw_line) {
+                        violations.push(InvariantViolation {
+                            rule_name: if rule.name.trim().is_empty() {
+                                rule.id.clone()
+                            } else {
+                                rule.name.clone()
+                            },
+                            file_path: path.to_string(),
+                            line_number: idx + 1,
+                            snippet: if rule.message.trim().is_empty() {
+                                trimmed.to_string()
+                            } else {
+                                format!("{trimmed} — {}", rule.message.trim())
+                            },
+                        });
+                    }
+                }
+            }
+
+            cfg_test.finish_line(brace_scan_text);
         }
         violations
     }
@@ -1113,5 +1563,384 @@ diff --git a/crates/hadron-chamber/src/app/widgets.rs b/crates/hadron-chamber/sr
         assert!(violations
             .iter()
             .all(|v| v.rule_name == "Silent Persistence Error Drop Guard"));
+    }
+
+    #[test]
+    fn test_invariant_linter_catches_promoted_gluon_persistence_drops_and_ignores_inline_comments() {
+        let linter = InvariantLinter::new();
+        let drop_quota = concat!("let ", "_ = hadron_lattice::quota::", "save(d, quark, quota);");
+        let drop_cost = concat!("let ", "_ = hadron_lattice::prompt_cost::", "save(dir, &self.id, &b);");
+        let drop_json = concat!("let ", "_ = json_store::write_json_", "atomic(&path, &val);");
+        let drop_text = concat!("let ", "_ = json_store::write_text_", "atomic(&path, &text);");
+        let drop_lesson = concat!("let ", "_ = crate::engine::nucleus::write_nucleus_", "lesson(root, slug, fact, desc, how).await;");
+        let diff = format!(
+            "\ndiff --git a/crates/hadron-gluon/src/adapter/cli.rs b/crates/hadron-gluon/src/adapter/cli.rs\n\
+             +++ b/crates/hadron-gluon/src/adapter/cli.rs\n\
+             @@ -730,1 +730,12 @@ fn persist()\n\
+             +    {drop_quota}\n\
+             +    {drop_cost}\n\
+             +    {drop_json}\n\
+             +    {drop_text}\n\
+             +    {drop_lesson}\n\
+             +    let ok = true; // never write {drop_quota}\n\
+             +    let msg = \"{drop_cost}\";\n\
+             +    if let Err(e) = hadron_lattice::quota::save(d, quark, quota) {{ eprintln!(\"{{e}}\"); }}\n\
+             +#[cfg(test)]\n\
+             +mod tests {{\n\
+             +    fn ok_in_test() {{ {drop_quota} {drop_json} }}\n\
+             +}}\n"
+        );
+        let violations = linter.lint_diff(&diff);
+        assert_eq!(
+            violations.len(),
+            5,
+            "expected 5 promoted Silent Persistence Error Drop Guard violations, got: {violations:?}"
+        );
+        assert!(violations
+            .iter()
+            .all(|v| v.rule_name == "Silent Persistence Error Drop Guard"));
+    }
+
+    #[test]
+    fn test_invariant_linter_catches_danger_token_outside_widgets_and_theme_and_ignores_prose_and_tests() {
+        let linter = InvariantLinter::new();
+        let danger_call = concat!("theme::", "danger()");
+        let crate_danger_call = concat!("crate::theme::", "danger()");
+        let diff = format!(
+            "\ndiff --git a/crates/hadron-chamber/src/app/render/stats.rs b/crates/hadron-chamber/src/app/render/stats.rs\n\
+             +++ b/crates/hadron-chamber/src/app/render/stats.rs\n\
+             @@ -1100,1 +1100,6 @@ fn swarm_eval_health_card()\n\
+             +    let c = {danger_call};\n\
+             +    let ok = theme::error(); // replaces {danger_call}\n\
+             +    /* {danger_call} */ let ok2 = theme::error();\n\
+             +#[cfg(test)]\n\
+             +mod tests {{\n\
+             +    fn check() {{ assert_ne!(theme::error(), {danger_call}); }}\n\
+             +}}\n\
+             diff --git a/crates/hadron-chamber/src/app/settings/secrets.rs b/crates/hadron-chamber/src/app/settings/secrets.rs\n\
+             +++ b/crates/hadron-chamber/src/app/settings/secrets.rs\n\
+             @@ -130,1 +130,3 @@ fn render_secrets()\n\
+             +    let color = {crate_danger_call};\n\
+             +    let quote = '\"'; let c2 = {danger_call};\n\
+             diff --git a/crates/hadron-chamber/src/app/render/overlays.rs b/crates/hadron-chamber/src/app/render/overlays.rs\n\
+             +++ b/crates/hadron-chamber/src/app/render/overlays.rs\n\
+             @@ -778,1 +778,3 @@ fn changelog()\n\
+             +    \"kept standard red (#ef4444) on {danger_call} window close button hover\",\n\
+             +    let note = \"do not use {danger_call}\";\n\
+             diff --git a/crates/hadron-chamber/src/app/widgets.rs b/crates/hadron-chamber/src/app/widgets.rs\n\
+             +++ b/crates/hadron-chamber/src/app/widgets.rs\n\
+             @@ -260,1 +260,2 @@ fn close_hover()\n\
+             +    {danger_call}\n\
+             diff --git a/crates/hadron-chamber/src/theme.rs b/crates/hadron-chamber/src/theme.rs\n\
+             +++ b/crates/hadron-chamber/src/theme.rs\n\
+             @@ -960,1 +960,2 @@ pub fn danger()\n\
+             +    let _ = {danger_call};\n\
+             diff --git a/crates/hadron-chamber/tests/ui.rs b/crates/hadron-chamber/tests/ui.rs\n\
+             +++ b/crates/hadron-chamber/tests/ui.rs\n\
+             @@ -1,1 +1,2 @@\n\
+             +    let _ = {danger_call};\n"
+        );
+        let violations = linter.lint_diff(&diff);
+        assert_eq!(
+            violations.len(),
+            3,
+            "expected 3 Danger Color Token Guard violations, got: {violations:?}"
+        );
+        assert!(violations
+            .iter()
+            .all(|v| v.rule_name == "Danger Color Token Guard" && v.snippet.contains("theme::error()")));
+        assert_eq!(violations[0].file_path, "crates/hadron-chamber/src/app/render/stats.rs");
+        assert_eq!(violations[1].file_path, "crates/hadron-chamber/src/app/settings/secrets.rs");
+        assert_eq!(violations[2].file_path, "crates/hadron-chamber/src/app/settings/secrets.rs");
+    }
+
+    #[test]
+    fn test_invariant_linter_catches_prod_lock_unwrap_expect_and_allows_recovery_comments_and_tests() {
+        let linter = InvariantLinter::new();
+        let lock_unwrap = concat!(".lock()", ".unwrap()");
+        let lock_expect = concat!(".lock()", ".expect(\"poisoned\")");
+        let read_unwrap = concat!(".read()", ".unwrap()");
+        let read_expect = concat!(".read()", ".expect(\"poisoned\")");
+        let write_unwrap = concat!(".write()", ".unwrap()");
+        let write_expect = concat!(".write()", ".expect(\"poisoned\")");
+        let diff = format!(
+            "\ndiff --git a/crates/hadron-gluon/src/ledger.rs b/crates/hadron-gluon/src/ledger.rs\n\
+             +++ b/crates/hadron-gluon/src/ledger.rs\n\
+             @@ -90,1 +90,14 @@ fn record()\n\
+             +    let a = m{lock_unwrap};\n\
+             +    let b = m{lock_expect};\n\
+             +    let c = r{read_unwrap};\n\
+             +    let d = r{read_expect};\n\
+             +    let e = w{write_unwrap};\n\
+             +    let f = w{write_expect};\n\
+             +    let ok_recover = m.lock().unwrap_or_else(|e| e.into_inner());\n\
+             +    // Never call m{lock_unwrap} or w{write_expect}\n\
+             +    let msg = \"never call r{read_unwrap}\";\n\
+             +#[cfg(test)]\n\
+             +mod tests {{\n\
+             +    fn ok_test() {{ let _ = m{lock_unwrap}; let _ = w{write_expect}; }}\n\
+             +}}\n\
+             diff --git a/crates/hadron-gluon/tests/smoke.rs b/crates/hadron-gluon/tests/smoke.rs\n\
+             +++ b/crates/hadron-gluon/tests/smoke.rs\n\
+             @@ -1,1 +1,2 @@\n\
+             +    let _ = m{lock_expect};\n"
+        );
+        let violations = linter.lint_diff(&diff);
+        assert_eq!(
+            violations.len(),
+            6,
+            "expected 6 Production Lock Unwrap/Expect Guard violations, got: {violations:?}"
+        );
+        assert!(violations
+            .iter()
+            .all(|v| v.rule_name == "Production Lock Unwrap/Expect Guard"));
+    }
+
+    #[test]
+    fn test_invariant_linter_catches_unjailed_mcp_tool_root_join_and_allows_exempts_and_tests() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-forge-mcp/src/tools/edit.rs b/crates/hadron-forge-mcp/src/tools/edit.rs
++++ b/crates/hadron-forge-mcp/src/tools/edit.rs
+@@ -90,1 +90,10 @@ fn write_file(&self, path: &str)
++    let p1 = self.root.join(path);
++    let p2 = self.root.path().join(path);
++    let ok_hadron = self.root.path().join(\".hadron\").join(\"screenshots\");
++    let ok_hadron_direct = self.root.join(\".hadron\");
++    // Never write self.root.join(path)
++    let msg = \"avoid self.root.path().join(path)\";
++#[cfg(test)]
++mod tests {
++    fn ok_test() { let _ = self.root.path().join(\"tmp\"); }
++}
+diff --git a/crates/hadron-forge-mcp/src/tools/inspect.rs b/crates/hadron-forge-mcp/src/tools/inspect.rs
++++ b/crates/hadron-forge-mcp/src/tools/inspect.rs
+@@ -60,1 +60,2 @@ fn inspect_path(&self, path: &str)
++    let p = self.root.path().join(path);
+diff --git a/crates/hadron-forge-mcp/src/tools/screenshot.rs b/crates/hadron-forge-mcp/src/tools/screenshot.rs
++++ b/crates/hadron-forge-mcp/src/tools/screenshot.rs
+@@ -80,1 +80,2 @@ fn load_shot(&self, rel: &str)
++    let p = self.root.path().join(rel);
+";
+        let violations = linter.lint_diff(diff);
+        assert_eq!(
+            violations.len(),
+            2,
+            "expected 2 MCP Tool Root Jail Guard violations, got: {violations:?}"
+        );
+        assert!(violations
+            .iter()
+            .all(|v| v.rule_name == "MCP Tool Root Jail Guard"));
+        assert_eq!(violations[0].file_path, "crates/hadron-forge-mcp/src/tools/edit.rs");
+        assert_eq!(violations[1].file_path, "crates/hadron-forge-mcp/src/tools/edit.rs");
+    }
+
+    #[test]
+    fn test_invariant_linter_catches_ui_render_thread_path_stats_and_allows_bg_and_tests() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-chamber/src/app/actions.rs b/crates/hadron-chamber/src/app/actions.rs
++++ b/crates/hadron-chamber/src/app/actions.rs
+@@ -2060,1 +2060,18 @@ fn handle_chat_command(&mut self, cx: &mut Context<Self>)
++    if wt_path.exists() {}
++    if p.is_file() {}
++    if p.is_dir() {}
++    let _ = p.metadata();
++    let _ = p.symlink_metadata();
++    let _ = p.read_dir();
++    // Never call wt_path.exists() on the UI thread
++    let s = \"do not call p.is_file()\";
++    self.spawn_background_command_notice(move || {
++        if wt_path.exists() {}
++        let _ = p.metadata();
++        String::new()
++    }, cx);
++#[cfg(test)]
++mod tests {
++    fn ok_test() { let _ = p.exists(); }
++}
+diff --git a/crates/hadron-chamber/src/app/render/chat.rs b/crates/hadron-chamber/src/app/render/chat.rs
++++ b/crates/hadron-chamber/src/app/render/chat.rs
+@@ -100,1 +100,4 @@ fn render_chat(&mut self, window: &mut Window, cx: &mut Context<Self>)
++    let _ = path.exists();
++    cx.background_executor().spawn(async move {
++        let _ = path.is_dir();
++    });
+";
+        let violations = linter.lint_diff(diff);
+        assert_eq!(
+            violations.len(),
+            7,
+            "expected 7 UI Render-Thread I/O Guard path-stat violations, got: {violations:?}"
+        );
+        assert!(violations
+            .iter()
+            .all(|v| v.rule_name == "UI Render-Thread I/O Guard"));
+    }
+
+    #[test]
+    fn test_project_rules_block_warn_globs_and_skip_tests() {
+        let rules = vec![
+            ProjectGateRule {
+                id: "no-todo".to_string(),
+                name: "No todo!()".to_string(),
+                enabled: true,
+                pattern: r"\btodo!\s*\(".to_string(),
+                path_globs: vec!["**/*.rs".to_string()],
+                exclude_globs: vec!["**/examples/**".to_string()],
+                skip_tests: true,
+                severity: RuleSeverity::Block,
+                message: "Implement before merge".to_string(),
+            },
+            ProjectGateRule {
+                id: "no-console".to_string(),
+                name: "No console.log".to_string(),
+                enabled: true,
+                pattern: r"\bconsole\.log\s*\(".to_string(),
+                path_globs: vec!["**/*.ts".to_string()],
+                exclude_globs: Vec::new(),
+                skip_tests: true,
+                severity: RuleSeverity::Warn,
+                message: "Remove debug log".to_string(),
+            },
+            ProjectGateRule {
+                id: "disabled-invalid".to_string(),
+                name: "Disabled".to_string(),
+                enabled: false,
+                pattern: "[unclosed".to_string(),
+                path_globs: Vec::new(),
+                exclude_globs: Vec::new(),
+                skip_tests: false,
+                severity: RuleSeverity::Block,
+                message: String::new(),
+            },
+        ];
+
+        let mut linter = InvariantLinter::new();
+        linter.add_project_rules(&rules).unwrap();
+
+        let diff = "\
+diff --git a/crates/app/src/lib.rs b/crates/app/src/lib.rs
++++ b/crates/app/src/lib.rs
+@@ -1,1 +1,7 @@
++pub fn prod() { todo!(); }
++#[cfg(test)]
++mod tests {
++    #[test]
++    fn test_ok() { todo!(); }
++}
+diff --git a/crates/app/examples/demo.rs b/crates/app/examples/demo.rs
++++ b/crates/app/examples/demo.rs
+@@ -1,1 +1,2 @@
++fn main() { todo!(); }
+diff --git a/web/src/app.ts b/web/src/app.ts
++++ b/web/src/app.ts
+@@ -1,1 +1,2 @@
++console.log('hi');
+diff --git a/web/src/app.test.ts b/web/src/app.test.ts
++++ b/web/src/app.test.ts
+@@ -1,1 +1,2 @@
++console.log('test log allowed');
+";
+
+        let eval = linter.lint_diff_split(diff);
+        assert_eq!(eval.blocks.len(), 1, "blocks: {:?}", eval.blocks);
+        assert_eq!(eval.blocks[0].rule_name, "No todo!()");
+        assert_eq!(eval.blocks[0].file_path, "crates/app/src/lib.rs");
+        assert!(eval.blocks[0].snippet.contains("Implement before merge"));
+
+        assert_eq!(eval.warnings.len(), 1, "warnings: {:?}", eval.warnings);
+        assert_eq!(eval.warnings[0].rule_name, "No console.log");
+        assert_eq!(eval.warnings[0].file_path, "web/src/app.ts");
+        assert!(eval.warnings[0].snippet.contains("Remove debug log"));
+    }
+
+    #[test]
+    fn test_add_project_rules_rejects_invalid_and_oversized_regexes() {
+        let mut linter = InvariantLinter::new();
+        let bad = ProjectGateRule {
+            id: "bad-regex".to_string(),
+            name: "Bad".to_string(),
+            enabled: true,
+            pattern: "[unclosed".to_string(),
+            path_globs: Vec::new(),
+            exclude_globs: Vec::new(),
+            skip_tests: false,
+            severity: RuleSeverity::Block,
+            message: String::new(),
+        };
+        assert!(linter.add_project_rules(&[bad]).is_err());
+
+        let empty_pat = ProjectGateRule {
+            id: "empty-pat".to_string(),
+            name: "Empty".to_string(),
+            enabled: true,
+            pattern: "   ".to_string(),
+            path_globs: Vec::new(),
+            exclude_globs: Vec::new(),
+            skip_tests: false,
+            severity: RuleSeverity::Block,
+            message: String::new(),
+        };
+        assert!(linter.add_project_rules(&[empty_pat]).is_err());
+
+        let oversized = ProjectGateRule {
+            id: "huge".to_string(),
+            name: "Huge".to_string(),
+            enabled: true,
+            pattern: "(a{100}){1000}".to_string(),
+            path_globs: Vec::new(),
+            exclude_globs: Vec::new(),
+            skip_tests: false,
+            severity: RuleSeverity::Block,
+            message: String::new(),
+        };
+        assert!(linter.add_project_rules(&[oversized]).is_err());
+    }
+
+    #[test]
+    fn test_project_rules_preserve_leading_indentation_for_anchored_patterns() {
+        let rules = vec![
+            ProjectGateRule {
+                id: "no-leading-tab".to_string(),
+                name: "No leading tabs".to_string(),
+                enabled: true,
+                pattern: r"^\t".to_string(),
+                path_globs: vec!["**/*.rs".to_string()],
+                exclude_globs: Vec::new(),
+                skip_tests: false,
+                severity: RuleSeverity::Block,
+                message: "Use spaces".to_string(),
+            },
+            ProjectGateRule {
+                id: "conflict-marker".to_string(),
+                name: "No conflict markers".to_string(),
+                enabled: true,
+                pattern: r"^(<{7}|={7}|>{7})(\s|$)".to_string(),
+                path_globs: Vec::new(),
+                exclude_globs: Vec::new(),
+                skip_tests: false,
+                severity: RuleSeverity::Block,
+                message: "Resolve conflict".to_string(),
+            },
+        ];
+
+        let mut linter = InvariantLinter::new();
+        linter.add_project_rules(&rules).unwrap();
+
+        let diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
++++ b/src/lib.rs
+@@ -1,1 +1,4 @@
++\tlet tabbed = 1;
++    let spaced = 2;
++    =======
++<<<<<<< HEAD
+";
+        let eval = linter.lint_diff_split(diff);
+        assert_eq!(eval.blocks.len(), 2, "blocks: {:?}", eval.blocks);
+        assert_eq!(eval.blocks[0].rule_name, "No leading tabs");
+        assert_eq!(eval.blocks[1].rule_name, "No conflict markers");
+        assert!(eval.blocks[1].snippet.contains("<<<<<<< HEAD"));
     }
 }

@@ -36,17 +36,35 @@ where
     }
 }
 
-/// Monotonic generation-sequenced save lane that coalesces superseded snapshots
-/// and serializes disk writes so out-of-order background tasks never clobber newer state.
-struct SaveLane {
+/// Monotonic generation-sequenced save lane that coalesces superseded snapshots,
+/// serializes disk writes (and read-modify-write commands), and tracks an epoch +
+/// in-flight counter so stale background scans never revert optimistic UI state.
+pub(super) struct SaveLane {
     latest_gen: std::sync::atomic::AtomicU64,
+    snapshot_epoch: std::sync::atomic::AtomicU64,
+    in_flight: std::sync::atomic::AtomicUsize,
     write_lock: std::sync::Mutex<u64>,
+}
+
+struct SaveFlightGuard<'a>(&'a SaveLane);
+
+impl Drop for SaveFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .snapshot_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0
+            .in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl SaveLane {
     const fn new() -> Self {
         Self {
             latest_gen: std::sync::atomic::AtomicU64::new(0),
+            snapshot_epoch: std::sync::atomic::AtomicU64::new(0),
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
             write_lock: std::sync::Mutex::new(0),
         }
     }
@@ -55,6 +73,32 @@ impl SaveLane {
         self.latest_gen
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1
+    }
+
+    pub(super) fn snapshot_epoch(&self) -> u64 {
+        self.snapshot_epoch
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(super) fn has_in_flight(&self) -> bool {
+        self.in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+
+    /// True iff no save is currently in flight and no save started/completed since `captured_epoch`.
+    pub(super) fn should_apply_snapshot(&self, captured_epoch: u64) -> bool {
+        self.in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && self
+                .snapshot_epoch
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == captured_epoch
+    }
+
+    fn begin_optimistic_save(&self) -> (u64, SaveFlightGuard<'_>) {
+        use std::sync::atomic::Ordering;
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        self.snapshot_epoch.fetch_add(1, Ordering::SeqCst);
+        let generation = self.next_generation();
+        (generation, SaveFlightGuard(self))
     }
 
     fn save_if_latest<F>(&self, generation: u64, write_fn: F) -> std::io::Result<bool>
@@ -74,11 +118,33 @@ impl SaveLane {
         *last_written = generation;
         Ok(true)
     }
+
+    /// Serialize a read-modify-write mutation under `write_lock` so concurrent commands
+    /// never lose edits and any older queued snapshot save is superseded.
+    /// Returns `(post_write_epoch, result)`.
+    fn mutate_serialized<T, F>(&self, mutate_fn: F) -> (u64, T)
+    where
+        F: FnOnce() -> T,
+    {
+        use std::sync::atomic::Ordering;
+        let mut last_written = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = self.next_generation();
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        self.snapshot_epoch.fetch_add(1, Ordering::SeqCst);
+        let guard = SaveFlightGuard(self);
+        let result = mutate_fn();
+        *last_written = generation;
+        drop(guard);
+        let post_epoch = self.snapshot_epoch.load(Ordering::SeqCst);
+        (post_epoch, result)
+    }
 }
 
 type PrefsSaveCoordinator = SaveLane;
 
 static PREFS_SAVE_COORDINATOR: PrefsSaveCoordinator = PrefsSaveCoordinator::new();
+
+pub(super) static RULES_SAVE_COORDINATOR: SaveLane = SaveLane::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TeamSaveLane {
@@ -215,6 +281,7 @@ impl Chamber {
         self.log_message_ixs = self.filtered_log_ixs();
         self.log_list_state.reset(self.log_message_ixs.len());
         self.parsed_markdown.borrow_mut().clear();
+        self.log_resolved_mentions.borrow_mut().clear();
         self.turn_summaries.borrow_mut().clear();
         self.cached_stats.borrow_mut().clear();
         *self.cached_eval_report.borrow_mut() = None;
@@ -689,16 +756,58 @@ impl Chamber {
         cx.notify();
     }
 
-    /// The skill corpus the engine would load for this workspace: built-ins, then
-    /// `~/.hadron/skills`, then `<repo>/.hadron/skills`, last wins by id.
-    ///
-    /// Deliberately the **same pair of directories** the daemon passes
-    /// (`hadron-gluon.rs:429` for the global, `engine/routing.rs:71` for the repo).
-    /// A `/skills` listing that read a different pair would be a confident lie about
-    /// what the quarks actually have.
-    fn skill_corpus(&self) -> Vec<hadron_gluon::skills::ResolvedSkill> {
-        resolve_skill_corpus_for_field(&self.path)
+    /// Return the cached skill corpus for this workspace without hitting disk on the UI thread.
+    fn skill_corpus(&self) -> &[hadron_gluon::skills::ResolvedSkill] {
+        &self.cached_skill_corpus
     }
+}
+
+/// Fast-reject slash tokens that are filesystem paths or empty before skill/command lookup.
+pub(super) fn is_fast_rejected_command(cmd: &str) -> bool {
+    cmd.is_empty() || cmd.contains('/') || cmd.contains('\\')
+}
+
+/// Resolve a slash command name to `(skill_id, canonical_trigger)` using only in-memory
+/// cached skill metadata (zero filesystem walks).
+pub(super) fn resolve_skill_command_trigger(
+    cmd: &str,
+    corpus: &[hadron_gluon::skills::ResolvedSkill],
+    cached_skill_ids: &[String],
+) -> Option<(String, String)> {
+    if is_fast_rejected_command(cmd) {
+        return None;
+    }
+    let aliased = match cmd {
+        "brainstorm" => Some("brainstorming"),
+        "team-debate" | "debate" => Some("debate"),
+        "security" => Some("security-review"),
+        "arch" => Some("architecture-audit"),
+        "code-review" => Some("reviewing-work"),
+        "chaos-test" | "test-engineering" => Some("chaos-testing"),
+        "perf-audit" | "optimize" => Some("performance-audit"),
+        "simplify" | "refactor" => Some("code-simplification"),
+        "contract" => Some("api-design"),
+        "triage" | "investigate" => Some("incident-investigation"),
+        "curate-memory" => Some("memory-curation"),
+        "deprecate" => Some("migration-deprecation"),
+        "benchmark" => Some("benchmarking"),
+        "team-brainstorm" => Some("team-brainstorm"),
+        _ => None,
+    };
+    let is_known = aliased.is_some()
+        || corpus.iter().any(|s| s.id == cmd)
+        || crate::text::is_custom_skill_in_list(cmd, cached_skill_ids);
+    if !is_known {
+        return None;
+    }
+    let skill_id = aliased.unwrap_or(cmd);
+    let trigger = corpus
+        .iter()
+        .find(|s| s.id == skill_id)
+        .and_then(|s| s.triggers.first().cloned())
+        .or_else(|| hadron_gluon::skills::canonical_trigger(skill_id).map(String::from))
+        .unwrap_or_else(|| skill_id.to_string());
+    Some((skill_id.to_string(), trigger))
 }
 
 /// Resolve the skill corpus for a field path (built-ins, `~/.hadron/skills`, WSL home
@@ -993,6 +1102,9 @@ impl Chamber {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if is_fast_rejected_command(cmd) {
+            return false;
+        }
         match cmd {
             "exit" | "quit" => {
                 cx.quit();
@@ -1021,8 +1133,14 @@ impl Chamber {
                 true
             }
             "clear" => {
-                let trimmed_flag = args.trim();
-                if trimmed_flag == "--soft" {
+                let clear_mode = match parse_clear_mode(args) {
+                    Ok(mode) => mode,
+                    Err(usage) => {
+                        self.post_chat_message(Actor::Gluon, usage, cx);
+                        return true;
+                    }
+                };
+                if clear_mode == ClearMode::Soft {
                     // Soft clear: reset field and in-memory chat view projection without resetting worktrees or archiving
                     let post_events = build_post_clear_events(
                         "soft",
@@ -1045,7 +1163,7 @@ impl Chamber {
                     return true;
                 }
 
-                let keep_context = trimmed_flag == "--keep-context";
+                let keep_context = clear_mode == ClearMode::KeepContext;
                 let plan_info = if keep_context {
                     self.last_plan_path
                         .as_ref()
@@ -1143,6 +1261,11 @@ impl Chamber {
                 self.handle_schedule_command(args, &repo_root, cx);
                 true
             }
+            "rules" => {
+                let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+                self.handle_rules_command(args, &repo_root, cx);
+                true
+            }
             "goal" => {
                 let trimmed = args.trim();
                 if trimmed.is_empty() {
@@ -1153,9 +1276,9 @@ impl Chamber {
                     );
                 } else {
                     let msg = format!(
-                        "@orchestrator /writing-plans /executing-plans /goal Objective: {trimmed}\n\nExecute this end-to-end goal autonomously across the swarm: research context, write design spec in `.hadron/docs/specs/`, create actionable plan in `.hadron/docs/plans/`, dispatch tasks across available worker quarks (`@<quark>`), verify each task, and drive to 100% completion."
+                        "@orchestrator /writing-plans Objective: {trimmed}\n\nExecute this end-to-end goal autonomously across the swarm: research context, write design spec in `.hadron/docs/specs/`, create actionable plan in `.hadron/docs/plans/`, dispatch tasks across available worker quarks (`@<quark>`), verify each task, and drive to 100% completion."
                     );
-                    self.post_chat_message(Actor::Human, msg, cx);
+                    self.post_skill_command_message("writing-plans", msg, cx);
                 }
                 true
             }
@@ -1187,9 +1310,9 @@ impl Chamber {
                     format!("branch `{target_branch}`")
                 };
                 let msg = format!(
-                    "@{target} /team-review /reviewing-work /security-review /architecture-audit /code-simplification\n\nRun multi-quark peer review board on {branch_info}. Inspect code changes across Security (Rule 7), Architecture & SSOT (Rules 3, 8), and Code Simplicity (Rule 10), and provide line annotations with synthesized verdict."
+                    "@{target} /reviewing-work\n\nRun multi-quark peer review board on {branch_info}. Inspect code changes across Security (Rule 7), Architecture & SSOT (Rules 3, 8), and Code Simplicity (Rule 10), and provide line annotations with synthesized verdict."
                 );
-                self.post_chat_message(Actor::Human, msg, cx);
+                self.post_skill_command_message("reviewing-work", msg, cx);
                 true
             }
             "bakeoff" => {
@@ -1211,7 +1334,7 @@ impl Chamber {
                         .map(|s| s.id.as_str().to_string())
                         .collect();
                     let msg = format!(
-                        "@orchestrator /bakeoff /dispatching-parallel-agents Task: {trimmed}\n\nExecute speculative tournament: spawn 2-3 candidate quarks with isolated worktree branches exploring alternative implementations, benchmark via Merge Gate, evaluate WinnerReport, and fast-forward winning solution."
+                        "@orchestrator /dispatching-parallel-agents Task: {trimmed}\n\nExecute speculative tournament bake-off: spawn 2-3 candidate quarks with isolated worktree branches exploring alternative implementations, benchmark via Merge Gate, evaluate WinnerReport, and fast-forward winning solution."
                     );
                     cx.spawn(async move |this, cx| {
                         let save_res = cx
@@ -1230,7 +1353,7 @@ impl Chamber {
                                     cx,
                                 );
                             } else {
-                                this.post_chat_message(Actor::Human, msg, cx);
+                                this.post_skill_command_message("dispatching-parallel-agents", msg, cx);
                             }
                         });
                     })
@@ -1362,7 +1485,7 @@ impl Chamber {
                             quark_id: speaker.clone(),
                             timestamp_ms: chrono::Utc::now().timestamp_millis().max(0) as u64,
                             sample_rate: 16_000,
-                            samples: vec![0.12, -0.08, 0.24, -0.15],
+                            samples: Vec::new(),
                         });
                         audio_intercom::IntercomStatus::Speaking(speaker)
                     }
@@ -1380,7 +1503,7 @@ impl Chamber {
                 self.post_chat_message(
                     Actor::Gluon,
                     format!(
-                        "Audio Intercom Bridge: Status transitioned to `{:?}` (Speaking: {}, Audio queue depth: {} packets).",
+                        "Audio Intercom (local software queue — no OS audio I/O bridge connected): Status `{:?}` (Speaking: {}, Queued markers: {}).",
                         next_status,
                         speaking_flag,
                         self.audio_intercom.queue_len()
@@ -1438,20 +1561,28 @@ impl Chamber {
                 self.spawn_background_command_notice(
                     move || {
                         let out = hadron_lattice::wsl::git_command(&repo_root)
-                            .args(["log", "-n", "5", "--pretty=format:%h%x09%s"])
+                            .args([
+                                "log",
+                                "-n",
+                                "5",
+                                "--numstat",
+                                "--pretty=format:HADRON_COMMIT%x09%h%x09%an%x09%s",
+                            ])
                             .output();
                         let frames = match out {
                             Ok(res) if res.status.success() => {
-                                let stdout = String::from_utf8_lossy(&res.stdout);
-                                let mut tuples: Vec<(String, String, usize, Vec<String>)> = Vec::new();
-                                for line in stdout.lines() {
-                                    if let Some((hash, subj)) = line.split_once('\t') {
-                                        tuples.push((hash.to_string(), subj.to_string(), 1, vec!["@swarm".to_string()]));
-                                    }
-                                }
-                                let commit_refs: Vec<(&str, &str, usize, &[&str])> = tuples
+                                let stdout = hadron_lattice::wsl::strip_wsl_noise(
+                                    &String::from_utf8_lossy(&res.stdout),
+                                );
+                                let entries = parse_timelapse_git_log(&stdout);
+                                let author_slices: Vec<[&str; 1]> =
+                                    entries.iter().map(|(_, _, _, author)| [author.as_str()]).collect();
+                                let commit_refs: Vec<(&str, &str, usize, &[&str])> = entries
                                     .iter()
-                                    .map(|(h, s, n, _)| (h.as_str(), s.as_str(), *n, &["@swarm"][..]))
+                                    .zip(author_slices.iter())
+                                    .map(|((h, s, n, _), authors)| {
+                                        (h.as_str(), s.as_str(), *n, authors.as_slice())
+                                    })
                                     .collect();
                                 hadron_forge::timelapse::TimelapseGenerator::generate_frames(&commit_refs)
                             }
@@ -1591,51 +1722,14 @@ impl Chamber {
                 );
                 true
             }
-            cmd if cmd == "team-brainstorm"
-                || cmd == "brainstorm"
-                || cmd == "team-debate"
-                || cmd == "debate"
-                || cmd == "security"
-                || cmd == "arch"
-                || cmd == "code-review"
-                || cmd == "chaos-test"
-                || cmd == "test-engineering"
-                || cmd == "perf-audit"
-                || cmd == "optimize"
-                || cmd == "simplify"
-                || cmd == "refactor"
-                || cmd == "contract"
-                || cmd == "triage"
-                || cmd == "investigate"
-                || cmd == "curate-memory"
-                || cmd == "deprecate"
-                || cmd == "benchmark"
-                || self.skill_corpus().iter().any(|s| s.id == cmd)
-                || crate::text::is_custom_skill_in_list(cmd, &self.cached_skill_ids) =>
+            cmd if resolve_skill_command_trigger(cmd, self.skill_corpus(), &self.cached_skill_ids)
+                .is_some() =>
             {
-                let skill_id = match cmd {
-                    "brainstorm" => "brainstorming",
-                    "team-debate" | "debate" => "debate",
-                    "security" => "security-review",
-                    "arch" => "architecture-audit",
-                    "code-review" => "reviewing-work",
-                    "chaos-test" | "test-engineering" => "chaos-testing",
-                    "perf-audit" | "optimize" => "performance-audit",
-                    "simplify" | "refactor" => "code-simplification",
-                    "contract" => "api-design",
-                    "triage" | "investigate" => "incident-investigation",
-                    "curate-memory" => "memory-curation",
-                    "deprecate" => "migration-deprecation",
-                    "benchmark" => "benchmarking",
-                    other => other,
+                let Some((skill_id, trigger)) =
+                    resolve_skill_command_trigger(cmd, self.skill_corpus(), &self.cached_skill_ids)
+                else {
+                    return false;
                 };
-                let corpus = self.skill_corpus();
-                let trigger = corpus
-                    .iter()
-                    .find(|s| s.id == skill_id)
-                    .and_then(|s| s.triggers.first().cloned())
-                    .or_else(|| hadron_gluon::skills::canonical_trigger(skill_id).map(String::from))
-                    .unwrap_or_else(|| skill_id.to_string());
 
                 let (target, task) = if cmd == "team-brainstorm" || cmd == "team-debate" {
                     (hadron_gluon::router::TEAM_ALIAS, args.trim())
@@ -1646,7 +1740,7 @@ impl Chamber {
                 // The human's own words after the skill's trigger, with the skill id
                 // stamped as data so the engine selects it deterministically.
                 let body = crate::text::skill_command_body(&trigger, target, task);
-                self.post_skill_command_message(skill_id, body, cx);
+                self.post_skill_command_message(&skill_id, body, cx);
                 true
             }
             // Renders the nucleus file verbatim rather than a table built here.
@@ -2036,16 +2130,11 @@ impl Chamber {
                 let quark_id = row.id.clone();
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
                 let wt_path = hadron_gluon::worktree::trees_dir(&repo_root).join(&quark_id);
-                if !wt_path.exists() {
-                    self.post_chat_message(
-                        Actor::Gluon,
-                        format!("`{quark_id}` has no worktree — nothing to abandon."),
-                        cx,
-                    );
-                    return true;
-                }
                 self.spawn_background_command_notice(
                     move || {
+                        if !wt_path.exists() {
+                            return format!("`{quark_id}` has no worktree — nothing to abandon.");
+                        }
                         let base = hadron_gluon::worktree::default_branch(&repo_root);
                         match crate::vcs::quark_branch_to_abandon(&repo_root, &wt_path, &quark_id) {
                             Err(msg) => msg,
@@ -2082,17 +2171,11 @@ impl Chamber {
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
                 let wt_path = hadron_gluon::worktree::trees_dir(&repo_root).join(&quark_id);
 
-                if !wt_path.exists() {
-                    self.post_chat_message(
-                        Actor::Gluon,
-                        format!("`{quark_id}` has no worktree at {}", wt_path.display()),
-                        cx,
-                    );
-                    return true;
-                }
-
                 self.spawn_background_command_notice(
                     move || {
+                        if !wt_path.exists() {
+                            return format!("`{quark_id}` has no worktree at {}", wt_path.display());
+                        }
                         let base = hadron_gluon::worktree::default_branch(&repo_root);
                         let preview = hadron_gluon::merge::preview_rebase(&wt_path, &base);
 
@@ -2538,7 +2621,7 @@ impl Chamber {
                                 out.push_str("_No matching nucleus notes found._\n");
                             } else {
                                 for (score, slug, desc) in scored.into_iter().take(5) {
-                                    out.push_str(&format!("- [{}] `{}` (score: {:.1})\n", slug, desc, score));
+                                    out.push_str(&format_nucleus_search_hit(&slug, &desc, score));
                                 }
                             }
                             return out;
@@ -2766,8 +2849,20 @@ impl Chamber {
             "doctor" => {
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
                 let roster = self.view.roster.clone();
+                let ui_font = self
+                    .prefs
+                    .ui_font_family
+                    .as_deref()
+                    .unwrap_or(crate::fonts::UI_FAMILY)
+                    .to_string();
+                let mono_font = self
+                    .prefs
+                    .mono_font_family
+                    .as_deref()
+                    .unwrap_or(crate::fonts::MONO_FAMILY)
+                    .to_string();
                 self.spawn_background_command_notice(
-                    move || crate::text::doctor_body(&repo_root, &roster),
+                    move || crate::text::doctor_body_with_fonts(&repo_root, &roster, &ui_font, &mono_font),
                     cx,
                 );
                 true
@@ -2815,10 +2910,16 @@ impl Chamber {
                 true
             }
             "prune" => {
-                let confirm = args.trim().eq_ignore_ascii_case("confirm");
+                let mode = match crate::vcs::parse_prune_args(args) {
+                    Ok(m) => m,
+                    Err(usage) => {
+                        self.post_chat_message(Actor::Gluon, usage, cx);
+                        return true;
+                    }
+                };
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
                 self.spawn_background_command_notice(
-                    move || crate::vcs::prune_merged_worktrees_and_branches(&repo_root, confirm),
+                    move || crate::vcs::prune_worktrees_and_branches(&repo_root, mode),
                     cx,
                 );
                 true
@@ -2832,20 +2933,22 @@ impl Chamber {
                         .spawn(async move {
                             match crate::vcs::init_repository(&bg_repo) {
                                 Ok(msg) => {
-                                    let branches = crate::vcs::list_branches(&bg_repo, "main");
+                                    let base = hadron_gluon::worktree::default_branch(&bg_repo);
+                                    let branches = crate::vcs::list_branches(&bg_repo, &base);
                                     let remote_branches =
-                                        crate::vcs::list_remote_branches(&bg_repo, "main");
+                                        crate::vcs::list_remote_branches(&bg_repo, &base);
                                     let worktrees = crate::vcs::list_worktrees(&bg_repo);
                                     let graph = crate::vcs::commit_graph(&bg_repo);
-                                    Ok((msg, branches, remote_branches, worktrees, graph))
+                                    Ok((msg, base, branches, remote_branches, worktrees, graph))
                                 }
                                 Err(e) => Err(format!("Failed to initialize git repository: {e}")),
                             }
                         })
                         .await;
                     let _ = this.update(cx, |chamber, cx| match outcome {
-                        Ok((msg, branches, remote_branches, worktrees, graph)) => {
+                        Ok((msg, base, branches, remote_branches, worktrees, graph)) => {
                             if crate::vcs::repo_root_of(&chamber.path) == repo_root {
+                                chamber.git_base_branch = base;
                                 chamber.git_branches = Some(branches);
                                 chamber.git_remote_branches = Some(remote_branches);
                                 chamber.git_worktrees = Some(worktrees);
@@ -2934,11 +3037,21 @@ impl Chamber {
                         };
                         let mut cmd = hadron_lattice::wsl::wsl_aware_command(&repo_root, "gh");
                         cmd.args(&pr_args);
-                        match cmd.output() {
+                        match hadron_forge::exec::run_bounded(
+                            cmd,
+                            std::time::Duration::from_secs(30),
+                            "gh pr create",
+                        ) {
                             Ok(out) => {
-                                let stdout = String::from_utf8_lossy(&out.stdout);
-                                let stderr = String::from_utf8_lossy(&out.stderr);
-                                if out.status.success() {
+                                let stdout = hadron_lattice::wsl::strip_wsl_noise(
+                                    &String::from_utf8_lossy(&out.stdout),
+                                );
+                                let stderr = hadron_lattice::wsl::strip_wsl_noise(
+                                    &String::from_utf8_lossy(&out.stderr),
+                                );
+                                if out.timed_out {
+                                    format!("GitHub PR creation timed out:\n```text\n{}\n```", stderr.trim())
+                                } else if out.code == Some(0) {
                                     format!("### GitHub PR Created\n{}", stdout.trim())
                                 } else {
                                     format!("GitHub PR creation failed:\n```text\n{}\n```", stderr.trim())
@@ -2986,11 +3099,11 @@ impl Chamber {
                 let (named, task) = crate::text::split_target(args);
                 let target = named.unwrap_or(hadron_gluon::router::ORCHESTRATOR_ALIAS);
                 let body = if task.is_empty() {
-                    format!("@{target} please review the active branch and record verdict.")
+                    format!("@{target} /reviewing-work please review the active branch and record verdict.")
                 } else {
-                    format!("@{target} please review the active branch: {task}")
+                    format!("@{target} /reviewing-work please review the active branch: {task}")
                 };
-                self.post_chat_message(Actor::Human, body, cx);
+                self.post_skill_command_message("reviewing-work", body, cx);
                 true
             }
             "replay" => {
@@ -3225,6 +3338,106 @@ impl Chamber {
         }
     }
 
+    /// Optimistically update in-memory project gate rules and persist `.hadron/rules.json`
+    /// atomically off the UI thread, serialized through [`RULES_SAVE_COORDINATOR`].
+    pub(super) fn save_project_rules_in_background(
+        &mut self,
+        next: hadron_lattice::gate_rules::ProjectRulesFile,
+        status_ok: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.cached_project_rules = next.clone();
+        self.cached_project_rules_error = None;
+        if let Some(ref msg) = status_ok {
+            self.settings_rule_status_msg = Some((true, msg.clone()));
+        }
+        cx.notify();
+
+        let root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        let (generation, flight_guard) = RULES_SAVE_COORDINATOR.begin_optimistic_save();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let _guard = flight_guard;
+                    RULES_SAVE_COORDINATOR.save_if_latest(generation, || {
+                        hadron_lattice::gate_rules::save_project_rules(&root, &next)
+                            .map_err(std::io::Error::other)
+                    })
+                })
+                .await;
+            match res {
+                Ok(true) => {}
+                Ok(false) => {
+                    // Superseded by a newer save (e.g. a concurrent `/rules` command): if no
+                    // newer optimistic save is still in flight, reconcile UI state from disk.
+                    if !RULES_SAVE_COORDINATOR.has_in_flight() {
+                        let _ = this.update(cx, |chamber, cx| {
+                            chamber.refresh_project_rules_in_background(cx);
+                        });
+                    }
+                }
+                Err(e) => {
+                    let _ = this.update(cx, |chamber, cx| {
+                        let msg = format!("Failed to save .hadron/rules.json: {e}");
+                        chamber.settings_rule_status_msg = Some((false, msg.clone()));
+                        chamber.show_toast(toasts::ToastKind::Error, msg, Some(6), cx);
+                        chamber.refresh_project_rules_in_background(cx);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Manage declarative merge-gate rules defined in `.hadron/rules.json` from the Chat Input Area.
+    pub(super) fn handle_rules_command(
+        &mut self,
+        args: &str,
+        repo_root: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) {
+        match crate::text::parse_rules_subcommand(args) {
+            Err(err) => {
+                self.post_chat_message(Actor::Gluon, err, cx);
+            }
+            Ok(crate::text::RulesSubcommand::Settings) => {
+                self.settings_open = true;
+                self.settings_target = crate::app::providers::SettingsTarget::GateRules;
+                self.refresh_project_rules_in_background(cx);
+                cx.notify();
+            }
+            Ok(_) => {
+                let repo_owned = repo_root.to_path_buf();
+                let args_owned = args.to_string();
+                cx.spawn(async move |this, cx| {
+                    let (msg, updated) = cx
+                        .background_executor()
+                        .spawn(async move {
+                            execute_rules_command_with_lane(
+                                &repo_owned,
+                                &args_owned,
+                                &RULES_SAVE_COORDINATOR,
+                            )
+                        })
+                        .await;
+                    let _ = this.update(cx, |chamber, cx| {
+                        if let Some((applied_epoch, file)) = updated {
+                            if RULES_SAVE_COORDINATOR.should_apply_snapshot(applied_epoch) {
+                                chamber.cached_project_rules = file;
+                                chamber.cached_project_rules_error = None;
+                            }
+                        }
+                        chamber.post_chat_message(Actor::Gluon, msg, cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
     /// Run a scheduled job immediately by ID on the background executor.
     pub(super) fn run_scheduled_job(&mut self, id: &str, repo_root: &std::path::Path, cx: &mut Context<Self>) {
         let id_owned = id.to_string();
@@ -3342,23 +3555,25 @@ impl Chamber {
             let resolved = cx
                 .background_executor()
                 .spawn(async move {
+                    let base = hadron_gluon::worktree::default_branch(&root);
                     let branch = match cached_branch {
                         Some(b) => Some(b),
-                        None => crate::vcs::list_branches(&root, "main")
+                        None => crate::vcs::list_branches(&root, &base)
                             .into_iter()
                             .filter(|b| b.name.starts_with(&prefix))
                             .max_by(|a, b| a.name.cmp(&b.name))
                             .map(|b| b.name),
                     };
                     let branch = branch?;
-                    let diff = crate::vcs::branch_diff(&root, "main", &branch);
-                    Some((branch, diff))
+                    let diff = crate::vcs::branch_diff(&root, &base, &branch);
+                    Some((base, branch, diff))
                 })
                 .await;
-            let Some((branch, diff)) = resolved else {
+            let Some((base, branch, diff)) = resolved else {
                 return;
             };
             let _ = this.update(cx, |chamber, cx| {
+                chamber.git_base_branch = base;
                 if chamber.git_selected_branch.as_deref() != Some(branch.as_str()) {
                     chamber.git_branch_diff = diff;
                     chamber.git_branch_open_ixs.clear();
@@ -3829,13 +4044,16 @@ impl Chamber {
             ContextMenuAction::OpenInFolder(path) => {
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
                 let full_path = repo_root.join(path);
-                let target = if full_path.is_file() {
-                    full_path.parent().unwrap_or(&full_path).to_path_buf()
-                } else {
-                    full_path
-                };
-
-                crate::sys::open_path_or_url(&target.display().to_string());
+                cx.background_executor()
+                    .spawn(async move {
+                        let target = if full_path.is_file() {
+                            full_path.parent().unwrap_or(&full_path).to_path_buf()
+                        } else {
+                            full_path
+                        };
+                        crate::sys::open_path_or_url(&target.display().to_string());
+                    })
+                    .detach();
             }
             ContextMenuAction::CopyRelativePath(path) => {
                 let rel = path.trim_matches('/').to_string();
@@ -4049,6 +4267,8 @@ impl Chamber {
             self.file_tree_paths = paths;
             self.git_statuses = statuses;
             *self.completion_files.borrow_mut() = self.file_tree_paths.clone();
+            self.parsed_markdown.borrow_mut().clear();
+            self.log_resolved_mentions.borrow_mut().clear();
         } else if rescan_if_superseded {
             self.refresh_file_tree(cx);
         }
@@ -5057,11 +5277,12 @@ impl Chamber {
                 .background_executor()
                 .spawn(async move {
                     let msg = crate::vcs::init_repository(&repo_root).map_err(|e| e.to_string())?;
-                    let branches = crate::vcs::list_branches(&repo_root, "main");
-                    let remote_branches = crate::vcs::list_remote_branches(&repo_root, "main");
+                    let base = hadron_gluon::worktree::default_branch(&repo_root);
+                    let branches = crate::vcs::list_branches(&repo_root, &base);
+                    let remote_branches = crate::vcs::list_remote_branches(&repo_root, &base);
                     let worktrees = crate::vcs::list_worktrees(&repo_root);
                     let graph = crate::vcs::commit_graph(&repo_root);
-                    Ok::<_, String>((msg, branches, remote_branches, worktrees, graph))
+                    Ok::<_, String>((msg, base, branches, remote_branches, worktrees, graph))
                 })
                 .await;
             let _ = this.update(cx, |chamber, cx| {
@@ -5071,9 +5292,10 @@ impl Chamber {
                     return;
                 }
                 match outcome {
-                    Ok((msg, branches, remote_branches, worktrees, graph)) => {
+                    Ok((msg, base, branches, remote_branches, worktrees, graph)) => {
                         chamber.git_ready = true;
                         chamber.git_ready_verified = true;
+                        chamber.git_base_branch = base;
                         chamber.git_branches = Some(branches);
                         chamber.git_remote_branches = Some(remote_branches);
                         chamber.git_worktrees = Some(worktrees);
@@ -5440,8 +5662,7 @@ pub(super) fn parse_schedule_add_args(rest: &str) -> Result<(String, String, Str
         return Err(usage);
     }
 
-    if after_id.starts_with('"') || after_id.starts_with('\'') {
-        let quote = after_id.chars().next().unwrap();
+    if let Some(quote) = after_id.chars().next().filter(|&c| c == '"' || c == '\'') {
         let inner = &after_id[quote.len_utf8()..];
         let Some(end_idx) = inner.find(quote) else {
             return Err(usage);
@@ -7967,6 +8188,172 @@ struct ScheduleActionOutcome {
     message: String,
 }
 
+fn execute_rules_command_with_lane(
+    repo_root: &std::path::Path,
+    args: &str,
+    lane: &SaveLane,
+) -> (
+    String,
+    Option<(u64, hadron_lattice::gate_rules::ProjectRulesFile)>,
+) {
+    let parsed = match crate::text::parse_rules_subcommand(args) {
+        Ok(cmd) => cmd,
+        Err(err) => return (err, None),
+    };
+
+    match parsed {
+        crate::text::RulesSubcommand::List => {
+            let epoch = lane.snapshot_epoch();
+            match hadron_lattice::gate_rules::load_project_rules(repo_root) {
+                Ok(file) => (
+                    crate::text::format_rules_list_markdown(&file),
+                    Some((epoch, file)),
+                ),
+                Err(e) => (format!("Failed to load `.hadron/rules.json`: {e}"), None),
+            }
+        }
+        crate::text::RulesSubcommand::Settings => {
+            let epoch = lane.snapshot_epoch();
+            match hadron_lattice::gate_rules::load_project_rules(repo_root) {
+                Ok(file) => ("Opened Settings → Gate Rules.".to_string(), Some((epoch, file))),
+                Err(e) => (format!("Failed to load `.hadron/rules.json`: {e}"), None),
+            }
+        }
+        crate::text::RulesSubcommand::Test { file_path, sample } => {
+            let epoch = lane.snapshot_epoch();
+            let file = match hadron_lattice::gate_rules::load_project_rules(repo_root) {
+                Ok(f) => f,
+                Err(e) => return (format!("Failed to load `.hadron/rules.json`: {e}"), None),
+            };
+            match crate::text::evaluate_live_rule_sample(&file.rules, &file_path, &sample) {
+                Ok(eval) => (
+                    crate::text::format_live_rule_test_markdown(&file_path, &eval),
+                    Some((epoch, file)),
+                ),
+                Err(e) => (format!("Gate rule test failed: {e}"), None),
+            }
+        }
+        mutating_cmd => {
+            // Execute read-modify-write strictly inside `lane.write_lock` so concurrent
+            // `/rules` commands never lose edits and older snapshot saves cannot clobber them.
+            let (post_epoch, (msg, updated)) = lane.mutate_serialized(|| {
+                let mut file = match hadron_lattice::gate_rules::load_project_rules(repo_root) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        return (
+                            format!("Failed to load `.hadron/rules.json`: {e}"),
+                            None,
+                        );
+                    }
+                };
+                match mutating_cmd {
+                    crate::text::RulesSubcommand::Preset { name } => {
+                        let preset_rules =
+                            match hadron_lattice::gate_rules::starter_preset_rules(&name) {
+                                Ok(r) => r,
+                                Err(e) => return (format!("Unknown preset: {e}"), None),
+                            };
+                        let (added, skipped) =
+                            crate::text::merge_preset_rules(&mut file, preset_rules);
+                        if added == 0 {
+                            return (
+                                format!(
+                                    "Preset `{name}` already applied ({skipped} existing rule(s) kept). Total rules: {}.",
+                                    file.rules.len()
+                                ),
+                                Some(file),
+                            );
+                        }
+                        match hadron_lattice::gate_rules::save_project_rules(repo_root, &file) {
+                            Ok(()) => (
+                                format!(
+                                    "Applied `{name}` preset to `.hadron/rules.json`: added {added} rule(s), skipped {skipped} existing. Total: {}.",
+                                    file.rules.len()
+                                ),
+                                Some(file),
+                            ),
+                            Err(e) => (format!("Failed to save `.hadron/rules.json`: {e}"), None),
+                        }
+                    }
+                    crate::text::RulesSubcommand::Add(rule) => {
+                        if file.rules.iter().any(|r| r.id == rule.id) {
+                            return (
+                                format!(
+                                    "Gate rule `{}` already exists. Remove it first with `/rules remove {}`.",
+                                    rule.id, rule.id
+                                ),
+                                None,
+                            );
+                        }
+                        let id = rule.id.clone();
+                        file.rules.push(rule);
+                        match hadron_lattice::gate_rules::save_project_rules(repo_root, &file) {
+                            Ok(()) => (
+                                format!(
+                                    "Added gate rule `{id}` to `.hadron/rules.json` ({} total).",
+                                    file.rules.len()
+                                ),
+                                Some(file),
+                            ),
+                            Err(e) => (format!("Failed to save `.hadron/rules.json`: {e}"), None),
+                        }
+                    }
+                    crate::text::RulesSubcommand::Remove { id } => {
+                        let before = file.rules.len();
+                        file.rules.retain(|r| r.id != id);
+                        if file.rules.len() == before {
+                            return (format!("No gate rule found with ID `{id}`."), None);
+                        }
+                        match hadron_lattice::gate_rules::save_project_rules(repo_root, &file) {
+                            Ok(()) => (
+                                format!(
+                                    "Removed gate rule `{id}` from `.hadron/rules.json` ({} remaining).",
+                                    file.rules.len()
+                                ),
+                                Some(file),
+                            ),
+                            Err(e) => (format!("Failed to save `.hadron/rules.json`: {e}"), None),
+                        }
+                    }
+                    crate::text::RulesSubcommand::Enable { id } => {
+                        let Some(rule) = file.rules.iter_mut().find(|r| r.id == id) else {
+                            return (format!("No gate rule found with ID `{id}`."), None);
+                        };
+                        rule.enabled = true;
+                        match hadron_lattice::gate_rules::save_project_rules(repo_root, &file) {
+                            Ok(()) => (format!("Enabled gate rule `{id}`."), Some(file)),
+                            Err(e) => (format!("Failed to save `.hadron/rules.json`: {e}"), None),
+                        }
+                    }
+                    crate::text::RulesSubcommand::Disable { id } => {
+                        let Some(rule) = file.rules.iter_mut().find(|r| r.id == id) else {
+                            return (format!("No gate rule found with ID `{id}`."), None);
+                        };
+                        rule.enabled = false;
+                        match hadron_lattice::gate_rules::save_project_rules(repo_root, &file) {
+                            Ok(()) => (format!("Disabled gate rule `{id}`."), Some(file)),
+                            Err(e) => (format!("Failed to save `.hadron/rules.json`: {e}"), None),
+                        }
+                    }
+                    crate::text::RulesSubcommand::List
+                    | crate::text::RulesSubcommand::Settings
+                    | crate::text::RulesSubcommand::Test { .. } => unreachable!(),
+                }
+            });
+            (msg, updated.map(|file| (post_epoch, file)))
+        }
+    }
+}
+
+#[cfg(test)]
+fn execute_rules_command(
+    repo_root: &std::path::Path,
+    args: &str,
+) -> (String, Option<hadron_lattice::gate_rules::ProjectRulesFile>) {
+    let (msg, updated) = execute_rules_command_with_lane(repo_root, args, &RULES_SAVE_COORDINATOR);
+    (msg, updated.map(|(_, file)| file))
+}
+
 fn execute_schedule_command(repo_root: &std::path::Path, args: &str) -> String {
     let parts: Vec<&str> = args.split_whitespace().collect();
     let sub = parts.first().copied().unwrap_or("list");
@@ -8531,5 +8918,251 @@ fn collect_drift_diff_for_radar(
         ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClearMode {
+    Full,
+    Soft,
+    KeepContext,
+}
+
+fn parse_clear_mode(args: &str) -> Result<ClearMode, String> {
+    match args.trim() {
+        "" => Ok(ClearMode::Full),
+        "--soft" => Ok(ClearMode::Soft),
+        "--keep-context" => Ok(ClearMode::KeepContext),
+        other => Err(format!(
+            "Unknown `/clear` flag `{other}`. Supported: `/clear`, `/clear --soft`, `/clear --keep-context`."
+        )),
+    }
+}
+
+fn format_nucleus_search_hit(slug: &str, desc: &str, score: f32) -> String {
+    format!("- [{slug}](notes/{slug}.md) — `{desc}` (score: {score:.1})\n")
+}
+
+/// Parse `git log --numstat --pretty=format:HADRON_COMMIT%x09%h%x09%an%x09%s` output
+/// into `(hash, subject, files_changed, author)` tuples.
+fn parse_timelapse_git_log(raw: &str) -> Vec<(String, String, usize, String)> {
+    let mut entries: Vec<(String, String, usize, String)> = Vec::new();
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("HADRON_COMMIT\t") {
+            let mut parts = rest.splitn(3, '\t');
+            let hash = parts.next().unwrap_or("").trim();
+            let author = parts.next().unwrap_or("").trim();
+            let subject = parts.next().unwrap_or("").trim();
+            if !hash.is_empty() {
+                let author_label = if author.is_empty() {
+                    "unknown".to_string()
+                } else {
+                    author.to_string()
+                };
+                entries.push((hash.to_string(), subject.to_string(), 0, author_label));
+            }
+        } else if !line.trim().is_empty() && line.contains('\t') {
+            if let Some(last) = entries.last_mut() {
+                last.2 += 1;
+            }
+        }
+    }
+    entries
+}
+
+#[cfg(test)]
+mod slash_command_audit_tests {
+    use super::*;
+
+    #[test]
+    fn parse_clear_mode_rejects_unknown_flags() {
+        assert_eq!(parse_clear_mode(""), Ok(ClearMode::Full));
+        assert_eq!(parse_clear_mode("  --soft "), Ok(ClearMode::Soft));
+        assert_eq!(parse_clear_mode("--keep-context"), Ok(ClearMode::KeepContext));
+        let err = parse_clear_mode("--help").unwrap_err();
+        assert!(err.contains("Unknown `/clear` flag `--help`"), "err: {err}");
+        assert!(parse_clear_mode("--hard").is_err());
+    }
+
+    #[test]
+    fn format_nucleus_search_hit_includes_note_markdown_link() {
+        let line = format_nucleus_search_hit("my-lesson", "short desc", 5.5);
+        assert_eq!(line, "- [my-lesson](notes/my-lesson.md) — `short desc` (score: 5.5)\n");
+    }
+
+    #[test]
+    fn parse_timelapse_git_log_extracts_real_file_counts_and_authors() {
+        let sample = "\
+HADRON_COMMIT\tabc1234\tAlice\tfix(chamber): align palette
+10\t2\tcrates/hadron-chamber/src/app/render/stats.rs
+4\t1\tcrates/hadron-chamber/src/app/render/git.rs
+
+HADRON_COMMIT\tdef5678\tBob\tchore: empty commit
+";
+        let parsed = parse_timelapse_git_log(sample);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[0],
+            (
+                "abc1234".to_string(),
+                "fix(chamber): align palette".to_string(),
+                2,
+                "Alice".to_string()
+            )
+        );
+        assert_eq!(
+            parsed[1],
+            (
+                "def5678".to_string(),
+                "chore: empty commit".to_string(),
+                0,
+                "Bob".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn skill_command_fast_rejects_paths_and_resolves_cached_corpus_without_disk_io() {
+        assert!(is_fast_rejected_command(""));
+        assert!(is_fast_rejected_command("foo/bar"));
+        assert!(is_fast_rejected_command("crates/hadron-chamber/src/lib.rs"));
+        assert!(is_fast_rejected_command(r"foo\bar"));
+        assert!(!is_fast_rejected_command("brainstorm"));
+
+        let corpus = vec![hadron_gluon::skills::ResolvedSkill {
+            id: "my-cached-skill".to_string(),
+            triggers: vec!["cached trigger phrase".to_string()],
+            body: String::new(),
+            description: None,
+            tools: Vec::new(),
+            min_mode: hadron_lattice::Mode::Ask,
+        }];
+        let cached_ids = vec!["my-cached-skill".to_string()];
+
+        assert_eq!(
+            resolve_skill_command_trigger("foo/bar", &corpus, &cached_ids),
+            None
+        );
+        assert_eq!(
+            resolve_skill_command_trigger("my-cached-skill", &corpus, &cached_ids),
+            Some((
+                "my-cached-skill".to_string(),
+                "cached trigger phrase".to_string()
+            ))
+        );
+        assert_eq!(
+            resolve_skill_command_trigger("brainstorm", &corpus, &cached_ids)
+                .map(|(id, _)| id),
+            Some("brainstorming".to_string())
+        );
+        assert_eq!(
+            resolve_skill_command_trigger("nonexistent", &corpus, &cached_ids),
+            None
+        );
+    }
+
+    #[test]
+    fn execute_rules_command_round_trip_and_fail_closed_corrupt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (list_empty, _) = execute_rules_command(tmp.path(), "list");
+        assert!(list_empty.contains("No custom rules configured"));
+
+        let (preset_msg, preset_file) = execute_rules_command(tmp.path(), "preset typescript");
+        assert!(preset_msg.contains("Applied `typescript` preset"));
+        assert!(preset_file.is_some());
+
+        let (add_msg, _) = execute_rules_command(
+            tmp.path(),
+            "add no-alert --block --glob src/**/*.ts alert\\( -- Do not use alert()",
+        );
+        assert!(add_msg.contains("Added gate rule `no-alert`"));
+
+        // Duplicate ID rejected cleanly.
+        let (dup_msg, dup_file) = execute_rules_command(tmp.path(), "add no-alert alert\\(");
+        assert!(dup_msg.contains("already exists"));
+        assert!(dup_file.is_none());
+
+        // Live test catches blocking rule.
+        let (test_hit, _) = execute_rules_command(tmp.path(), "test src/ui.ts alert('boom')");
+        assert!(test_hit.contains("[BLOCK]"));
+        assert!(test_hit.contains("no-alert"));
+
+        // Disable rule -> live test passes.
+        let (dis_msg, _) = execute_rules_command(tmp.path(), "disable no-alert");
+        assert!(dis_msg.contains("Disabled gate rule `no-alert`"));
+        let (test_pass, _) = execute_rules_command(tmp.path(), "test src/ui.ts alert('boom')");
+        assert!(test_pass.contains("PASS"));
+
+        // Re-enable and remove.
+        let (en_msg, _) = execute_rules_command(tmp.path(), "enable no-alert");
+        assert!(en_msg.contains("Enabled gate rule `no-alert`"));
+        let (rm_msg, _) = execute_rules_command(tmp.path(), "remove no-alert");
+        assert!(rm_msg.contains("Removed gate rule `no-alert`"));
+
+        // Corrupt rules.json fails closed.
+        let rules_path = hadron_lattice::gate_rules::rules_file_path(tmp.path());
+        std::fs::write(&rules_path, "{ not valid json").unwrap();
+        let (err_msg, err_file) = execute_rules_command(tmp.path(), "list");
+        assert!(err_msg.contains("Failed to load `.hadron/rules.json`"));
+        assert!(err_file.is_none());
+    }
+
+    #[test]
+    fn save_lane_blocks_stale_scans_mid_save_and_serializes_concurrent_rules_commands() {
+        let lane = SaveLane::new();
+
+        // Scan started before an optimistic save must be rejected both during and after save.
+        let scan_before = lane.snapshot_epoch();
+        let (gen1, guard1) = lane.begin_optimistic_save();
+        assert!(!lane.should_apply_snapshot(scan_before));
+        let scan_during = lane.snapshot_epoch();
+        assert!(!lane.should_apply_snapshot(scan_during));
+        drop(guard1);
+        assert!(!lane.should_apply_snapshot(scan_before));
+        assert!(!lane.should_apply_snapshot(scan_during));
+        let scan_after = lane.snapshot_epoch();
+        assert!(lane.should_apply_snapshot(scan_after));
+
+        // Concurrent `/rules` commands serialize under write_lock and preserve every edit,
+        // while superseding an older queued snapshot generation (`gen1`).
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::sync::Arc::new(tmp.path().to_path_buf());
+        let shared_lane = std::sync::Arc::new(SaveLane::new());
+        let stale_gen = shared_lane.next_generation();
+
+        let mut handles = Vec::new();
+        for idx in 0..4 {
+            let root_cl = std::sync::Arc::clone(&root);
+            let lane_cl = std::sync::Arc::clone(&shared_lane);
+            handles.push(std::thread::spawn(move || {
+                execute_rules_command_with_lane(
+                    &root_cl,
+                    &format!("add rule-{idx} pattern_{idx}"),
+                    &lane_cl,
+                )
+            }));
+        }
+        for h in handles {
+            let (msg, updated) = h.join().unwrap();
+            assert!(msg.contains("Added gate rule"), "unexpected msg: {msg}");
+            assert!(updated.is_some());
+        }
+
+        // The older snapshot save (`stale_gen`) is skipped cleanly rather than clobbering disk.
+        let wrote_stale = shared_lane
+            .save_if_latest(stale_gen, || Ok(()))
+            .unwrap();
+        assert!(!wrote_stale);
+        assert!(gen1 > 0);
+
+        let final_rules = hadron_lattice::gate_rules::load_project_rules(&root).unwrap();
+        assert_eq!(final_rules.rules.len(), 4);
+        for idx in 0..4 {
+            assert!(
+                final_rules.rules.iter().any(|r| r.id == format!("rule-{idx}")),
+                "missing rule-{idx} in {:?}",
+                final_rules.rules
+            );
+        }
+    }
 }
 

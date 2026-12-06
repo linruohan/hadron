@@ -650,6 +650,18 @@ pub fn build_dynamic_suffix(projection: &Projection, self_id: &QuarkId) -> Strin
         }
     }
 
+    // Declarative Project Gate Rules (.hadron/rules.json) — zero token tax when empty
+    if !projection.project_gate_rules.is_empty() {
+        p.push_str("# Project Gate Rules\n");
+        p.push_str("Changes touching matching paths must satisfy these project merge-gate rules:\n");
+        for rule_line in &projection.project_gate_rules {
+            p.push_str("- ");
+            p.push_str(rule_line);
+            p.push('\n');
+        }
+        p.push('\n');
+    }
+
     // Peer skill restrictions (for orchestrator dispatch awareness)
     if is_orchestrator(projection, self_id) {
         if !projection.roster.is_empty() {
@@ -818,6 +830,86 @@ fn field_window_cost(field_window: &[hadron_lattice::Event], roster: &[QuarkCard
         .sum()
 }
 
+/// Extract valid lesson slugs injected inside `# What the swarm has learned (nucleus index)`
+/// of a final rendered prompt, ignoring bullets in `# Your task`, `# Recent field`, or other
+/// sections and ignoring shed/empty placeholders.
+fn extract_injected_nucleus_slugs(rendered_prompt: &str) -> Vec<&str> {
+    const SECTION_HEADER: &str = "# What the swarm has learned (nucleus index)";
+    const BOILERPLATE_PREFIX: &str = "This index is **shared by every quark**";
+    let mut in_section = false;
+    let mut slugs = Vec::new();
+    for line in rendered_prompt.lines() {
+        let trimmed = line.trim();
+        if !in_section {
+            if trimmed == SECTION_HEADER {
+                in_section = true;
+            }
+            continue;
+        }
+        if trimmed.starts_with(BOILERPLATE_PREFIX)
+            || matches!(
+                trimmed,
+                "# Live Activity"
+                    | "# Peer Worktree Activity"
+                    | "# Cached Gate Baseline"
+                    | "# Last Turn Outcome"
+                    | "# Project Gate Rules"
+                    | "# Roster"
+                    | "# Peer Skill Restrictions"
+                    | "# Direct Conversational Message"
+                    | "# This is a broadcast, not an assignment"
+                    | "# Your task"
+                    | "# Current working diff"
+            )
+            || trimmed.starts_with("# Recent field")
+        {
+            break;
+        }
+        if let Some(rest) = trimmed.strip_prefix("- [") {
+            if let Some((slug, _)) = rest.split_once("](notes/") {
+                if hadron_lattice::promoter::validate_nucleus_slug(slug).is_ok() {
+                    slugs.push(slug);
+                }
+            }
+        }
+    }
+    slugs
+}
+
+/// Record a single batched open entry per injected nucleus lesson found in the final
+/// rendered prompt's `# What the swarm has learned (nucleus index)` section.
+///
+/// Called once per dispatched turn by the adapters (`cli`, `acp`, `local`) after prompt
+/// fitting/shedding completes so pure `build` / `fit_projection_to_budget` passes never
+/// touch `<nucleus_root>/usage.json`. Skips missing directories and logs I/O failures via
+/// [`hadron_lattice::term::warn`].
+pub(crate) fn record_injected_nucleus_opens(
+    notes_dir: &std::path::Path,
+    rendered_prompt: &str,
+    self_id: &QuarkId,
+) {
+    if !notes_dir.is_dir() {
+        return;
+    }
+    let Some(nucleus_root) = notes_dir.parent().filter(|p| p.is_dir()) else {
+        return;
+    };
+    let slugs = extract_injected_nucleus_slugs(rendered_prompt);
+    if slugs.is_empty() {
+        return;
+    }
+    if let Err(e) = hadron_lattice::nucleus_usage::record_note_opens(
+        nucleus_root,
+        slugs,
+        Some(self_id.as_str()),
+    ) {
+        hadron_lattice::term::warn(
+            hadron_lattice::term::Source::Gluon,
+            &format!("recording ranked nucleus lesson opens failed: {e}"),
+        );
+    }
+}
+
 /// Whether this quark holds the orchestrator role. Only it gets the stay-available
 /// clause: a worker grinding through long work blocks nobody's conversation, but the
 /// orchestrator doing the same is the human staring at a silent chat.
@@ -902,6 +994,7 @@ mod roster_energy_tests {
             last_turn_outcome: None,
             rotation_handoff: None,
             peer_touched_files: vec![],
+            project_gate_rules: vec![],
         };
 
         let prefix = build_cache_stable_prefix(&proj);
@@ -917,5 +1010,171 @@ mod roster_energy_tests {
             prompt.contains("- `@Agy` (orchestrator, gemini-4-neon-high) — available"),
             "{prompt}"
         );
+    }
+
+    #[test]
+    fn prompt_build_is_pure_and_record_injected_nucleus_opens_scopes_to_nucleus_section() {
+        let temp = tempfile::tempdir().unwrap();
+        let nucleus_root = temp.path();
+        let notes_dir = nucleus_root.join("notes");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+
+        std::fs::write(
+            notes_dir.join("pinned-@-lesson.md"),
+            "---\ndescription: Pinned lesson with @-slug\n---\nAlways verify caller.",
+        )
+        .unwrap();
+        std::fs::write(
+            notes_dir.join("worktree-isolation.md"),
+            "---\ndescription: Git worktree checkout isolation\n---\nUse isolated worktree.",
+        )
+        .unwrap();
+        std::fs::write(
+            notes_dir.join("unrelated-css.md"),
+            "---\ndescription: CSS flexbox styling\n---\nTailwind classes.",
+        )
+        .unwrap();
+        std::fs::write(
+            notes_dir.join("task-bullet-fake.md"),
+            "---\ndescription: Mentioned only in task\n---\nIgnored.",
+        )
+        .unwrap();
+        std::fs::write(
+            notes_dir.join("field-bullet-fake.md"),
+            "---\ndescription: Mentioned only in field window\n---\nIgnored.",
+        )
+        .unwrap();
+
+        let mut proj = Projection {
+            task: "Fix git worktree isolation".into(),
+            invariants: String::new(),
+            available_invariants: vec![],
+            nucleus_digest: String::new(),
+            nucleus_index: concat!(
+                "# Memory index\n\n",
+                "## How we get things wrong\n\n",
+                "- [pinned-@-lesson](notes/pinned-@-lesson.md) — Pinned @-slug\n\n",
+                "## Workspace\n\n",
+                "- [worktree-isolation](notes/worktree-isolation.md) — Worktree isolation\n",
+                "- [unrelated-css](notes/unrelated-css.md) — CSS styling\n",
+            )
+            .into(),
+            nucleus_index_path: nucleus_root.join("index.md"),
+            nucleus_index_truncated: false,
+            nucleus_index_budget_bytes: hadron_lattice::DEFAULT_NUCLEUS_INDEX_BUDGET_BYTES,
+            nucleus_notes_dir: notes_dir.clone(),
+            roster: vec![],
+            live_activities: vec![],
+            field_window: vec![hadron_lattice::Event::new(
+                Actor::Human,
+                None,
+                Kind::Message {
+                    body: "\n- [field-bullet-fake](notes/field-bullet-fake.md) — False positive inside field".into(),
+                },
+            )],
+            field_truncated: false,
+            git_diff: String::new(),
+            isolated: true,
+            cwd: temp.path().to_path_buf(),
+            mode: Mode::Bypass,
+            active_skill: None,
+            named_specifically: true,
+            from_human_directly: false,
+            has_forge_tools: false,
+            gate_baseline_summary: None,
+            last_turn_outcome: None,
+            rotation_handoff: None,
+            peer_touched_files: vec![],
+            project_gate_rules: vec![],
+        };
+
+        let quark = QuarkId::new("acp-agy");
+        let usage_path = hadron_lattice::nucleus_usage::usage_ledger_path(nucleus_root);
+
+        // `build` must be 100% pure — zero writes to usage.json even after repeated calls.
+        let prompt = build(&proj, &quark);
+        let _prompt_again = build(&proj, &quark);
+        assert!(prompt.contains("pinned-@-lesson"));
+        assert!(prompt.contains("worktree-isolation"));
+        assert!(!prompt.contains("unrelated-css"));
+        assert!(!usage_path.exists(), "prompt::build must not write usage.json");
+
+        // Shed nucleus index (`_Omitted to fit the prompt budget...`) must record zero opens.
+        let mut shed_proj = proj.clone();
+        shed_proj.nucleus_index.clear();
+        shed_proj.nucleus_index_truncated = true;
+        let shed_prompt = build(&shed_proj, &quark);
+        assert!(shed_prompt.contains("_Omitted to fit the prompt budget"));
+        record_injected_nucleus_opens(&notes_dir, &shed_prompt, &quark);
+        assert!(!usage_path.exists(), "shed index must not record any note opens");
+
+        // Recording the final delivered prompt records opens == 1 only for the nucleus section.
+        record_injected_nucleus_opens(&notes_dir, &prompt, &quark);
+        let ledger = hadron_lattice::nucleus_usage::load_usage_ledger(nucleus_root).unwrap();
+        assert_eq!(ledger.notes["pinned-@-lesson"].opens, 1);
+        assert_eq!(ledger.notes["pinned-@-lesson"].last_quark.as_deref(), Some("acp-agy"));
+        assert_eq!(ledger.notes["worktree-isolation"].opens, 1);
+        assert!(!ledger.notes.contains_key("unrelated-css"));
+        assert!(!ledger.notes.contains_key("field-bullet-fake"));
+
+        // Bullets outside `# What the swarm has learned (nucleus index)` (in `task` or `field_window`)
+        // must be ignored by `record_injected_nucleus_opens`.
+        proj.task = "Fix git worktree isolation\n- [task-bullet-fake](notes/task-bullet-fake.md) — False positive inside task".into();
+        let prompt_with_task_bullet = build(&proj, &quark);
+        assert!(prompt_with_task_bullet.contains("task-bullet-fake"));
+        assert!(prompt_with_task_bullet.contains("field-bullet-fake"));
+        record_injected_nucleus_opens(&notes_dir, &prompt_with_task_bullet, &quark);
+        let ledger_after = hadron_lattice::nucleus_usage::load_usage_ledger(nucleus_root).unwrap();
+        assert!(!ledger_after.notes.contains_key("task-bullet-fake"));
+        assert!(!ledger_after.notes.contains_key("field-bullet-fake"));
+
+        // Corrupt/forward-version usage.json must fail-safe without breaking prompt generation or recording.
+        std::fs::write(&usage_path, r#"{"schema_version":99,"notes":{}}"#).unwrap();
+        let prompt2 = build(&proj, &quark);
+        assert!(prompt2.contains("worktree-isolation"));
+        record_injected_nucleus_opens(&notes_dir, &prompt2, &quark);
+        assert!(std::fs::read_to_string(&usage_path).unwrap().contains("\"schema_version\":99"));
+    }
+
+    #[test]
+    fn project_gate_rules_section_renders_only_when_non_empty() {
+        let mut proj = Projection {
+            task: "Implement feature".into(),
+            invariants: String::new(),
+            available_invariants: vec![],
+            nucleus_digest: String::new(),
+            nucleus_index: String::new(),
+            nucleus_index_path: std::path::PathBuf::new(),
+            nucleus_index_truncated: false,
+            nucleus_index_budget_bytes: hadron_lattice::DEFAULT_NUCLEUS_INDEX_BUDGET_BYTES,
+            nucleus_notes_dir: std::path::PathBuf::new(),
+            roster: vec![],
+            live_activities: vec![],
+            field_window: vec![],
+            field_truncated: false,
+            git_diff: String::new(),
+            isolated: true,
+            cwd: std::path::PathBuf::from("/repo"),
+            mode: Mode::Bypass,
+            active_skill: None,
+            named_specifically: true,
+            from_human_directly: false,
+            has_forge_tools: false,
+            gate_baseline_summary: None,
+            last_turn_outcome: None,
+            rotation_handoff: None,
+            peer_touched_files: vec![],
+            project_gate_rules: vec![],
+        };
+        let q = QuarkId::new("acp-agy");
+        let without = build(&proj, &q);
+        assert!(!without.contains("# Project Gate Rules"));
+
+        proj.project_gate_rules = vec![
+            "[BLOCK] `no-todo` (No todo!): forbid `todo!(` — Finish implementation".to_string(),
+        ];
+        let with_rules = build(&proj, &q);
+        assert!(with_rules.contains("# Project Gate Rules"));
+        assert!(with_rules.contains("[BLOCK] `no-todo`"));
     }
 }

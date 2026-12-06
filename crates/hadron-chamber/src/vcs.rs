@@ -33,19 +33,49 @@ pub enum DiffLine {
     Removed(String),
 }
 
+const GIT_QUERY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn run_git_cmd_bounded(
+    mut cmd: std::process::Command,
+    label: &str,
+) -> Option<hadron_forge::exec::BoundedOutput> {
+    cmd.stdin(std::process::Stdio::null());
+    let out = hadron_forge::exec::run_bounded(cmd, GIT_QUERY_DEADLINE, label).ok()?;
+    if out.timed_out {
+        return None;
+    }
+    Some(out)
+}
+
+fn run_git_raw_stdout_bounded(repo_root: &Path, args: &[&str]) -> Option<String> {
+    let mut cmd = hadron_lattice::wsl::git_command(repo_root);
+    cmd.args(args);
+    let label = format!("git {}", args.first().copied().unwrap_or(""));
+    let out = run_git_cmd_bounded(cmd, &label)?;
+    if !out.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn run_git_stdout_bounded(repo_root: &Path, args: &[&str]) -> Option<String> {
+    run_git_raw_stdout_bounded(repo_root, args)
+        .map(|raw| hadron_lattice::wsl::strip_wsl_noise(&raw))
+}
+
+fn run_git_ok_bounded(repo_root: &Path, args: &[&str]) -> bool {
+    let mut cmd = hadron_lattice::wsl::git_command(repo_root);
+    cmd.args(args);
+    let label = format!("git {}", args.first().copied().unwrap_or(""));
+    run_git_cmd_bounded(cmd, &label).is_some_and(|o| o.success())
+}
+
 /// `git diff HEAD` for the working tree — what the Changes rail shows.
 ///
 /// A repository with no commits yet has no HEAD to diff against, so it has no changes
 /// to show rather than an error to report.
 pub fn working_diff(repo_root: &Path) -> Option<Vec<FileDiff>> {
-    let out = hadron_lattice::wsl::git_command(repo_root)
-        .args(["diff", "HEAD"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&out.stdout);
+    let raw = run_git_raw_stdout_bounded(repo_root, &["diff", "HEAD"])?;
     Some(parse_diff(&raw))
 }
 
@@ -68,14 +98,8 @@ pub fn branch_diff(repo_root: &Path, base: &str, branch: &str) -> Option<Vec<Fil
             }
         }
     }
-    let out = hadron_lattice::wsl::git_command(repo_root)
-        .args(["diff", &format!("{base}...{branch}")])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&out.stdout);
+    let range = format!("{base}...{branch}");
+    let raw = run_git_raw_stdout_bounded(repo_root, &["diff", &range])?;
     Some(parse_diff(&raw))
 }
 
@@ -85,57 +109,36 @@ pub fn worktree_diff(repo_root: &Path, wt_path: &str, base: &str) -> Option<Vec<
     if !hadron_gatekeeper::is_safe_git_ref(base) {
         return None;
     }
-    let mb_out = hadron_lattice::wsl::git_command(repo_root)
-        .args(["-C", wt_path, "merge-base", base, "HEAD"])
-        .output()
-        .ok()?;
-    let merge_base = if mb_out.status.success() {
-        let mb = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&mb_out.stdout))
-            .trim()
-            .to_string();
+    let mb_raw = run_git_stdout_bounded(repo_root, &["-C", wt_path, "merge-base", base, "HEAD"])?;
+    let merge_base = {
+        let mb = mb_raw.trim().to_string();
         if mb.is_empty() || !hadron_gatekeeper::is_safe_git_ref(&mb) {
             base.to_string()
         } else {
             mb
         }
-    } else {
-        base.to_string()
     };
 
-    let diff_out = hadron_lattice::wsl::git_command(repo_root)
-        .args(["-C", wt_path, "diff", &merge_base])
-        .output()
-        .ok()?;
-    if !diff_out.status.success() {
-        return None;
-    }
-    let mut diffs = parse_diff(&String::from_utf8_lossy(&diff_out.stdout));
+    let diff_raw = run_git_raw_stdout_bounded(repo_root, &["-C", wt_path, "diff", &merge_base])?;
+    let mut diffs = parse_diff(&diff_raw);
 
-    if let Ok(untracked_out) = hadron_lattice::wsl::git_command(repo_root)
-        .args(["-C", wt_path, "ls-files", "--others", "--exclude-standard"])
-        .output()
+    if let Some(untracked_raw) =
+        run_git_stdout_bounded(repo_root, &["-C", wt_path, "ls-files", "--others", "--exclude-standard"])
     {
-        if untracked_out.status.success() {
-            let untracked_raw = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(
-                &untracked_out.stdout,
-            ));
-            for rel in untracked_raw.lines().map(str::trim).filter(|s| !s.is_empty()) {
-                if rel == ".hadron" || rel.starts_with(".hadron/") || rel.starts_with(".hadron\\")
-                {
-                    continue;
-                }
-                if diffs.iter().any(|d| d.path == rel) {
-                    continue;
-                }
-                if let Ok(no_idx) = hadron_lattice::wsl::git_command(repo_root)
-                    .args(["-C", wt_path, "diff", "--no-index", "--", "/dev/null", rel])
-                    .output()
-                {
-                    if matches!(no_idx.status.code(), Some(0) | Some(1)) {
-                        for mut fd in parse_diff(&String::from_utf8_lossy(&no_idx.stdout)) {
-                            fd.path = rel.to_string();
-                            diffs.push(fd);
-                        }
+        for rel in untracked_raw.lines().map(str::trim).filter(|s| !s.is_empty()) {
+            if rel == ".hadron" || rel.starts_with(".hadron/") || rel.starts_with(".hadron\\") {
+                continue;
+            }
+            if diffs.iter().any(|d| d.path == rel) {
+                continue;
+            }
+            let mut no_idx_cmd = hadron_lattice::wsl::git_command(repo_root);
+            no_idx_cmd.args(["-C", wt_path, "diff", "--no-index", "--", "/dev/null", rel]);
+            if let Some(no_idx) = run_git_cmd_bounded(no_idx_cmd, "git diff --no-index") {
+                if matches!(no_idx.code, Some(0) | Some(1)) {
+                    for mut fd in parse_diff(&String::from_utf8_lossy(&no_idx.stdout)) {
+                        fd.path = rel.to_string();
+                        diffs.push(fd);
                     }
                 }
             }
@@ -151,14 +154,7 @@ pub fn commits_ahead(wt_path: &Path, base: &str) -> Option<usize> {
         return None;
     }
     let range = format!("{base}..HEAD");
-    let out = hadron_lattice::wsl::git_command(wt_path)
-        .args(["rev-list", "--count", &range])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&out.stdout))
+    run_git_stdout_bounded(wt_path, &["rev-list", "--count", &range])?
         .trim()
         .parse()
         .ok()
@@ -169,14 +165,8 @@ pub fn commit_diff(repo_root: &Path, commit: &str) -> Option<Vec<FileDiff>> {
     if !hadron_gatekeeper::is_safe_git_ref(commit) {
         return None;
     }
-    let out = hadron_lattice::wsl::git_command(repo_root)
-        .args(["show", "--patch", commit])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(parse_diff(&String::from_utf8_lossy(&out.stdout)))
+    let raw = run_git_raw_stdout_bounded(repo_root, &["show", "--patch", commit])?;
+    Some(parse_diff(&raw))
 }
 
 type MergeCacheKey = (std::path::PathBuf, String, String);
@@ -240,11 +230,10 @@ fn is_single_commit_merged(repo_root: &Path, clean_commit: &str, target_branch: 
         }
     }
 
-    let out = hadron_lattice::wsl::git_command(repo_root)
-        .args(["merge-base", "--is-ancestor", clean_commit, target_branch])
-        .output()
-        .ok();
-    let merged = out.map(|o| o.status.success()).unwrap_or(false);
+    let merged = run_git_ok_bounded(
+        repo_root,
+        &["merge-base", "--is-ancestor", clean_commit, target_branch],
+    );
     if let Ok(mut guard) = cache.lock() {
         guard.insert(key, (merged, now));
     }
@@ -256,14 +245,8 @@ pub fn commit_message(repo_root: &Path, commit: &str) -> Option<String> {
     if !hadron_gatekeeper::is_safe_git_ref(commit) {
         return None;
     }
-    let out = hadron_lattice::wsl::git_command(repo_root)
-        .args(["show", "-s", "--format=%B", commit])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    run_git_raw_stdout_bounded(repo_root, &["show", "-s", "--format=%B", commit])
+        .map(|s| s.trim_end().to_string())
 }
 
 /// Read a file's content at a specific git ref (`git show <ref>:<path>`).
@@ -276,14 +259,7 @@ pub fn show_file_at_ref(repo_root: &Path, git_ref: &str, file_path: &str) -> Opt
         return None;
     }
     let spec = format!("{git_ref}:{file_path}");
-    let out = hadron_lattice::wsl::git_command(repo_root)
-        .args(["show", &spec])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    run_git_raw_stdout_bounded(repo_root, &["show", &spec])
 }
 
 pub fn parse_diff(raw: &str) -> Vec<FileDiff> {
@@ -510,6 +486,9 @@ pub fn branch_fingerprint(repo_root: &Path) -> String {
 
 /// Every local branch, with `merged` set against `target` (e.g. `"main"`).
 pub fn list_branches(repo_root: &Path, target: &str) -> Vec<BranchInfo> {
+    if !hadron_gatekeeper::is_safe_git_ref(target) {
+        return Vec::new();
+    }
     let current = run_git(
         repo_root,
         &["rev-parse", "--abbrev-ref", "HEAD"],
@@ -561,6 +540,9 @@ pub fn parse_remote_branches(
 
 /// Every remote-tracking branch (`refs/remotes/*`), with `merged` set against `target` (e.g. `"main"`).
 pub fn list_remote_branches(repo_root: &Path, target: &str) -> Vec<BranchInfo> {
+    if !hadron_gatekeeper::is_safe_git_ref(target) {
+        return Vec::new();
+    }
     let refs = run_git(
         repo_root,
         &[
@@ -578,22 +560,70 @@ pub fn list_remote_branches(repo_root: &Path, target: &str) -> Vec<BranchInfo> {
     parse_remote_branches(&refs, &merged)
 }
 
-/// Fetch and prune remote-tracking branches (`git fetch --all --prune`).
-pub fn fetch_remotes(repo_root: &Path) -> Result<String, String> {
-    let out = hadron_lattice::wsl::git_command(repo_root)
-        .args(["fetch", "--all", "--prune"])
-        .output()
-        .map_err(|e| format!("Failed to invoke git fetch: {e}"))?;
-    if !out.status.success() {
-        let stderr = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&out.stderr))
+const FETCH_REMOTES_DEADLINE: std::time::Duration = std::time::Duration::from_secs(45);
+const GH_COMMAND_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn interpret_bounded_vcs_output(
+    out: &hadron_forge::exec::BoundedOutput,
+    default_fail_msg: &str,
+) -> Result<String, String> {
+    if out.timed_out || !out.success() {
+        let stderr = hadron_lattice::wsl::strip_wsl_noise(&out.stderr_lossy())
             .trim()
             .to_string();
         return Err(if stderr.is_empty() {
-            "git fetch --all --prune exited with non-zero status".to_string()
+            default_fail_msg.to_string()
         } else {
             stderr
         });
     }
+    Ok(hadron_lattice::wsl::strip_wsl_noise(
+        &String::from_utf8_lossy(&out.stdout),
+    ))
+}
+
+fn run_vcs_bounded(
+    mut cmd: std::process::Command,
+    deadline: std::time::Duration,
+    label: &str,
+    invoke_err_prefix: &str,
+    default_fail_msg: &str,
+) -> Result<String, String> {
+    cmd.stdin(std::process::Stdio::null());
+    let out = hadron_forge::exec::run_bounded(cmd, deadline, label)
+        .map_err(|e| format!("{invoke_err_prefix}: {e}"))?;
+    interpret_bounded_vcs_output(&out, default_fail_msg)
+}
+
+fn run_gh_bounded(
+    repo_root: &Path,
+    args: &[&str],
+    label: &str,
+    default_fail_msg: &str,
+) -> Result<String, String> {
+    let mut cmd = hadron_lattice::wsl::wsl_aware_command(repo_root, "gh");
+    cmd.env("GH_PROMPT_DISABLED", "1").args(args);
+    run_vcs_bounded(
+        cmd,
+        GH_COMMAND_DEADLINE,
+        label,
+        "GitHub CLI (`gh`) execution failed",
+        default_fail_msg,
+    )
+}
+
+/// Fetch and prune remote-tracking branches (`git fetch --all --prune`).
+pub fn fetch_remotes(repo_root: &Path) -> Result<String, String> {
+    let mut cmd = hadron_lattice::wsl::git_command(repo_root);
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .args(["fetch", "--all", "--prune"]);
+    run_vcs_bounded(
+        cmd,
+        FETCH_REMOTES_DEADLINE,
+        "git fetch --all --prune",
+        "Failed to invoke git fetch",
+        "git fetch --all --prune exited with non-zero status",
+    )?;
     Ok("Fetched and pruned remote-tracking branches.".to_string())
 }
 
@@ -710,10 +740,7 @@ pub fn abandon_branch(repo_root: &Path, wt_path: &Path, branch: &str, force: boo
     let tag = archive_tag_name(branch);
     let existing = run_git(repo_root, &["rev-parse", "--verify", "-q", &tag]).trim().to_string();
     if existing.is_empty() {
-        let ok = hadron_lattice::wsl::git_command(repo_root)
-            .args(["tag", &tag, &sha])
-            .output()
-            .is_ok_and(|o| o.status.success());
+        let ok = run_git_ok_bounded(repo_root, &["tag", &tag, &sha]);
         if !ok {
             return format!("`{branch}` — could not create archive tag `{tag}`; nothing deleted.");
         }
@@ -724,20 +751,14 @@ pub fn abandon_branch(repo_root: &Path, wt_path: &Path, branch: &str, force: boo
         );
     }
 
-    let detached = hadron_lattice::wsl::git_command(wt_path)
-        .args(["checkout", "--detach", "-q"])
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let detached = run_git_ok_bounded(wt_path, &["checkout", "--detach", "-q"]);
     if !detached {
         return format!(
             "`{branch}` — tagged `{tag}` ({sha}), but could not detach its worktree; branch left in place."
         );
     }
 
-    let deleted_d = hadron_lattice::wsl::git_command(repo_root)
-        .args(["branch", "-d", branch])
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let deleted_d = run_git_ok_bounded(repo_root, &["branch", "-d", branch]);
     if deleted_d {
         return format!("`{branch}` abandoned — tagged `{tag}` ({sha}), then deleted (`-d`, already merged).");
     }
@@ -751,10 +772,7 @@ pub fn abandon_branch(repo_root: &Path, wt_path: &Path, branch: &str, force: boo
         );
     }
 
-    let deleted_big_d = hadron_lattice::wsl::git_command(repo_root)
-        .args(["branch", "-D", branch])
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let deleted_big_d = run_git_ok_bounded(repo_root, &["branch", "-D", branch]);
     if deleted_big_d {
         format!(
             "`{branch}` force-abandoned — tagged `{tag}` ({sha}), then deleted (`-D`, confirmed). \
@@ -777,10 +795,7 @@ pub fn abandon_branch(repo_root: &Path, wt_path: &Path, branch: &str, force: boo
 /// Returns a trailing note ONLY on failure (empty string on success), so callers
 /// can append it to their message without adding noise to the common case.
 fn reattach(wt_path: &Path, branch: &str) -> String {
-    let ok = hadron_lattice::wsl::git_command(wt_path)
-        .args(["checkout", branch, "-q"])
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let ok = run_git_ok_bounded(wt_path, &["checkout", branch, "-q"]);
     if ok {
         String::new()
     } else {
@@ -804,19 +819,15 @@ fn reattach(wt_path: &Path, branch: &str) -> String {
 /// limit here would silently hide history again; cap what is *rendered*, never what
 /// is walked.
 pub fn commit_graph(repo_root: &Path) -> Option<String> {
-    let out = hadron_lattice::wsl::git_command(repo_root)
-        .args([
+    run_git_stdout_bounded(
+        repo_root,
+        &[
             "log",
             "--graph",
             "--all",
             "--pretty=format:%h|%H|%p|%an|%ar|%D|%s",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&out.stdout)))
+        ],
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -974,101 +985,333 @@ pub fn parse_graph(raw: &str) -> Vec<GraphRow> {
 /// callers treat "nothing" the same as "git couldn't answer", never an error to
 /// surface, matching [`get_git_statuses`]'s existing best-effort convention).
 fn run_git(repo_root: &Path, args: &[&str]) -> String {
-    hadron_lattice::wsl::git_command(repo_root)
-        .args(args)
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&out.stdout)))
-        .unwrap_or_default()
+    run_git_stdout_bounded(repo_root, args).unwrap_or_default()
 }
 
 pub fn get_git_statuses(repo_root: &Path) -> std::collections::HashMap<String, GitStatus> {
     let mut statuses = std::collections::HashMap::new();
-    let out = hadron_lattice::wsl::git_command(repo_root)
-        .args(["status", "--porcelain"])
-        .output();
-    if let Ok(output) = out {
-        if output.status.success() {
-            let cleaned = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&output.stdout));
-            for line in cleaned.lines() {
-                if line.len() < 4 {
-                    continue;
-                }
-                let code = &line[0..2];
-                let path_part = &line[3..];
-                let path = if code.starts_with('R') {
-                    if let Some(pos) = path_part.find(" -> ") {
-                        &path_part[pos + 4..]
-                    } else {
-                        path_part
-                    }
+    if let Some(cleaned) = run_git_stdout_bounded(repo_root, &["status", "--porcelain"]) {
+        for line in cleaned.lines() {
+            if line.len() < 4 {
+                continue;
+            }
+            let code = &line[0..2];
+            let path_part = &line[3..];
+            let path = if code.starts_with('R') {
+                if let Some(pos) = path_part.find(" -> ") {
+                    &path_part[pos + 4..]
                 } else {
                     path_part
-                };
-                let path = path.trim_matches('"').to_string();
+                }
+            } else {
+                path_part
+            };
+            let path = path.trim_matches('"').to_string();
 
-                let status = if code.contains('D') {
-                    GitStatus::Deleted
-                } else if code.contains('A') || code.contains('?') {
-                    GitStatus::Added
-                } else if code.contains('M') || code.contains('R') || code.contains('T') {
-                    GitStatus::Modified
-                } else {
-                    continue;
-                };
-                statuses.insert(path, status);
-            }
+            let status = if code.contains('D') {
+                GitStatus::Deleted
+            } else if code.contains('A') || code.contains('?') {
+                GitStatus::Added
+            } else if code.contains('M') || code.contains('R') || code.contains('T') {
+                GitStatus::Modified
+            } else {
+                continue;
+            };
+            statuses.insert(path, status);
         }
     }
     statuses
 }
 
-/// Preview or perform safe cleanup of merged quark branches.
-pub fn prune_merged_worktrees_and_branches(repo_root: &Path, confirm: bool) -> String {
+/// Operational mode for `/prune`, enforcing the `-d`-by-default branch deletion invariant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PruneMode {
+    /// Read-only preview of merged, patch-equivalent, active, and unmerged `quark/*` branches.
+    Preview,
+    /// Prune stale worktree admin metadata and archive-tag + `git branch -d` merged `quark/*` branches only.
+    ConfirmMergedOnly,
+    /// Additionally archive-tag (`archive/<slug>`) and `git branch -D` `git cherry`-proven
+    /// patch-equivalent `quark/*` branches (zero unique `+` commits not on the default branch).
+    ConfirmPatchEquivalent,
+}
+
+/// Parse `/prune` command arguments into a typed [`PruneMode`].
+pub fn parse_prune_args(args: &str) -> Result<PruneMode, String> {
+    let tokens: Vec<String> = args
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    match tokens.as_slice() {
+        [] => Ok(PruneMode::Preview),
+        [a] if a == "confirm" => Ok(PruneMode::ConfirmMergedOnly),
+        [a, b]
+            if (a == "confirm" && b == "--patch-equivalent")
+                || (a == "--patch-equivalent" && b == "confirm") =>
+        {
+            Ok(PruneMode::ConfirmPatchEquivalent)
+        }
+        _ => Err(
+            "Unknown `/prune` arguments. Usage: `/prune` (preview), `/prune confirm` (delete merged branches with `git branch -d` + `git worktree prune`), or `/prune confirm --patch-equivalent` (also archive-tag and remove `git cherry`-verified already-landed branches)."
+                .to_string(),
+        ),
+    }
+}
+
+/// Counts commits on `branch` whose patch-id is not yet on `base` via `git cherry <base> <branch>`.
+/// Returns `Some(0)` when every commit on `branch` is already patch-equivalent on `base`,
+/// `Some(n)` when `n` unique commits remain, or `None` if `git cherry` fails (fail closed).
+fn count_unpicked_cherry_commits(repo_root: &Path, base: &str, branch: &str) -> Option<usize> {
+    if !hadron_gatekeeper::is_safe_git_ref(base) || !hadron_gatekeeper::is_safe_git_ref(branch) {
+        return None;
+    }
+    let cleaned = run_git_stdout_bounded(repo_root, &["cherry", base, branch])?;
+    let unpicked = cleaned
+        .lines()
+        .filter(|line| line.trim_start().starts_with('+'))
+        .count();
+    Some(unpicked)
+}
+
+/// Preview or perform safe cleanup of merged and `git cherry`-proven patch-equivalent quark branches.
+///
+/// Strictly upholds the `Branch Deletion Uses -d` invariant:
+/// - Active branches checked out in live worktrees are never tagged or deleted.
+/// - Plain `/prune confirm` deletes strictly via `git branch -d` (plus `git worktree prune`).
+/// - `/prune confirm --patch-equivalent` requires explicit human authorization, re-verifies
+///   `git cherry <base> <branch>` has zero unpicked `+` commits, creates and verifies an
+///   `archive/<slug>` tag, and only then runs `git branch -D`.
+/// - Unmerged `quark/*` branches with unique commits are always spared and reported with guidance.
+pub fn prune_worktrees_and_branches(repo_root: &Path, mode: PruneMode) -> String {
     let base = hadron_gluon::worktree::default_branch(repo_root);
     let branches = list_branches(repo_root, &base);
-    let merged_branches: Vec<&BranchInfo> = branches
-        .iter()
-        .filter(|b| b.merged && b.name.starts_with("quark/"))
+    let checked_out: std::collections::HashSet<String> = list_worktrees(repo_root)
+        .into_iter()
+        .filter_map(|w| w.branch)
         .collect();
 
-    if merged_branches.is_empty() {
-        return "No merged `quark/*` branches found to prune.".to_string();
+    let mut active_quark: Vec<&BranchInfo> = Vec::new();
+    let mut merged_branches: Vec<&BranchInfo> = Vec::new();
+    let mut patch_equivalent: Vec<&BranchInfo> = Vec::new();
+    let mut unmerged_quark: Vec<(&BranchInfo, Option<usize>)> = Vec::new();
+    let mut unmerged_non_quark: Vec<&BranchInfo> = Vec::new();
+
+    for b in &branches {
+        if b.name.starts_with("quark/") {
+            if checked_out.contains(&b.name) {
+                active_quark.push(b);
+            } else if b.merged {
+                merged_branches.push(b);
+            } else {
+                match count_unpicked_cherry_commits(repo_root, &base, &b.name) {
+                    Some(0) => patch_equivalent.push(b),
+                    other => unmerged_quark.push((b, other)),
+                }
+            }
+        } else if !b.merged && b.name != base {
+            unmerged_non_quark.push(b);
+        }
     }
 
-    if !confirm {
-        let mut msg = format!("**`/prune` Preview ({} merged branches found)**\n\n", merged_branches.len());
-        for b in &merged_branches {
-            msg.push_str(&format!("- `{}` (merged into `{base}`)\n", b.name));
+    if mode == PruneMode::Preview {
+        if merged_branches.is_empty()
+            && patch_equivalent.is_empty()
+            && unmerged_quark.is_empty()
+            && active_quark.is_empty()
+        {
+            return if unmerged_non_quark.is_empty() {
+                "No `quark/*` branches found to prune.".to_string()
+            } else {
+                format!(
+                    "No `quark/*` branches found to prune ({} non-quark unmerged branch(es) untouched).",
+                    unmerged_non_quark.len()
+                )
+            };
         }
-        msg.push_str("\nRun `/prune confirm` to create archive tags and delete these branches (`git branch -d`).");
+
+        let mut msg = format!(
+            "**`/prune` Preview against `{base}`** — {} merged (`-d` safe), {} patch-equivalent (`git cherry` landed), {} unmerged stale (spared), {} active in worktrees\n",
+            merged_branches.len(),
+            patch_equivalent.len(),
+            unmerged_quark.len(),
+            active_quark.len()
+        );
+
+        if !merged_branches.is_empty() {
+            msg.push_str(&format!("\n**Merged into `{base}` (`git branch -d` safe):**\n"));
+            for b in merged_branches.iter().take(15) {
+                msg.push_str(&format!("- `{}`\n", b.name));
+            }
+            if merged_branches.len() > 15 {
+                msg.push_str(&format!("- … and {} more\n", merged_branches.len() - 15));
+            }
+        }
+
+        if !patch_equivalent.is_empty() {
+            msg.push_str(&format!(
+                "\n**Patch-equivalent (already landed on `{base}` via rebase/cherry-pick, 0 unique commits; shown red in `Git > Branches`):**\n"
+            ));
+            for b in patch_equivalent.iter().take(15) {
+                msg.push_str(&format!("- `{}`\n", b.name));
+            }
+            if patch_equivalent.len() > 15 {
+                msg.push_str(&format!("- … and {} more\n", patch_equivalent.len() - 15));
+            }
+        }
+
+        if !unmerged_quark.is_empty() {
+            msg.push_str(&format!(
+                "\n**Unmerged stale `quark/*` branches (spared by `-d` safety guard — contain unique commits not on `{base}`):**\n"
+            ));
+            for (b, unpicked) in unmerged_quark.iter().take(10) {
+                let detail = match unpicked {
+                    Some(n) => format!("+{n} unique commit(s)"),
+                    None => "unverified commits".to_string(),
+                };
+                msg.push_str(&format!("- `{}` ({detail})\n", b.name));
+            }
+            if unmerged_quark.len() > 10 {
+                msg.push_str(&format!("- … and {} more\n", unmerged_quark.len() - 10));
+            }
+        }
+
+        if !active_quark.is_empty() || !unmerged_non_quark.is_empty() {
+            let mut notes = Vec::new();
+            if !active_quark.is_empty() {
+                notes.push(format!("{} active worktree branch(es) skipped", active_quark.len()));
+            }
+            if !unmerged_non_quark.is_empty() {
+                notes.push(format!(
+                    "{} non-quark unmerged branch(es) untouched",
+                    unmerged_non_quark.len()
+                ));
+            }
+            msg.push_str(&format!("\n_{}._\n", notes.join(" · ")));
+        }
+
+        let mut next_steps = Vec::new();
+        if !merged_branches.is_empty() {
+            next_steps.push(
+                "- Run `/prune confirm` to prune stale worktree metadata, archive-tag, and delete merged branches (`git branch -d`).",
+            );
+        }
+        if !patch_equivalent.is_empty() {
+            next_steps.push(
+                "- Run `/prune confirm --patch-equivalent` to also archive-tag (`archive/<slug>`) and remove `git cherry`-verified patch-equivalent branches (`-D`).",
+            );
+        }
+        if !unmerged_quark.is_empty() {
+            next_steps.push(
+                "- Inspect unmerged branches in `Git > Branches` or archive-discard via `/abandon @Quark` (or `git tag archive/<slug> <branch> && git branch -D <branch>`).",
+            );
+        }
+        if !next_steps.is_empty() {
+            msg.push_str("\n");
+            msg.push_str(&next_steps.join("\n"));
+        }
         return msg;
     }
 
-    let mut pruned_count = 0;
+    let worktree_pruned = run_git_ok_bounded(repo_root, &["worktree", "prune"]);
+
+    let mut pruned_count = 0usize;
     let mut details = Vec::new();
-    for b in &merged_branches {
-        let tag = archive_tag_name(&b.name);
-        let sha = run_git(repo_root, &["rev-parse", "--verify", "-q", &b.name]).trim().to_string();
-        if !sha.is_empty() {
-            let _ = hadron_lattice::wsl::git_command(repo_root).args(["tag", &tag, &sha]).output();
-        }
-        let del = hadron_lattice::wsl::git_command(repo_root).args(["branch", "-d", &b.name]).output();
-        if del.is_ok_and(|o| o.status.success()) {
-            pruned_count += 1;
-            details.push(format!("- `{}` -> archived as `{tag}` & deleted", b.name));
+    let total_targets = merged_branches.len()
+        + if mode == PruneMode::ConfirmPatchEquivalent {
+            patch_equivalent.len()
         } else {
-            details.push(format!("- `{}` -> skipped/could not delete", b.name));
+            0
+        };
+
+    for b in &merged_branches {
+        if !hadron_gatekeeper::is_safe_git_ref(&b.name) {
+            details.push(format!("- `{}` -> skipped (unsafe git ref)", b.name));
+            continue;
+        }
+        let tag = archive_tag_name(&b.name);
+        let sha = run_git(repo_root, &["rev-parse", "--verify", "-q", &b.name])
+            .trim()
+            .to_string();
+        if !sha.is_empty() {
+            let _ = run_git_ok_bounded(repo_root, &["tag", &tag, &sha]);
+        }
+        if run_git_ok_bounded(repo_root, &["branch", "-d", &b.name]) {
+            pruned_count += 1;
+            details.push(format!("- `{}` -> archived as `{tag}` & deleted (`-d`)", b.name));
+        } else {
+            details.push(format!("- `{}` -> skipped/could not delete (`-d`)", b.name));
         }
     }
 
-    format!(
-        "**Prune Complete ({}/{} branches cleaned)**\n\n{}",
-        pruned_count,
-        merged_branches.len(),
-        details.join("\n")
-    )
+    if mode == PruneMode::ConfirmPatchEquivalent {
+        for b in &patch_equivalent {
+            if !hadron_gatekeeper::is_safe_git_ref(&b.name) {
+                details.push(format!("- `{}` -> skipped (unsafe git ref)", b.name));
+                continue;
+            }
+            // Defence in depth: re-verify patch equivalence right before archive-tag + `-D`.
+            if count_unpicked_cherry_commits(repo_root, &base, &b.name) != Some(0) {
+                details.push(format!(
+                    "- `{}` -> skipped (`git cherry` no longer proves 0 unique commits)",
+                    b.name
+                ));
+                continue;
+            }
+            let tag = archive_tag_name(&b.name);
+            let sha = run_git(repo_root, &["rev-parse", "--verify", "-q", &b.name])
+                .trim()
+                .to_string();
+            if sha.is_empty() {
+                details.push(format!("- `{}` -> skipped (could not resolve commit SHA)", b.name));
+                continue;
+            }
+            let _ = run_git_ok_bounded(repo_root, &["tag", &tag, &sha]);
+            let tag_commit_ref = format!("refs/tags/{tag}^{{commit}}");
+            let verified_tag = run_git(repo_root, &["rev-parse", "--verify", "-q", &tag_commit_ref])
+                .trim()
+                .to_string();
+            if verified_tag != sha {
+                details.push(format!(
+                    "- `{}` -> skipped (archive tag `{tag}` missing or points to a different commit than `{}`)",
+                    b.name,
+                    &sha[..sha.len().min(8)]
+                ));
+                continue;
+            }
+            if run_git_ok_bounded(repo_root, &["branch", "-D", &b.name]) {
+                pruned_count += 1;
+                details.push(format!(
+                    "- `{}` -> archived as `{tag}` & deleted (`-D`, `git cherry` patch-equivalent)",
+                    b.name
+                ));
+            } else {
+                details.push(format!("- `{}` -> skipped/could not delete (`-D`)", b.name));
+            }
+        }
+    }
+
+    let mut summary = format!(
+        "**Prune Complete ({pruned_count}/{total_targets} branches cleaned; `git worktree prune`: {})**",
+        if worktree_pruned { "ok" } else { "skipped" }
+    );
+    if !details.is_empty() {
+        summary.push_str("\n\n");
+        summary.push_str(&details.join("\n"));
+    } else {
+        summary.push_str("\n\nNo eligible branches deleted.");
+    }
+    if mode == PruneMode::ConfirmMergedOnly && !patch_equivalent.is_empty() {
+        summary.push_str(&format!(
+            "\n\n_{} patch-equivalent branch(es) remain — run `/prune confirm --patch-equivalent` to archive and remove them._",
+            patch_equivalent.len()
+        ));
+    }
+    if !unmerged_quark.is_empty() {
+        summary.push_str(&format!(
+            "\n_{} unmerged `quark/*` branch(es) with unique commits were spared by the `-d` guard._",
+            unmerged_quark.len()
+        ));
+    }
+    summary
 }
 
 /// Reverts the latest landed commit on HEAD via git revert.
@@ -1077,32 +1320,86 @@ pub fn revert_last_landed_commit(repo_root: &Path) -> String {
     if last_sha.is_empty() {
         return "No commit found on HEAD to revert.".to_string();
     }
-    let revert = hadron_lattice::wsl::git_command(repo_root)
-        .args(["revert", "--no-edit", &last_sha])
-        .output();
-    if revert.is_ok_and(|o| o.status.success()) {
+    if run_git_ok_bounded(repo_root, &["revert", "--no-edit", &last_sha]) {
         format!("Successfully created revert commit for `{last_sha}`.")
     } else {
         format!("`git revert` failed for `{last_sha}` — resolve merge conflicts manually.")
     }
 }
 
-/// Restores an archived branch from its archive/<slug> tag.
+/// Reconstruct a canonical `quark/...` branch name from a user `/unabandon` argument and
+/// its matched `archive/<slug>` tag without double-prefixing `quark/quark-...`.
+fn resolve_unabandon_branch_name(raw_input: &str, matched_tag: &str) -> String {
+    let raw = raw_input.trim();
+    if !raw.starts_with("archive/") && raw.contains('/') {
+        return raw.to_string();
+    }
+    let tag_slug = matched_tag.strip_prefix("archive/").unwrap_or(matched_tag);
+    let body = tag_slug.strip_prefix("quark-").unwrap_or(tag_slug);
+    if let Some((seat, tail)) = body.rsplit_once('-') {
+        let looks_like_ulid =
+            tail.len() == 26 && tail.chars().all(|c| c.is_ascii_alphanumeric());
+        if !seat.is_empty() && looks_like_ulid {
+            if let Some(real_seat) = seat.strip_suffix("-wip") {
+                if !real_seat.is_empty() {
+                    return format!("quark/{real_seat}/wip-{tail}");
+                }
+            }
+            return format!("quark/{seat}/{tail}");
+        }
+    }
+    format!("quark/{body}")
+}
+
+/// Restores an archived branch from its `archive/<slug>` tag.
 pub fn unabandon_branch(repo_root: &Path, slug: &str) -> String {
-    let slug = slug.trim().trim_start_matches("archive/");
-    if slug.is_empty() {
-        return "`/unabandon` needs a branch or tag name (e.g. `/unabandon quark-slug`).".to_string();
+    let raw = slug.trim();
+    if raw.is_empty() {
+        return "`/unabandon` needs a branch or archive tag name (e.g. `/unabandon quark/<seat>/<id>` or `/unabandon archive/<slug>`).".to_string();
     }
-    let tag = format!("archive/{slug}");
-    let tag_sha = run_git(repo_root, &["rev-parse", "--verify", "-q", &tag]).trim().to_string();
-    if tag_sha.is_empty() {
-        return format!("No archive tag found matching `{tag}`.");
+    if !hadron_gatekeeper::is_safe_git_ref(raw) {
+        return format!("Refused unsafe git ref `{raw}`.");
     }
-    let branch_name = if slug.starts_with("quark/") { slug.to_string() } else { format!("quark/{slug}") };
-    let res = hadron_lattice::wsl::git_command(repo_root)
-        .args(["branch", &branch_name, &tag])
-        .output();
-    if res.is_ok_and(|o| o.status.success()) {
+
+    let stripped = raw.strip_prefix("archive/").unwrap_or(raw);
+    if stripped.is_empty() {
+        return "`/unabandon` needs a branch or archive tag name (e.g. `/unabandon quark/<seat>/<id>` or `/unabandon archive/<slug>`).".to_string();
+    }
+
+    let mut tag_candidates = Vec::new();
+    tag_candidates.push(format!("archive/{stripped}"));
+    let normalized_vcs = archive_tag_name(stripped);
+    if !tag_candidates.contains(&normalized_vcs) {
+        tag_candidates.push(normalized_vcs);
+    }
+    let normalized_flat = format!("archive/{}", stripped.replace('/', "-"));
+    if !tag_candidates.contains(&normalized_flat) {
+        tag_candidates.push(normalized_flat);
+    }
+
+    let mut found: Option<(String, String)> = None;
+    for candidate in &tag_candidates {
+        if !hadron_gatekeeper::is_safe_git_ref(candidate) {
+            continue;
+        }
+        let sha = run_git(repo_root, &["rev-parse", "--verify", "-q", candidate])
+            .trim()
+            .to_string();
+        if !sha.is_empty() {
+            found = Some((candidate.clone(), sha));
+            break;
+        }
+    }
+
+    let Some((tag, tag_sha)) = found else {
+        return format!("No archive tag found matching `{}`.", tag_candidates[0]);
+    };
+
+    let branch_name = resolve_unabandon_branch_name(raw, &tag);
+    if !hadron_gatekeeper::is_safe_git_ref(&branch_name) {
+        return format!("Refused unsafe restored branch name `{branch_name}`.");
+    }
+    if run_git_ok_bounded(repo_root, &["branch", &branch_name, &tag]) {
         format!("Restored branch `{branch_name}` at `{tag}` ({tag_sha}).")
     } else {
         format!("Could not create branch `{branch_name}` from `{tag}` — branch may already exist.")
@@ -1114,28 +1411,13 @@ pub fn is_git_repo(repo_root: &Path) -> bool {
     if repo_root.join(".git").exists() {
         return true;
     }
-    let out = hadron_lattice::wsl::git_command(repo_root)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output();
-    match out {
-        Ok(o) => {
-            o.status.success()
-                && hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&o.stdout)).trim()
-                    == "true"
-        }
-        Err(_) => false,
-    }
+    run_git_stdout_bounded(repo_root, &["rev-parse", "--is-inside-work-tree"])
+        .is_some_and(|s| s.trim() == "true")
 }
 
 /// True if HEAD points to a valid commit (repository has at least one commit).
 pub fn has_commits(repo_root: &Path) -> bool {
-    let out = hadron_lattice::wsl::git_command(repo_root)
-        .args(["rev-parse", "--verify", "HEAD"])
-        .output();
-    match out {
-        Ok(o) => o.status.success(),
-        Err(_) => false,
-    }
+    run_git_ok_bounded(repo_root, &["rev-parse", "--verify", "HEAD"])
 }
 
 /// Initialize a git repository in `repo_root` if not already initialized, seed a `.gitignore`,
@@ -1147,18 +1429,8 @@ pub fn init_repository(repo_root: &Path) -> anyhow::Result<String> {
 
     let is_repo = is_git_repo(repo_root);
     if !is_repo {
-        let init_main = hadron_lattice::wsl::git_command(repo_root)
-            .args(["init", "-b", "main"])
-            .output();
-        let init_ok = match init_main {
-            Ok(ref o) if o.status.success() => true,
-            _ => {
-                let init_plain = hadron_lattice::wsl::git_command(repo_root)
-                    .arg("init")
-                    .output();
-                init_plain.is_ok_and(|o| o.status.success())
-            }
-        };
+        let init_ok = run_git_ok_bounded(repo_root, &["init", "-b", "main"])
+            || run_git_ok_bounded(repo_root, &["init"]);
         if !init_ok {
             anyhow::bail!("`git init` failed in {}", repo_root.display());
         }
@@ -1192,32 +1464,27 @@ pub fn init_repository(repo_root: &Path) -> anyhow::Result<String> {
     }
 
     if !has_commits(repo_root) {
-        let _ = hadron_lattice::wsl::git_command(repo_root)
-            .args(["checkout", "-B", "main"])
-            .output();
+        let _ = run_git_ok_bounded(repo_root, &["checkout", "-B", "main"]);
+        let _ = run_git_ok_bounded(repo_root, &["add", ".gitignore"]);
 
-        let _ = hadron_lattice::wsl::git_command(repo_root)
-            .args(["add", ".gitignore"])
-            .output();
-
-        let commit_res = hadron_lattice::wsl::git_command(repo_root)
+        let mut commit_cmd = hadron_lattice::wsl::git_command(repo_root);
+        commit_cmd
             .env("GIT_AUTHOR_NAME", "hadron")
             .env("GIT_AUTHOR_EMAIL", "hadron@localhost")
             .env("GIT_COMMITTER_NAME", "hadron")
             .env("GIT_COMMITTER_EMAIL", "hadron@localhost")
-            .args(["commit", "-m", "chore: initialize repository for Hadron"])
-            .output();
+            .args(["commit", "-m", "chore: initialize repository for Hadron"]);
+        let commit_ok = run_git_cmd_bounded(commit_cmd, "git commit").is_some_and(|o| o.success());
 
-        if let Ok(out) = commit_res {
-            if !out.status.success() {
-                let _ = hadron_lattice::wsl::git_command(repo_root)
-                    .env("GIT_AUTHOR_NAME", "hadron")
-                    .env("GIT_AUTHOR_EMAIL", "hadron@localhost")
-                    .env("GIT_COMMITTER_NAME", "hadron")
-                    .env("GIT_COMMITTER_EMAIL", "hadron@localhost")
-                    .args(["commit", "--allow-empty", "-m", "chore: initialize repository for Hadron"])
-                    .output();
-            }
+        if !commit_ok {
+            let mut empty_cmd = hadron_lattice::wsl::git_command(repo_root);
+            empty_cmd
+                .env("GIT_AUTHOR_NAME", "hadron")
+                .env("GIT_AUTHOR_EMAIL", "hadron@localhost")
+                .env("GIT_COMMITTER_NAME", "hadron")
+                .env("GIT_COMMITTER_EMAIL", "hadron@localhost")
+                .args(["commit", "--allow-empty", "-m", "chore: initialize repository for Hadron"]);
+            let _ = run_git_cmd_bounded(empty_cmd, "git commit --allow-empty");
         }
         Ok("Initialized Git repository on branch `main` with `.gitignore` and initial commit.".to_string())
     } else if !is_repo {
@@ -1494,24 +1761,8 @@ pub fn get_remote_tracking_info(repo_root: &Path) -> RemoteTrackingInfo {
     }
 }
 
-/// Fetch open GitHub issues via the `gh` CLI in `repo_root`.
-pub fn fetch_github_issues(repo_root: &Path) -> Result<Vec<GitHubIssueInfo>, String> {
-    let output = hadron_lattice::wsl::wsl_aware_command(repo_root, "gh")
-        .args(["issue", "list", "--limit", "25", "--json", "number,title,author,state,url,createdAt"])
-        .output();
-
-    let output = match output {
-        Ok(out) => out,
-        Err(e) => {
-            return Err(format!("GitHub CLI (`gh`) execution failed: {e}"));
-        }
-    };
-
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if err.is_empty() { "gh returned non-zero exit status".to_string() } else { err });
-    }
-
+/// Parse `gh issue list --json number,title,author,state,url,createdAt` JSON into [`GitHubIssueInfo`] rows.
+pub fn parse_github_issues_json(bytes: &[u8]) -> Result<Vec<GitHubIssueInfo>, String> {
     #[derive(serde::Deserialize)]
     struct RawAuthor {
         login: Option<String>,
@@ -1527,37 +1778,45 @@ pub fn fetch_github_issues(repo_root: &Path) -> Result<Vec<GitHubIssueInfo>, Str
         created_at: Option<String>,
     }
 
-    let raw: Vec<RawIssue> = serde_json::from_slice(&output.stdout)
+    let raw: Vec<RawIssue> = serde_json::from_slice(bytes)
         .map_err(|e| format!("Failed to parse gh output: {e}"))?;
 
-    Ok(raw.into_iter().map(|i| GitHubIssueInfo {
-        number: i.number,
-        title: i.title,
-        author: i.author.and_then(|a| a.login).unwrap_or_else(|| "ghost".to_string()),
-        state: i.state.unwrap_or_else(|| "OPEN".to_string()),
-        url: i.url.unwrap_or_default(),
-        created_at: i.created_at.map(|d| d.chars().take(10).collect()).unwrap_or_default(),
-    }).collect())
+    Ok(raw
+        .into_iter()
+        .map(|i| GitHubIssueInfo {
+            number: i.number,
+            title: i.title,
+            author: i.author.and_then(|a| a.login).unwrap_or_else(|| "ghost".to_string()),
+            state: i.state.unwrap_or_else(|| "OPEN".to_string()),
+            url: i.url.unwrap_or_default(),
+            created_at: i
+                .created_at
+                .map(|d| d.chars().take(10).collect())
+                .unwrap_or_default(),
+        })
+        .collect())
 }
 
-/// Fetch open GitHub pull requests via the `gh` CLI in `repo_root`.
-pub fn fetch_github_prs(repo_root: &Path) -> Result<Vec<GitHubPrInfo>, String> {
-    let output = hadron_lattice::wsl::wsl_aware_command(repo_root, "gh")
-        .args(["pr", "list", "--limit", "25", "--json", "number,title,author,state,url,headRefName"])
-        .output();
+/// Fetch open GitHub issues via the `gh` CLI in `repo_root`.
+pub fn fetch_github_issues(repo_root: &Path) -> Result<Vec<GitHubIssueInfo>, String> {
+    let cleaned = run_gh_bounded(
+        repo_root,
+        &[
+            "issue",
+            "list",
+            "--limit",
+            "25",
+            "--json",
+            "number,title,author,state,url,createdAt",
+        ],
+        "gh issue list",
+        "gh returned non-zero exit status",
+    )?;
+    parse_github_issues_json(cleaned.as_bytes())
+}
 
-    let output = match output {
-        Ok(out) => out,
-        Err(e) => {
-            return Err(format!("GitHub CLI (`gh`) execution failed: {e}"));
-        }
-    };
-
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if err.is_empty() { "gh returned non-zero exit status".to_string() } else { err });
-    }
-
+/// Parse `gh pr list --json number,title,author,state,url,headRefName` JSON into [`GitHubPrInfo`] rows.
+pub fn parse_github_prs_json(bytes: &[u8]) -> Result<Vec<GitHubPrInfo>, String> {
     #[derive(serde::Deserialize)]
     struct RawAuthor {
         login: Option<String>,
@@ -1573,20 +1832,41 @@ pub fn fetch_github_prs(repo_root: &Path) -> Result<Vec<GitHubPrInfo>, String> {
         head_ref_name: Option<String>,
     }
 
-    let raw: Vec<RawPr> = serde_json::from_slice(&output.stdout)
+    let raw: Vec<RawPr> = serde_json::from_slice(bytes)
         .map_err(|e| format!("Failed to parse gh output: {e}"))?;
 
-    Ok(raw.into_iter().map(|p| GitHubPrInfo {
-        number: p.number,
-        title: p.title,
-        author: p.author.and_then(|a| a.login).unwrap_or_else(|| "ghost".to_string()),
-        state: p.state.unwrap_or_else(|| "OPEN".to_string()),
-        url: p.url.unwrap_or_default(),
-        head_branch: p.head_ref_name.unwrap_or_default(),
-    }).collect())
+    Ok(raw
+        .into_iter()
+        .map(|p| GitHubPrInfo {
+            number: p.number,
+            title: p.title,
+            author: p.author.and_then(|a| a.login).unwrap_or_else(|| "ghost".to_string()),
+            state: p.state.unwrap_or_else(|| "OPEN".to_string()),
+            url: p.url.unwrap_or_default(),
+            head_branch: p.head_ref_name.unwrap_or_default(),
+        })
+        .collect())
 }
 
-fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+/// Fetch open GitHub pull requests via the `gh` CLI in `repo_root`.
+pub fn fetch_github_prs(repo_root: &Path) -> Result<Vec<GitHubPrInfo>, String> {
+    let cleaned = run_gh_bounded(
+        repo_root,
+        &[
+            "pr",
+            "list",
+            "--limit",
+            "25",
+            "--json",
+            "number,title,author,state,url,headRefName",
+        ],
+        "gh pr list",
+        "gh returned non-zero exit status",
+    )?;
+    parse_github_prs_json(cleaned.as_bytes())
+}
+
+pub(crate) fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
     }
@@ -1635,29 +1915,18 @@ pub fn fetch_github_issue_detail(
     number: u64,
 ) -> Result<GitHubIssueDetail, String> {
     let num_arg = number.to_string();
-    let output = hadron_lattice::wsl::wsl_aware_command(repo_root, "gh")
-        .args([
+    let cleaned = run_gh_bounded(
+        repo_root,
+        &[
             "issue",
             "view",
             &num_arg,
             "--json",
             "number,title,body,url,labels",
-        ])
-        .output()
-        .map_err(|e| format!("GitHub CLI (`gh`) execution failed: {e}"))?;
-
-    if !output.status.success() {
-        let err = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&output.stderr))
-            .trim()
-            .to_string();
-        return Err(if err.is_empty() {
-            format!("gh issue view #{number} returned non-zero exit status")
-        } else {
-            err
-        });
-    }
-
-    let cleaned = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&output.stdout));
+        ],
+        "gh issue view",
+        &format!("gh issue view #{number} returned non-zero exit status"),
+    )?;
     parse_github_issue_detail_json(cleaned.as_bytes())
 }
 
@@ -1788,29 +2057,18 @@ pub fn fetch_github_pr_review_context(
     number: u64,
 ) -> Result<GitHubPrReviewContext, String> {
     let num_arg = number.to_string();
-    let output = hadron_lattice::wsl::wsl_aware_command(repo_root, "gh")
-        .args([
+    let cleaned = run_gh_bounded(
+        repo_root,
+        &[
             "pr",
             "view",
             &num_arg,
             "--json",
             "number,title,body,url,headRefName,reviews,comments,statusCheckRollup",
-        ])
-        .output()
-        .map_err(|e| format!("GitHub CLI (`gh`) execution failed: {e}"))?;
-
-    if !output.status.success() {
-        let err = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&output.stderr))
-            .trim()
-            .to_string();
-        return Err(if err.is_empty() {
-            format!("gh pr view #{number} returned non-zero exit status")
-        } else {
-            err
-        });
-    }
-
-    let cleaned = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&output.stdout));
+        ],
+        "gh pr view",
+        &format!("gh pr view #{number} returned non-zero exit status"),
+    )?;
     parse_github_pr_review_context_json(cleaned.as_bytes())
 }
 
@@ -1940,28 +2198,20 @@ pub fn parse_github_actions_json(bytes: &[u8]) -> Result<Vec<GitHubWorkflowRunIn
 
 /// Fetch recent GitHub Actions workflow runs via the `gh` CLI in `repo_root`.
 pub fn fetch_github_actions(repo_root: &Path) -> Result<Vec<GitHubWorkflowRunInfo>, String> {
-    let output = hadron_lattice::wsl::wsl_aware_command(repo_root, "gh")
-        .args([
+    let cleaned = run_gh_bounded(
+        repo_root,
+        &[
             "run",
             "list",
             "--limit",
             "10",
             "--json",
             "databaseId,displayTitle,workflowName,headBranch,status,conclusion,event,url,createdAt",
-        ])
-        .output()
-        .map_err(|e| format!("GitHub CLI (`gh`) execution failed: {e}"))?;
-
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            "gh run list returned non-zero exit status".to_string()
-        } else {
-            err
-        });
-    }
-
-    parse_github_actions_json(&output.stdout)
+        ],
+        "gh run list",
+        "gh run list returned non-zero exit status",
+    )?;
+    parse_github_actions_json(cleaned.as_bytes())
 }
 
 /// Parse GitHub Code Scanning (`code-scanning/alerts`) JSON array into [`GitHubSecurityAlertInfo`] rows.
@@ -2405,27 +2655,74 @@ pub fn close_github_security_alert(
         )
     };
 
-    let out = hadron_lattice::wsl::wsl_aware_command(repo_root, "gh")
-        .args([
-            "api",
-            "--method",
-            "PATCH",
-            &endpoint,
-            "-f",
-            "state=dismissed",
-            "-f",
-            &format!("dismissed_reason={reason}"),
-            "-f",
-            &format!("dismissed_comment={comment}"),
-        ])
-        .output()
-        .map_err(|e| format!("Failed to invoke gh api to close alert #{alert_number}: {e}"))?;
+    let reason_arg = format!("dismissed_reason={reason}");
+    let comment_arg = format!("dismissed_comment={comment}");
+    let mut cmd = hadron_lattice::wsl::wsl_aware_command(repo_root, "gh");
+    cmd.env("GH_PROMPT_DISABLED", "1").args([
+        "api",
+        "--method",
+        "PATCH",
+        &endpoint,
+        "-f",
+        "state=dismissed",
+        "-f",
+        &reason_arg,
+        "-f",
+        &comment_arg,
+    ]);
+    run_vcs_bounded(
+        cmd,
+        GH_COMMAND_DEADLINE,
+        "gh api security alert dismiss",
+        &format!("Failed to invoke gh api to close alert #{alert_number}"),
+        &format!("gh api PATCH {endpoint} returned non-zero exit status"),
+    )
+    .map(|_| ())
+    .map_err(|err| format!("gh api PATCH {endpoint} failed: {err}"))
+}
 
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(format!("gh api PATCH {endpoint} failed: {stderr}"));
+fn fold_security_alert_responses(
+    cs_res: Result<String, String>,
+    dep_res: Result<String, String>,
+    repo_root: Option<&Path>,
+    mut on_remediated_dependabot: impl FnMut(u64),
+) -> Result<Vec<GitHubSecurityAlertInfo>, String> {
+    let mut alerts = Vec::new();
+    let mut any_ok = false;
+    let mut errors = Vec::new();
+
+    match cs_res {
+        Ok(cleaned) => match parse_code_scanning_alerts_json(cleaned.as_bytes()) {
+            Ok(mut cs) => {
+                any_ok = true;
+                alerts.append(&mut cs);
+            }
+            Err(e) => errors.push(e),
+        },
+        Err(e) => errors.push(e),
     }
-    Ok(())
+
+    match dep_res {
+        Ok(cleaned) => match parse_dependabot_alerts_json_for_repo(cleaned.as_bytes(), repo_root) {
+            Ok(mut dep) => {
+                any_ok = true;
+                if let Some(root) = repo_root {
+                    for num in remediated_dependabot_alert_numbers(cleaned.as_bytes(), root) {
+                        on_remediated_dependabot(num);
+                    }
+                }
+                alerts.append(&mut dep);
+            }
+            Err(e) => errors.push(e),
+        },
+        Err(e) => errors.push(e),
+    }
+
+    if !any_ok && !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+
+    Ok(alerts)
 }
 
 /// Fetch open GitHub security warnings (CodeQL code-scanning + Dependabot alerts) via `gh api`.
@@ -2440,41 +2737,33 @@ pub fn fetch_github_security_alerts(
             .ok_or_else(|| "No GitHub repository slug resolved for workspace".to_string())?,
     };
 
-    let mut alerts = Vec::new();
+    let cs_res = run_gh_bounded(
+        repo_root,
+        &[
+            "api",
+            &format!("repos/{slug}/code-scanning/alerts?state=open"),
+        ],
+        "gh api code-scanning alerts",
+        "gh api code-scanning alerts returned non-zero exit status",
+    );
+    let dep_res = run_gh_bounded(
+        repo_root,
+        &["api", &format!("repos/{slug}/dependabot/alerts?state=open")],
+        "gh api dependabot alerts",
+        "gh api dependabot alerts returned non-zero exit status",
+    );
 
-    if let Ok(out) = hadron_lattice::wsl::wsl_aware_command(repo_root, "gh")
-        .args(["api", &format!("repos/{slug}/code-scanning/alerts?state=open")])
-        .output()
-    {
-        if out.status.success() {
-            if let Ok(mut cs) = parse_code_scanning_alerts_json(&out.stdout) {
-                alerts.append(&mut cs);
-            }
+    fold_security_alert_responses(cs_res, dep_res, Some(repo_root), |num| {
+        if let Err(e) = close_github_security_alert(
+            repo_root,
+            Some(&slug),
+            "Dependabot",
+            num,
+            "Remediated in local Cargo.lock (upgraded to patched version).",
+        ) {
+            eprintln!("chamber: failed to auto-close remediated Dependabot alert #{num}: {e}");
         }
-    }
-
-    if let Ok(out) = hadron_lattice::wsl::wsl_aware_command(repo_root, "gh")
-        .args(["api", &format!("repos/{slug}/dependabot/alerts?state=open")])
-        .output()
-    {
-        if out.status.success() {
-            for num in remediated_dependabot_alert_numbers(&out.stdout, repo_root) {
-                let _ = close_github_security_alert(
-                    repo_root,
-                    Some(&slug),
-                    "Dependabot",
-                    num,
-                    "Remediated in local Cargo.lock (upgraded to patched version).",
-                );
-            }
-            if let Ok(mut dep) = parse_dependabot_alerts_json_for_repo(&out.stdout, Some(repo_root))
-            {
-                alerts.append(&mut dep);
-            }
-        }
-    }
-
-    Ok(alerts)
+    })
 }
 
 #[cfg(test)]
@@ -3475,6 +3764,327 @@ index a1b2c3d..e4f5g6h 100644
         assert!(show_file_at_ref(dir.path(), &unsafe_ref, "Cargo.toml").is_none());
         assert!(!is_commit_merged(dir.path(), "abcdef0", &unsafe_ref));
         assert!(!marker.exists(), "unsafe git ref must never invoke git");
+    }
+
+    #[test]
+    fn parse_prune_args_handles_valid_and_invalid_modes() {
+        assert_eq!(parse_prune_args(""), Ok(PruneMode::Preview));
+        assert_eq!(parse_prune_args("  confirm "), Ok(PruneMode::ConfirmMergedOnly));
+        assert_eq!(
+            parse_prune_args("confirm --patch-equivalent"),
+            Ok(PruneMode::ConfirmPatchEquivalent)
+        );
+        assert_eq!(
+            parse_prune_args("--patch-equivalent CONFIRM"),
+            Ok(PruneMode::ConfirmPatchEquivalent)
+        );
+        assert!(parse_prune_args("--force").is_err());
+    }
+
+    #[test]
+    fn prune_classifies_merged_patch_equivalent_active_and_unmerged_branches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            hadron_lattice::wsl::git_command(root)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init", "-q", "-b", "main"]).status.success());
+        std::fs::write(root.join("base.txt"), "base\n").unwrap();
+        assert!(git(&["add", "."]).status.success());
+        assert!(git(&["commit", "-q", "-m", "init"]).status.success());
+
+        // 1. Merged quark branch (same commit as main)
+        assert!(git(&["branch", "quark/a/01MERGED000000000000000000"]).status.success());
+
+        // 2. Patch-equivalent quark branch (same patch cherry-picked onto main with different SHA)
+        assert!(git(&["checkout", "-q", "-b", "quark/b/01PATCHEQ00000000000000000"]).status.success());
+        std::fs::write(root.join("patch.txt"), "same patch\n").unwrap();
+        assert!(git(&["add", "."]).status.success());
+        assert!(git(&["commit", "-q", "-m", "add patch"]).status.success());
+        let patch_sha = String::from_utf8_lossy(&git(&["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+
+        // 3. Unmerged stale quark branch (unique commit not on main)
+        assert!(git(&["checkout", "-q", "main"]).status.success());
+        assert!(git(&["checkout", "-q", "-b", "quark/c/01UNMERGED0000000000000000"]).status.success());
+        std::fs::write(root.join("unique.txt"), "unique work\n").unwrap();
+        assert!(git(&["add", "."]).status.success());
+        assert!(git(&["commit", "-q", "-m", "unique"]).status.success());
+
+        // Advance main with a different commit + cherry-pick of patch_sha
+        assert!(git(&["checkout", "-q", "main"]).status.success());
+        std::fs::write(root.join("main_only.txt"), "main\n").unwrap();
+        assert!(git(&["add", "."]).status.success());
+        assert!(git(&["commit", "-q", "-m", "main advance"]).status.success());
+        assert!(git(&["cherry-pick", "-x", &patch_sha]).status.success());
+
+        // 4. Active branch checked out in a live worktree
+        let wt_dir = root.join(".hadron").join("trees").join("live-q");
+        std::fs::create_dir_all(wt_dir.parent().unwrap()).unwrap();
+        assert!(git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "quark/live-q/01ACTIVE000000000000000000",
+            &wt_dir.to_string_lossy(),
+            "main"
+        ])
+        .status
+        .success());
+
+        let preview = prune_worktrees_and_branches(root, PruneMode::Preview);
+        assert!(preview.contains("1 merged"), "preview:\n{preview}");
+        assert!(preview.contains("1 patch-equivalent"), "preview:\n{preview}");
+        assert!(preview.contains("1 unmerged stale"), "preview:\n{preview}");
+        assert!(preview.contains("1 active in worktrees"), "preview:\n{preview}");
+        assert!(preview.contains("quark/a/01MERGED000000000000000000"), "preview:\n{preview}");
+        assert!(preview.contains("quark/b/01PATCHEQ00000000000000000"), "preview:\n{preview}");
+        assert!(preview.contains("quark/c/01UNMERGED0000000000000000"), "preview:\n{preview}");
+
+        // Plain confirm deletes ONLY merged (`-d`), sparing patch-equivalent, unmerged, and active
+        let confirm_merged = prune_worktrees_and_branches(root, PruneMode::ConfirmMergedOnly);
+        assert!(confirm_merged.contains("1/1 branches cleaned"), "confirm:\n{confirm_merged}");
+        assert!(confirm_merged.contains("1 patch-equivalent branch(es) remain"), "confirm:\n{confirm_merged}");
+        let remaining = list_branches(root, "main");
+        let names: Vec<&str> = remaining.iter().map(|b| b.name.as_str()).collect();
+        assert!(!names.contains(&"quark/a/01MERGED000000000000000000"));
+        assert!(names.contains(&"quark/b/01PATCHEQ00000000000000000"));
+        assert!(names.contains(&"quark/c/01UNMERGED0000000000000000"));
+        assert!(names.contains(&"quark/live-q/01ACTIVE000000000000000000"));
+
+        // Explicit --patch-equivalent archives & deletes patch-equivalent, still sparing unmerged & active
+        let confirm_pe = prune_worktrees_and_branches(root, PruneMode::ConfirmPatchEquivalent);
+        assert!(confirm_pe.contains("1/1 branches cleaned"), "pe:\n{confirm_pe}");
+        assert!(confirm_pe.contains("git cherry"), "pe:\n{confirm_pe}");
+        let remaining2 = list_branches(root, "main");
+        let names2: Vec<&str> = remaining2.iter().map(|b| b.name.as_str()).collect();
+        assert!(!names2.contains(&"quark/b/01PATCHEQ00000000000000000"));
+        assert!(names2.contains(&"quark/c/01UNMERGED0000000000000000"));
+        assert!(names2.contains(&"quark/live-q/01ACTIVE000000000000000000"));
+
+        // Archive tag was created before -D
+        let tag_check = git(&["rev-parse", "--verify", "-q", "archive/b-01PATCHEQ00000000000000000"]);
+        assert!(tag_check.status.success());
+    }
+
+    #[test]
+    fn unabandon_branch_restores_without_double_quark_prefix_and_rejects_unsafe_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            hadron_lattice::wsl::git_command(root)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init", "-q", "-b", "main"]).status.success());
+        std::fs::write(root.join("a.txt"), "hello\n").unwrap();
+        assert!(git(&["add", "."]).status.success());
+        assert!(git(&["commit", "-q", "-m", "init"]).status.success());
+
+        // Tag in worktree::archive_and_prune_branch format: archive/quark-acp-agy-<26-char-ulid>
+        assert!(git(&["tag", "archive/quark-acp-agy-01M90XC407H3E3A3ZS2NKKD0SY", "HEAD"]).status.success());
+        let restored = unabandon_branch(root, "quark-acp-agy-01M90XC407H3E3A3ZS2NKKD0SY");
+        assert!(
+            restored.contains("Restored branch `quark/acp-agy/01M90XC407H3E3A3ZS2NKKD0SY`"),
+            "must not double-prefix quark/quark-*: {restored}"
+        );
+
+        // Tag in vcs::archive_tag_name format: archive/cli-agy-<26-char-ulid>, invoked with full branch name
+        assert!(git(&["tag", "archive/cli-agy-01M90XC407H3E3A3ZS2NKKD0SZ", "HEAD"]).status.success());
+        let restored2 = unabandon_branch(root, "quark/cli-agy/01M90XC407H3E3A3ZS2NKKD0SZ");
+        assert!(
+            restored2.contains("Restored branch `quark/cli-agy/01M90XC407H3E3A3ZS2NKKD0SZ`"),
+            "must resolve full quark/... branch input: {restored2}"
+        );
+
+        // Tag in wip rescue format: archive/quark-<seat>-wip-<26-char-ulid>
+        assert!(git(&["tag", "archive/quark-cli-agy-wip-01M90XC407H3E3A3ZS2NKKD0SA", "HEAD"]).status.success());
+        let restored3 = unabandon_branch(root, "archive/quark-cli-agy-wip-01M90XC407H3E3A3ZS2NKKD0SA");
+        assert!(
+            restored3.contains("Restored branch `quark/cli-agy/wip-01M90XC407H3E3A3ZS2NKKD0SA`"),
+            "must preserve wip-<ULID> segment: {restored3}"
+        );
+
+        // Unsafe ref rejected
+        let bad = unabandon_branch(root, "--delete");
+        assert!(bad.contains("Refused unsafe git ref"), "bad: {bad}");
+        assert!(list_branches(root, "--all").is_empty());
+        assert!(list_remote_branches(root, "--all").is_empty());
+    }
+
+    #[test]
+    fn prune_patch_equivalent_refuses_delete_when_archive_tag_points_to_different_sha() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            hadron_lattice::wsl::git_command(root)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init", "-q", "-b", "main"]).status.success());
+        std::fs::write(root.join("base.txt"), "base\n").unwrap();
+        assert!(git(&["add", "."]).status.success());
+        assert!(git(&["commit", "-q", "-m", "base"]).status.success());
+        let base_sha = String::from_utf8_lossy(&git(&["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+
+        // Create patch-equivalent branch whose patch is cherry-picked onto main
+        assert!(git(&["checkout", "-q", "-b", "quark/b/01COLLIDE00000000000000000"]).status.success());
+        std::fs::write(root.join("pe.txt"), "pe\n").unwrap();
+        assert!(git(&["add", "."]).status.success());
+        assert!(git(&["commit", "-q", "-m", "pe change"]).status.success());
+        let pe_sha = String::from_utf8_lossy(&git(&["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+        assert!(git(&["checkout", "-q", "main"]).status.success());
+        // Advance main so cherry-pick creates a distinct commit hash (unmerged in git branch --merged,
+        // patch-equivalent in git cherry).
+        std::fs::write(root.join("other.txt"), "other\n").unwrap();
+        assert!(git(&["add", "."]).status.success());
+        assert!(git(&["commit", "-q", "-m", "advance main"]).status.success());
+        assert!(git(&["cherry-pick", &pe_sha]).status.success());
+
+        // Pre-create a colliding archive tag pointing to base_sha (NOT pe_sha)
+        assert!(git(&["tag", "archive/b-01COLLIDE00000000000000000", &base_sha]).status.success());
+
+        let res = prune_worktrees_and_branches(root, PruneMode::ConfirmPatchEquivalent);
+        assert!(
+            res.contains("0/1 branches cleaned") && res.contains("different commit"),
+            "must refuse -D when archive tag points to a different commit: {res}"
+        );
+        let remaining = list_branches(root, "main");
+        assert!(
+            remaining.iter().any(|b| b.name == "quark/b/01COLLIDE00000000000000000"),
+            "branch must remain intact when archive tag SHA mismatches"
+        );
+    }
+
+    #[test]
+    fn interpret_bounded_vcs_output_strips_wsl_noise_and_surfaces_timeouts_and_errors() {
+        let noisy_ok = hadron_forge::exec::BoundedOutput {
+            code: Some(0),
+            stdout: b"wsl: Failed to mount D:\\\n[{\"number\":42,\"title\":\"Fix crash\",\"author\":{\"login\":\"alice\"},\"state\":\"OPEN\",\"url\":\"https://example.com/42\",\"createdAt\":\"2026-12-05T10:00:00Z\"}]\n".to_vec(),
+            stderr: Vec::new(),
+            timed_out: false,
+        };
+        let cleaned = interpret_bounded_vcs_output(&noisy_ok, "fallback").unwrap();
+        let issues = parse_github_issues_json(cleaned.as_bytes()).unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].number, 42);
+        assert_eq!(issues[0].author, "alice");
+
+        let noisy_prs = hadron_forge::exec::BoundedOutput {
+            code: Some(0),
+            stdout: b"wsl: Unknown key in /etc/wsl.conf\n[{\"number\":7,\"title\":\"Hardening\",\"author\":{\"login\":\"bob\"},\"state\":\"OPEN\",\"url\":\"https://example.com/7\",\"headRefName\":\"fix/hardening\"}]\n".to_vec(),
+            stderr: Vec::new(),
+            timed_out: false,
+        };
+        let cleaned_prs = interpret_bounded_vcs_output(&noisy_prs, "fallback").unwrap();
+        let prs = parse_github_prs_json(cleaned_prs.as_bytes()).unwrap();
+        assert_eq!(prs.len(), 1);
+        assert_eq!(prs[0].head_branch, "fix/hardening");
+
+        let timed_out = hadron_forge::exec::BoundedOutput {
+            code: None,
+            stdout: Vec::new(),
+            stderr: b"gh issue list timed out after 30s and its process group was killed".to_vec(),
+            timed_out: true,
+        };
+        let err = interpret_bounded_vcs_output(&timed_out, "default err").unwrap_err();
+        assert!(err.contains("timed out"), "err: {err}");
+
+        let empty_err = hadron_forge::exec::BoundedOutput {
+            code: Some(1),
+            stdout: Vec::new(),
+            stderr: b"wsl: Failed to mount C:\\\n".to_vec(),
+            timed_out: false,
+        };
+        assert_eq!(
+            interpret_bounded_vcs_output(&empty_err, "default err").unwrap_err(),
+            "default err"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_vcs_bounded_kills_stalled_subprocess_on_deadline() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 5"]);
+        let err = run_vcs_bounded(
+            cmd,
+            std::time::Duration::from_millis(50),
+            "test sleep",
+            "invoke failed",
+            "default fail",
+        )
+        .unwrap_err();
+        assert!(err.contains("timed out"), "expected timeout error, got: {err}");
+    }
+
+    #[test]
+    fn fetch_github_security_alerts_requires_repo_slug_and_errors_without_gh_success() {
+        let dir = tempfile::tempdir().unwrap();
+        // No git remote -> explicit slug error.
+        let no_slug = fetch_github_security_alerts(dir.path(), None).unwrap_err();
+        assert!(no_slug.contains("No GitHub repository slug"), "{no_slug}");
+
+        // Explicit fake slug in empty dir -> `gh` fails (unauthenticated / missing / non-repo)
+        // and both endpoints fail, so error is surfaced instead of silently returning Ok([]).
+        let err = fetch_github_security_alerts(dir.path(), Some("nonexistent-owner/nonexistent-repo"))
+            .unwrap_err();
+        assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn fold_security_alert_responses_sets_any_ok_only_after_json_parse_succeeds() {
+        let mut closed = Vec::new();
+        let err = fold_security_alert_responses(
+            Ok("<html>not json</html>".to_string()),
+            Err("403 forbidden".to_string()),
+            None,
+            |num| closed.push(num),
+        )
+        .unwrap_err();
+        assert!(err.contains("403 forbidden"), "got: {err}");
+        assert!(closed.is_empty());
+
+        let err_both_malformed = fold_security_alert_responses(
+            Ok("bad1".to_string()),
+            Ok("bad2".to_string()),
+            None,
+            |num| closed.push(num),
+        )
+        .unwrap_err();
+        assert!(!err_both_malformed.is_empty());
+
+        let ok_one_parse_one_fail = fold_security_alert_responses(
+            Ok("[]".to_string()),
+            Err("dependabot disabled".to_string()),
+            None,
+            |num| closed.push(num),
+        )
+        .unwrap();
+        assert!(ok_one_parse_one_fail.is_empty());
     }
 }
 

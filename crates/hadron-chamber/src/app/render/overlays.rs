@@ -20,6 +20,70 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.77",
+        date: Some("2026-12-05"),
+        added: &[
+            "Declarative Project Gate Rules Engine (hadron-lattice, hadron-gatekeeper, hadron-gluon, hadron-forge, hadron-chamber): Added schema-versioned .hadron/rules.json store (RULES_SCHEMA_VERSION = 1, starter presets for rust/typescript/python/general, glob matching, atomic writes), bounded 1 MiB RegexBuilder Block/Warn evaluation with raw-line matching and skip_tests alongside built-in guards, fail-closed enforcement across Gluon Merge Gate, audit-diff, Forge pre-flight, and # Project Gate Rules prompt injection, plus Chamber /rules Chat Input Area commands and display-only Settings > Gate Rules panel with an in-memory Live Rule Tester",
+        ],
+        changed: &[],
+        fixed: &[],
+    },
+    Release {
+        version: "0.33.76",
+        date: Some("2026-12-05"),
+        added: &[
+            "Promoted Merge-Gate Guards (hadron-gatekeeper): Added Production Lock Unwrap/Expect Guard, MCP Tool Root Jail Guard, and synchronous path-stat detection (.exists/.is_file/.is_dir/.metadata/.symlink_metadata/.read_dir) inside UI Render-Thread I/O Guard in invariant_linter.rs",
+        ],
+        changed: &[
+            "Workspace-Wide run_bounded SSOT & Subprocess Bounding (hadron-lattice, hadron-forge, hadron-gatekeeper, hadron-chamber): Promoted BoundedOutput and run_bounded into SSOT hadron_lattice::sys::process (re-exported by hadron_forge::exec), bounded IsolatedSandbox::run_command (with truthful timed_out) and RepoMonitor::check_cargo_lock_drift, and bounded fetch_installer_script, list_workspace_files, and vcs.rs git queries",
+        ],
+        fixed: &[
+            "Final Production Lock Recovery, Chamber UI-Thread Polish & MCP Scratch Filenames (hadron-gluon, hadron-chamber, hadron-forge-mcp): Replaced the final 2 production .lock().expect calls in ledger.rs with poison recovery, offloaded /abandon and /preview-rebase wt_path.exists() off the UI thread, removed remaining production .unwrap() calls in actions/visualizer/nucleus_graph, fixed fetch_github_security_alerts any_ok JSON parse gating, and allowed benign double-dot scratch filenames like v1..v2.md under strict Component::Normal jailing",
+        ],
+    },
+    Release {
+        version: "0.33.75",
+        date: Some("2026-12-05"),
+        added: &[],
+        changed: &[
+            "Chamber UI-Thread I/O Elimination, Git Rail Sequence Guards & Canvas Theme Tokens (hadron-chamber): Replaced mentions.rs Path::exists() with in-memory file_tree_paths matching and cached Event Log mention resolution (log_resolved_mentions), background-cached cached_skill_corpus with slash-path fast-reject, synced LINK_EDITOR_CHOICE from prefs.editor and offloaded OpenInFolder path checks, added sequence guards across Changes/Fetch/open_turn_diff/refresh_git_worktrees/WorkspaceScan, and tokenized hardcoded git.rs and visualizer.rs canvas colors",
+        ],
+        fixed: &[
+            "MCP Root-Jail Security Hardening (hadron-forge-mcp): Jailed hadron_forge_write_file and hadron_forge_batch_edit through SSOT resolve_jailed_path_for_write before TreeGuard/FsTx/BatchEditTransaction and surfaced fs_tx.rollback() errors, and hardened scratch_write/scratch_read against absolute, drive-prefix, backslash, NUL, and traversal escapes",
+            "Chamber UI Panics, Non-Blocking Link Launch & Bounded vcs.rs Subprocesses (hadron-chamber): Fixed multi-byte UTF-8 slice panic in Promote to Nucleus Lesson and team.json hot-reload unwrap panics in info_panel_overlay, offloaded open_path_or_url onto background thread, routed fetch_remotes and all gh subprocesses through run_vcs_bounded with strip_wsl_noise, and surfaced close_github_security_alert errors",
+            "Backend UTF-8, Lock Recovery, Subprocess Bounds & Error Surfacing (hadron-forge, hadron-lattice, hadron-gluon): Fixed UTF-8 slice panic in security_audit::sanitize_snippet, propagated FsTx::rollback unlink errors, bounded derive_repo_root git rev-parse and bridge::is_valid_python via run_bounded, replaced all remaining production lock .unwrap() calls in wsl/rpc/gossip/quark/port_mesh with poison recovery, reported sliding_pruner log-write failures truthfully, and cached extract_screenshot_images regex in OnceLock",
+        ],
+    },
+    Release {
+        version: "0.33.74",
+        date: Some("2026-12-05"),
+        added: &[
+            "Autonomous Hard-Quota Cooldown Auto-Benching (hadron-lattice, hadron-gluon): Added deterministic parse_quota_reset_duration / parse_quota_reset_duration_at (clamped [5m, 30d], 6h fallback) and wired Engine::auto_bench_on_hard_quota strictly on hard-quota errors (never 429/TPM/503 capacity) to persist cooldowns, mark seats EnergyState::Depleted, and append /unbench hints",
+            "Expanded Persistence Error-Drop Guard & --lib-Only Claim Diagnostics (hadron-gatekeeper): Extended InvariantLinter's Silent Persistence Error Drop Guard to cover quota::save, prompt_cost::save, write_json_atomic, write_text_atomic, and write_nucleus_lesson, and tightened ClaimAuditor to flag --lib-only scope mismatches when full crate/workspace tests are claimed",
+        ],
+        changed: &[
+            "Unified Nucleus Slug SSOT, Pure Prompt Rendering & Default Branch Resolution (hadron-lattice, hadron-gluon, hadron-forge, hadron-forge-mcp): Unified nucleus_usage and spec_compiler onto SSOT validate_nucleus_slug (@-slug aware), wired batched record_note_opens into semantic search and once-per-dispatched-turn record_injected_nucleus_opens across CLI/ACP/Local adapters while keeping prompt::build pure, resolved worktree::default_branch in ShadowGate and audit-diff, and cached NucleusIntegrityLinter regexes in OnceLock",
+        ],
+        fixed: &[
+            "CLI Updater Invariant Parity & Bounded git ls-remote Polling (hadron-chamber): Consolidated off-tmpfs --target-dir, tag-pinned v{clean} installer fetch with logged 404 fallback, bounded curl timeouts/retries, and Windows CREATE_NO_WINDOW in headless_runner.rs/update.rs, and bounded update.rs git ls-remote polling with run_bounded (25s timeout) and http.lowSpeedLimit/Time",
+            "using-git-worktrees Misfire Suppression, DreamDaemon Cold-Note Guard & Lock/Persistence Hardening (hadron-gluon, hadron-forge): Promoted is_non_worktree_turn SSOT to suppress non-explicit using-git-worktrees misfires, guarded DreamDaemon against uninitialized/zero-open usage.json ledgers, replaced 23 production .lock().unwrap() calls with poison-resilient recovery and non-UTF8-safe staging_path handling, logged/surfaced remaining silent persistence and transaction rollback drops, and bounded loader.rs curl",
+        ],
+    },
+    Release {
+        version: "0.33.73",
+        date: Some("2026-12-05"),
+        added: &[
+            "Danger Color Token Merge-Gate Guard (hadron-gatekeeper): Added Danger Color Token Guard in InvariantLinter::lint_diff flagging added production theme::danger() calls in hadron-chamber outside app/widgets.rs and theme.rs while skipping #[cfg(test)], comments, char literals, and string literals",
+        ],
+        changed: &[
+            "Theme-Aligned Error/Git Colors & Off-Thread Base Branch Detection (hadron-chamber): Aligned Stats Eval & Health alerts, gate-triage Abandon button, and Secrets unavailable badges to theme::error(), tokenized git.rs branch/diff colors via theme::success()/error()/text_muted(), and cached Chamber.git_base_branch off-thread via WorkspaceScan::gather across Git, 3-Way Diff, and Mission plan checks",
+        ],
+        fixed: &[
+            "/prune Stale-Branch Reconciliation, /unabandon & Slash-Command Hardening (hadron-chamber): Reconciled /prune with Git > Branches (skipping live worktrees, classifying merged -d vs git cherry patch-equivalent --patch-equivalent with verified archive-tag SHA before -D vs spared unmerged branches, running git worktree prune), fixed /unabandon double quark/ prefixing and wip-<ULID> restoration, rejected unknown /clear flags, stamped Event.skill on /review, bounded /pr gh execution, fixed /nucleus search links, wired real git log --numstat into /timelapse, and made /doctor fonts and /intercom status truthful",
+            "Single-Target Preamble Isolation in Skill Routing (hadron-gluon): Isolated line-start single-target @mention clauses after multi-line preambles in extract_target_segment so orchestrator reports cannot hijack worker skill selection while preserving inline mention evaluation",
+        ],
+    },
+    Release {
         version: "0.33.72",
         date: Some("2026-12-04"),
         added: &[

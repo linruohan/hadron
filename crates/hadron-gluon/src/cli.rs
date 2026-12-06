@@ -83,8 +83,8 @@ fn resolve_team_path(explicit: Option<PathBuf>, field_path: &Path) -> Option<Pat
 /// repo `roster` override, and seated a fake "@Claude" that acknowledged a real
 /// instruction it never did. `team_path` only chooses which refusal to print.
 ///
-/// `store` resolves each seat's `secret_env` names to values. // TODO(next task):
-/// swap `MemoryStore` for a real `KeyringStore` at the call site once one exists.
+/// `store` resolves each seat's `secret_env` names to values (`KeyringStore` in
+/// production, `MemoryStore` in unit tests).
 fn seat_quarks(
     team: &Team,
     team_path: Option<&Path>,
@@ -426,14 +426,14 @@ const AUDIT_DIFF_USAGE: &str = "usage: hadron-gluon audit-diff [--base <ref>] [-
 
 const AUDIT_DIFF_HELP: &str = "Run the merge gate's static diff audit (RedTeamAuditor + InvariantLinter) over\n\
 `git diff <base>...HEAD` in <path>, exactly as the gate does before testing and landing.\n\
-  --base <ref>   base ref to diff against (default: main)\n\
+  --base <ref>   base ref to diff against (default: repository default branch)\n\
   --repo <path>  repository or worktree to audit (default: current directory)\n\
 Exit status: 0 clean, 1 rejected, 2 usage error, 3 the diff could not be computed\n\
 (fail-closed: an un-auditable branch is never reported clean).";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuditDiffArgs {
-    base: String,
+    base: Option<String>,
     repo: Option<PathBuf>,
     help: bool,
 }
@@ -443,7 +443,7 @@ pub(crate) fn parse_audit_diff_args<I: IntoIterator<Item = String>>(
 ) -> Result<AuditDiffArgs, String> {
     let mut it = args.into_iter();
     let _subcmd = it.next();
-    let mut parsed = AuditDiffArgs { base: "main".to_string(), repo: None, help: false };
+    let mut parsed = AuditDiffArgs { base: None, repo: None, help: false };
     while let Some(arg) = it.next() {
         let (flag, inline) = match arg.split_once('=') {
             Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
@@ -461,7 +461,7 @@ pub(crate) fn parse_audit_diff_args<I: IntoIterator<Item = String>>(
                     if !hadron_gatekeeper::is_safe_git_ref(&value) {
                         return Err(format!("--base {value:?} is not a safe git ref"));
                     }
-                    parsed.base = value;
+                    parsed.base = Some(value);
                 } else {
                     parsed.repo = Some(PathBuf::from(value));
                 }
@@ -472,6 +472,11 @@ pub(crate) fn parse_audit_diff_args<I: IntoIterator<Item = String>>(
     Ok(parsed)
 }
 
+pub(crate) fn resolve_audit_diff_base(base: Option<&str>, repo: &Path) -> String {
+    base.map(str::to_string)
+        .unwrap_or_else(|| crate::worktree::default_branch(repo))
+}
+
 /// Map an audit verdict to `(exit code, report)` for `hadron-gluon audit-diff`.
 pub(crate) fn audit_diff_outcome(audit: crate::merge::DiffAudit, base: &str) -> (i32, String) {
     use crate::merge::DiffAudit;
@@ -480,6 +485,17 @@ pub(crate) fn audit_diff_outcome(audit: crate::merge::DiffAudit, base: &str) -> 
             0,
             format!("audit-diff: clean — RedTeamAuditor and InvariantLinter found nothing blocking in `{base}...HEAD`."),
         ),
+        DiffAudit::CleanWithWarnings(warnings) => {
+            let bullets = crate::merge::format_project_rule_warning_bullets(&warnings, usize::MAX);
+            (
+                0,
+                format!(
+                    "audit-diff: clean (with {} non-blocking warning(s)) in `{base}...HEAD`:\n{}",
+                    warnings.len(),
+                    bullets.join("\n")
+                ),
+            )
+        }
         DiffAudit::Rejected(reason) => (1, reason),
         unavailable @ DiffAudit::Unavailable(_) => (3, unavailable.rejection().unwrap_or_default()),
     }
@@ -501,8 +517,9 @@ fn run_audit_diff_cli<I: IntoIterator<Item = String>>(args: I) -> i32 {
     let repo = parsed
         .repo
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let base = resolve_audit_diff_base(parsed.base.as_deref(), &repo);
     let (code, report) =
-        audit_diff_outcome(crate::merge::audit_branch_diff(&repo, &parsed.base, "HEAD"), &parsed.base);
+        audit_diff_outcome(crate::merge::audit_branch_diff(&repo, &base, "HEAD"), &base);
     println!("{report}");
     code
 }
@@ -1234,10 +1251,19 @@ mod tests {
         assert!(!is_audit_diff_invocation(argv(&["eval", "audit-diff"])));
 
         let d = parse_audit_diff_args(argv(&["audit-diff"])).unwrap();
-        assert_eq!(d, AuditDiffArgs { base: "main".into(), repo: None, help: false });
+        assert_eq!(d, AuditDiffArgs { base: None, repo: None, help: false });
 
         let p = parse_audit_diff_args(argv(&["audit-diff", "--base", "dev", "--repo=/tmp/r"])).unwrap();
-        assert_eq!(p, AuditDiffArgs { base: "dev".into(), repo: Some(PathBuf::from("/tmp/r")), help: false });
+        assert_eq!(
+            p,
+            AuditDiffArgs { base: Some("dev".into()), repo: Some(PathBuf::from("/tmp/r")), help: false }
+        );
+
+        let master_repo = tempdir().unwrap();
+        std::fs::create_dir_all(master_repo.path().join(".git/refs/heads")).unwrap();
+        std::fs::write(master_repo.path().join(".git/refs/heads/master"), "0123456789abcdef\n").unwrap();
+        assert_eq!(resolve_audit_diff_base(None, master_repo.path()), "master");
+        assert_eq!(resolve_audit_diff_base(Some("dev"), master_repo.path()), "dev");
         assert!(parse_audit_diff_args(argv(&["audit-diff", "-h"])).unwrap().help);
 
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--base"])).is_err());
@@ -1271,6 +1297,62 @@ mod tests {
             audit_diff_outcome(crate::merge::audit_branch_diff(&wt.path, "no-such-ref", "HEAD"), "no-such-ref");
         assert_eq!(code, 3, "fail closed: {report}");
         assert!(report.contains("fail-closed"), "{report}");
+    }
+
+    #[test]
+    fn audit_diff_prints_non_blocking_project_rule_warnings_with_exit_0_and_blocks_on_block_rule() {
+        use hadron_lattice::gate_rules::{
+            save_project_rules, ProjectGateRule, ProjectRulesFile, RuleSeverity, RULES_SCHEMA_VERSION,
+        };
+
+        let repo = crate::worktree::tests::git_repo();
+        save_project_rules(
+            repo.path(),
+            &ProjectRulesFile {
+                schema_version: RULES_SCHEMA_VERSION,
+                rules: vec![
+                    ProjectGateRule {
+                        id: "warn-fixme".into(),
+                        name: "Flag FIXME".into(),
+                        enabled: true,
+                        pattern: r"\bFIXME\b".into(),
+                        path_globs: vec!["**/*.rs".into()],
+                        exclude_globs: vec![],
+                        skip_tests: true,
+                        severity: RuleSeverity::Warn,
+                        message: "Track FIXME".into(),
+                    },
+                    ProjectGateRule {
+                        id: "block-todo".into(),
+                        name: "No todo!".into(),
+                        enabled: true,
+                        pattern: r"\btodo!\(".into(),
+                        path_globs: vec!["**/*.rs".into()],
+                        exclude_globs: vec![],
+                        skip_tests: true,
+                        severity: RuleSeverity::Block,
+                        message: "Finish it".into(),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        let wt = crate::worktree::ensure(repo.path(), &QuarkId::new("opus"), "01CLIRULE").unwrap();
+        std::fs::write(wt.path.join("warn.rs"), "// FIXME: revisit\npub fn x() -> u8 { 1 }\n").unwrap();
+        crate::worktree::commit_turn(&wt, "opus: warn").unwrap();
+        let (code, report) =
+            audit_diff_outcome(crate::merge::audit_branch_diff(&wt.path, "main", "HEAD"), "main");
+        assert_eq!(code, 0, "warn rule must exit 0: {report}");
+        assert!(report.contains("non-blocking warning(s)"), "{report}");
+        assert!(report.contains("Flag FIXME"), "{report}");
+
+        std::fs::write(wt.path.join("block.rs"), "pub fn y() { todo!(); }\n").unwrap();
+        crate::worktree::commit_turn(&wt, "opus: block").unwrap();
+        let (code, report) =
+            audit_diff_outcome(crate::merge::audit_branch_diff(&wt.path, "main", "HEAD"), "main");
+        assert_eq!(code, 1, "block rule must exit 1: {report}");
+        assert!(report.contains("No todo!"), "{report}");
     }
 
     #[test]

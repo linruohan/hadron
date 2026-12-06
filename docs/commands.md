@@ -71,7 +71,7 @@ Skill commands post a message carrying canonical triggers so the Gluon engine au
 | `/mode` | `/mode [@Quark] <ask\|write\|auto\|bypass>` | Set execution permission mode for a seat or global default. | `/mode @Quark bypass` |
 | `/toggle` | `/toggle @Quark` | Park or unpark a Quark — retains seat configuration while skipping turns. | `/toggle @Quark` |
 | `/bench` | `/bench <quark> [duration] [reason]` | Bench a Quark for a cooldown window (`<N>m\|h\|d\|w` or RFC3339 timestamp; default `24h`) until its quota resets. | `/bench @Quark 2d quota limit` |
-| `/unbench` | `/unbench <quark>` | Clear an active cooldown / bench for a Quark immediately. | `/unbench @Quark` |
+| `/unbench` | `/unbench <quark>` | Clear an active manual or auto-benched hard-quota cooldown for a Quark immediately. | `/unbench @Quark` |
 | `/reboot` | `/reboot [@Quark \| all]` | Force-restart resident ACP / CLI agent subprocesses. | `/reboot @Quark` |
 | `/bridge` | `/bridge [status \| update]` | Manage Antigravity Python bridge dependencies and evaluate virtual environment health. | `/bridge update` |
 | `/stop` | `/stop [@Quark \| all]` | Stop a Quark's in-flight turn and clear its queued work. | `/stop @Quark` |
@@ -97,10 +97,11 @@ Skill commands post a message carrying canonical triggers so the Gluon engine au
 | `/diff` | `/diff [@Quark]` | Summarize branch diff against base branch or working tree. | `/diff @Quark` |
 | `/gate-status` | `/gate-status` | Show which branch the Merge Gate is currently testing and time remaining. | `/gate-status` |
 | `/gate-cancel` | `/gate-cancel` | Check active merge-gate runs and show how to `/stop` or `/abandon` them. | `/gate-cancel` |
+| `/rules` | `/rules [list\|add\|remove\|enable\|disable\|preset\|test\|settings]` | Manage declarative project merge-gate rules (`.hadron/rules.json`), apply starter presets (`rust`, `typescript`, `python`, `general`), test snippets live, or open `Settings > Gate Rules`. | `/rules preset typescript` |
 | `/abandon` | `/abandon @Quark [confirm]` | Archive-tag then discard a quark's pending unmerged branch. | `/abandon @Quark confirm` |
-| `/unabandon` | `/unabandon <tag>` | Restore an archived branch from its archive tag. | `/unabandon archive/my-branch` |
-| `/revert` | `/revert` | Revert the last landed commit on `main` via `git revert`. | `/revert` |
-| `/prune` | `/prune [dry-run]` | Safely clean up merged and stale quark worktrees and branches. | `/prune` |
+| `/unabandon` | `/unabandon <branch\|tag>` | Restore an archived `quark/*` branch from its `archive/*` tag without double-prefixing. | `/unabandon quark/<seat>/<id>` |
+| `/revert` | `/revert` | Revert the last landed commit on the base branch via `git revert`. | `/revert` |
+| `/prune` | `/prune [confirm [--patch-equivalent]]` | Preview or prune merged (`-d`) and `git cherry`-verified patch-equivalent (archive + `-D`) `quark/*` branches while skipping active worktrees and sparing unmerged branches. | `/prune confirm` |
 | `/radar` | `/radar [@Quark]` | Run human intent drift radar against in-flight git diff to detect goal divergence. | `/radar @Quark` |
 | `/baseline` | `/baseline` | Snapshot pre-turn baseline test health via real `cargo test --workspace` with team thread caps, `CARGO_INCREMENTAL=0`, and lowered OS/WSL priority (Rule 5). | `/baseline` |
 | `/preview-rebase` | `/preview-rebase [@Quark]` | Dry-run rebase inspection of a quark branch onto main to preview incoming conflicts. | `/preview-rebase @Quark` |
