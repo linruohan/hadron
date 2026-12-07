@@ -254,6 +254,7 @@ impl Chamber {
                 chamber.archived_messages = archived_messages;
                 chamber.sessions = sessions;
                 chamber.cached_stats.borrow_mut().clear();
+                *chamber.cached_eval_report.borrow_mut() = None;
                 cx.notify();
             });
         })
@@ -878,12 +879,60 @@ pub(super) fn roster_cards_from_team(team: &Team) -> Vec<hadron_lattice::QuarkCa
         .collect()
 }
 
+pub(super) const EVAL_RECENT_MAX: usize = 50;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EvalCommandArgs {
+    Current,
+    Recent(usize),
+}
+
+fn eval_usage_error(reason: &str) -> String {
+    format!(
+        "Invalid `/eval` argument: {reason}. Usage: `/eval` or `/eval --recent <1..={EVAL_RECENT_MAX}>` (or `/eval <1..={EVAL_RECENT_MAX}>`)."
+    )
+}
+
+fn parse_recent_count(raw: &str) -> Result<usize, String> {
+    let n = raw
+        .parse::<usize>()
+        .map_err(|_| eval_usage_error(&format!("expected a positive integer, got `{raw}`")))?;
+    if !(1..=EVAL_RECENT_MAX).contains(&n) {
+        return Err(eval_usage_error(&format!(
+            "`{n}` is out of bounds (expected `1..={EVAL_RECENT_MAX}`)"
+        )));
+    }
+    Ok(n)
+}
+
+pub(super) fn parse_eval_args(args: &str) -> Result<EvalCommandArgs, String> {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    match tokens.as_slice() {
+        [] => Ok(EvalCommandArgs::Current),
+        [raw] => {
+            if *raw == "--recent" || *raw == "-r" {
+                return Err(eval_usage_error("missing value for `--recent`"));
+            }
+            if let Some(val) = raw.strip_prefix("--recent=") {
+                return parse_recent_count(val).map(EvalCommandArgs::Recent);
+            }
+            if raw.starts_with('-') {
+                return Err(eval_usage_error(&format!("unknown flag `{raw}`")));
+            }
+            parse_recent_count(raw).map(EvalCommandArgs::Recent)
+        }
+        ["--recent", raw] | ["-r", raw] => parse_recent_count(raw).map(EvalCommandArgs::Recent),
+        _ => Err(eval_usage_error("too many or unrecognized arguments")),
+    }
+}
+
 /// Format a concise, non-waking `Actor::Gluon` trajectory summary for `/eval`.
 /// Never begins with `@` and keeps mention-like tokens inside backticks so posting it
 /// to the field wakes no quarks.
-pub(super) fn format_eval_command_summary(
+pub(super) fn format_eval_command_summary_with_scope(
     report: &hadron_gluon::eval::TrajectoryEvalReport,
     dream: Option<&hadron_lattice::dream::DreamSummary>,
+    recent_archives: Option<usize>,
 ) -> String {
     let gate_rate = report
         .gate
@@ -894,10 +943,14 @@ pub(super) fn format_eval_command_summary(
         .cache_hit_ratio
         .map(|r| format!("{:.1}%", r * 100.0))
         .unwrap_or_else(|| "n/a".to_string());
+    let scope_label = match recent_archives {
+        Some(n) => format!(" (active + up to {n} recent archive(s))"),
+        None => String::new(),
+    };
 
     let mut lines = vec![
         format!(
-            "Trajectory Evaluation: {} turn(s) · {} event(s) · {} human msg(s) · {} broadcast(s)",
+            "Trajectory Evaluation{scope_label}: {} turn(s) · {} event(s) · {} human msg(s) · {} broadcast(s)",
             report.total_turns, report.total_events, report.human_messages, report.broadcast_count
         ),
         format!(
@@ -1019,6 +1072,22 @@ pub(super) fn perform_clear_field_with_events(
     post_events: &[Event],
 ) -> Result<(), std::io::Error> {
     std::fs::create_dir_all(session_dir)?;
+
+    // Stamp or refine an inferred session name before archiving (never overwriting a
+    // manual human `/rename`), so archived `field.jsonl` files carry a durable title.
+    if let Ok(existing_events) = io::read_events(field_path) {
+        if let Some(inferred) = hadron_lattice::should_emit_auto_session_name(&existing_events) {
+            let name_ev = Event::new(
+                Actor::Gluon,
+                None,
+                Kind::SessionName { name: inferred },
+            );
+            if let Err(e) = io::append_event(field_path, &name_ev) {
+                eprintln!("chamber: failed to append inferred session name before clear: {e}");
+                return Err(e);
+            }
+        }
+    }
 
     // Record pre-clear command event into the field before archiving.
     let pre_clear_ev = Event::new(
@@ -1560,17 +1629,21 @@ impl Chamber {
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
                 self.spawn_background_command_notice(
                     move || {
-                        let out = hadron_lattice::wsl::git_command(&repo_root)
-                            .args([
-                                "log",
-                                "-n",
-                                "5",
-                                "--numstat",
-                                "--pretty=format:HADRON_COMMIT%x09%h%x09%an%x09%s",
-                            ])
-                            .output();
+                        let mut cmd = hadron_lattice::wsl::git_command(&repo_root);
+                        cmd.args([
+                            "log",
+                            "-n",
+                            "5",
+                            "--numstat",
+                            "--pretty=format:HADRON_COMMIT%x09%h%x09%an%x09%s",
+                        ]);
+                        let out = hadron_forge::exec::run_bounded(
+                            cmd,
+                            std::time::Duration::from_secs(15),
+                            "git log timelapse",
+                        );
                         let frames = match out {
-                            Ok(res) if res.status.success() => {
+                            Ok(res) if !res.timed_out && res.success() => {
                                 let stdout = hadron_lattice::wsl::strip_wsl_noise(
                                     &String::from_utf8_lossy(&res.stdout),
                                 );
@@ -2511,22 +2584,56 @@ impl Chamber {
                 true
             }
             "eval" => {
+                let parsed = match parse_eval_args(args) {
+                    Ok(parsed) => parsed,
+                    Err(usage) => {
+                        self.post_chat_message(Actor::Gluon, usage, cx);
+                        return true;
+                    }
+                };
                 let events = self.events.clone();
                 let field_path = self.path.clone();
                 let resolved_team = resolve_team(&self.team, &self.global);
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
                 self.spawn_background_command_notice(
                     move || {
-                        let skills = resolve_skill_corpus_for_field(&field_path);
-                        let roster = roster_cards_from_team(&resolved_team);
-                        let report =
-                            hadron_gluon::eval::evaluate_field_events(&events, &roster, &skills);
-                        let dream = hadron_lattice::dream::load_dream_summary(
-                            &repo_root.join(".hadron").join("nucleus"),
-                        )
-                        .ok()
-                        .flatten();
-                        format_eval_command_summary(&report, dream.as_ref())
+                        let report_res = match parsed {
+                            EvalCommandArgs::Current => {
+                                let skills = resolve_skill_corpus_for_field(&field_path);
+                                let roster = roster_cards_from_team(&resolved_team);
+                                Ok(hadron_gluon::eval::evaluate_field_events(
+                                    &events, &roster, &skills,
+                                ))
+                            }
+                            EvalCommandArgs::Recent(recent_n) => {
+                                hadron_gluon::eval::evaluate_field_with_recent(
+                                    &field_path,
+                                    None,
+                                    recent_n,
+                                )
+                            }
+                        };
+                        match report_res {
+                            Ok(report) => {
+                                let dream = hadron_lattice::dream::load_dream_summary(
+                                    &repo_root.join(".hadron").join("nucleus"),
+                                )
+                                .ok()
+                                .flatten();
+                                let scope_note = match parsed {
+                                    EvalCommandArgs::Current => None,
+                                    EvalCommandArgs::Recent(n) => Some(n),
+                                };
+                                format_eval_command_summary_with_scope(
+                                    &report,
+                                    dream.as_ref(),
+                                    scope_note,
+                                )
+                            }
+                            Err(err) => {
+                                format!("Failed to evaluate field trajectory: {err}")
+                            }
+                        }
                     },
                     cx,
                 );
@@ -6132,9 +6239,13 @@ mod tests {
 
         let archive_path = session_dir.join("field.jsonl");
         let archived_events = io::read_events(&archive_path).expect("read archived events");
-        assert_eq!(archived_events.len(), 2);
+        assert_eq!(archived_events.len(), 3);
         assert!(matches!(archived_events[0].kind, Kind::Message { .. }));
-        match &archived_events[1].kind {
+        assert!(matches!(
+            (&archived_events[1].from, &archived_events[1].to, &archived_events[1].kind),
+            (Actor::Gluon, None, Kind::SessionName { name }) if name == "hello swarm"
+        ));
+        match &archived_events[2].kind {
             Kind::Command { cmd, exit, out_summary } => {
                 assert_eq!(cmd, "/clear");
                 assert_eq!(*exit, 0);
@@ -6330,7 +6441,7 @@ mod tests {
             },
         };
 
-        let without_dream = format_eval_command_summary(&report, None);
+        let without_dream = format_eval_command_summary_with_scope(&report, None, None);
         assert!(!without_dream.trim_start().starts_with('@'));
         assert!(without_dream.contains("9 turn(s) · 42 event(s)"));
         assert!(without_dream.contains("1 double-wake(s) · 0 skill misfire(s) · 2 legacy misfire(s) prevented"));
@@ -6350,9 +6461,31 @@ mod tests {
             cold_notes: vec![],
             timestamp: 1_700_000_000,
         };
-        let with_dream = format_eval_command_summary(&report, Some(&dream));
+        let with_dream = format_eval_command_summary_with_scope(&report, Some(&dream), None);
         assert!(!with_dream.trim_start().starts_with('@'));
         assert!(with_dream.contains("18 notes scanned · 1 dead link(s) · 0 duplicate slug(s) · 2 stale worktree(s) · 1 orphan(s)"));
+
+        let scoped = format_eval_command_summary_with_scope(&report, None, Some(5));
+        assert!(!scoped.trim_start().starts_with('@'));
+        assert!(scoped.starts_with("Trajectory Evaluation (active + up to 5 recent archive(s)): 9 turn(s)"));
+    }
+
+    #[test]
+    fn parse_eval_args_handles_current_recent_and_invalid_inputs() {
+        assert_eq!(parse_eval_args(""), Ok(EvalCommandArgs::Current));
+        assert_eq!(parse_eval_args("   "), Ok(EvalCommandArgs::Current));
+        assert_eq!(parse_eval_args("1"), Ok(EvalCommandArgs::Recent(1)));
+        assert_eq!(parse_eval_args("5"), Ok(EvalCommandArgs::Recent(5)));
+        assert_eq!(parse_eval_args("50"), Ok(EvalCommandArgs::Recent(50)));
+        assert_eq!(parse_eval_args("--recent 5"), Ok(EvalCommandArgs::Recent(5)));
+        assert_eq!(parse_eval_args("--recent=10"), Ok(EvalCommandArgs::Recent(10)));
+        assert_eq!(parse_eval_args("-r 3"), Ok(EvalCommandArgs::Recent(3)));
+
+        for bad in ["0", "51", "-1", "--recent", "-r", "--recent 0", "--recent 51", "--recent=abc", "--foo 5", "abc", "5 10"] {
+            let err = parse_eval_args(bad).expect_err(&format!("expected usage error for `{bad}`"));
+            assert!(!err.trim_start().starts_with('@'), "usage notice must never wake quarks: {err}");
+            assert!(err.contains("Usage: `/eval`"), "missing usage hint for `{bad}`: {err}");
+        }
     }
 
     #[test]
@@ -6970,12 +7103,18 @@ mod tests {
         assert!(fork_field.exists());
 
         let persisted = io::read_events(&fork_field).unwrap();
-        assert_eq!(persisted.len(), 2);
+        assert_eq!(persisted.len(), 3);
         assert_eq!(persisted[0].id, ev1.id);
         assert_eq!(persisted[1].id, ev2.id);
+        assert!(matches!(
+            (&persisted[2].from, &persisted[2].to, &persisted[2].kind),
+            (Actor::Gluon, None, Kind::SessionName { name }) if name == &fork.name
+        ));
 
         let listed = crate::model::list_sessions(&sessions_dir);
-        assert!(listed.iter().any(|s| s.id == fork.fork_id));
+        assert!(listed
+            .iter()
+            .any(|s| s.id == fork.fork_id && s.name.as_deref() == Some(fork.name.as_str())));
     }
 
     #[test]
@@ -7213,6 +7352,80 @@ error: could not compile `hadron` (lib test) due to 1 previous error
         )
         .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn perform_clear_field_with_events_stamps_inferred_name_without_overwriting_explicit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hadron_dir = tmp.path().join(".hadron");
+        std::fs::create_dir_all(&hadron_dir).unwrap();
+
+        // 1. Unnamed substantive session gets an inferred Gluon SessionName stamped before archive.
+        let field_unnamed = hadron_dir.join("field_unnamed.jsonl");
+        io::append_event(
+            &field_unnamed,
+            &Event::new(
+                Actor::Human,
+                None,
+                Kind::Message {
+                    body: "@orchestrator Fix session naming across chamber archives".to_string(),
+                },
+            ),
+        )
+        .unwrap();
+        let session_unnamed = hadron_dir.join("sessions").join("20261206_070000");
+        perform_clear_field_with_events(&field_unnamed, &session_unnamed, "20261206_070000", &[])
+            .unwrap();
+        let archived = io::read_events(&session_unnamed.join("field.jsonl")).unwrap();
+        let stamped: Vec<&Event> = archived
+            .iter()
+            .filter(|e| matches!(e.kind, Kind::SessionName { .. }))
+            .collect();
+        assert_eq!(stamped.len(), 1);
+        assert_eq!(stamped[0].from, Actor::Gluon);
+        assert_eq!(stamped[0].to, None);
+        assert_eq!(
+            hadron_lattice::explicit_session_name(&archived).as_deref(),
+            Some("Fix session naming across chamber archives")
+        );
+
+        // 2. Explicitly named session keeps its existing SessionName with no extra event appended.
+        let field_named = hadron_dir.join("field_named.jsonl");
+        io::append_event(
+            &field_named,
+            &Event::new(
+                Actor::Human,
+                None,
+                Kind::Message {
+                    body: "@orchestrator Fix session naming across chamber archives".to_string(),
+                },
+            ),
+        )
+        .unwrap();
+        io::append_event(
+            &field_named,
+            &Event::new(
+                Actor::Human,
+                None,
+                Kind::SessionName {
+                    name: "Manual Custom Title".to_string(),
+                },
+            ),
+        )
+        .unwrap();
+        let session_named = hadron_dir.join("sessions").join("20261206_080000");
+        perform_clear_field_with_events(&field_named, &session_named, "20261206_080000", &[])
+            .unwrap();
+        let archived_named = io::read_events(&session_named.join("field.jsonl")).unwrap();
+        let named_events: Vec<&Event> = archived_named
+            .iter()
+            .filter(|e| matches!(e.kind, Kind::SessionName { .. }))
+            .collect();
+        assert_eq!(named_events.len(), 1);
+        assert_eq!(
+            hadron_lattice::explicit_session_name(&archived_named).as_deref(),
+            Some("Manual Custom Title")
+        );
     }
 
     #[test]
@@ -8096,12 +8309,19 @@ fn fork_field_session(
     let ev = resolve_event_by_id_or_prefix(events, target_event, true)?;
     let target_ulid = ev.id;
     let fork_name = format!("fork-{}", &target_ulid.to_string()[..8]);
-    let (fork_meta, forked_events) = hadron_lattice::TimeTravelEngine::fork_session(
+    let (fork_meta, mut forked_events) = hadron_lattice::TimeTravelEngine::fork_session(
         "current",
         events,
         Some(target_ulid),
         &fork_name,
     );
+    forked_events.push(Event::new(
+        Actor::Gluon,
+        None,
+        Kind::SessionName {
+            name: fork_name.clone(),
+        },
+    ));
     let mut payload = String::new();
     for item in &forked_events {
         let line = serde_json::to_string(item)
@@ -8897,7 +9117,7 @@ fn resolve_radar_check_path(
 }
 
 /// Validates `base` via `hadron_gatekeeper::is_safe_git_ref` before running
-/// `git diff <base>...HEAD` for `/radar`.
+/// `git diff <base>...HEAD --` for `/radar`.
 fn collect_drift_diff_for_radar(
     check_path: &std::path::Path,
     base: &str,
@@ -8905,15 +9125,21 @@ fn collect_drift_diff_for_radar(
     if !hadron_gatekeeper::is_safe_git_ref(base) {
         return Err(format!("refusing to run git diff against unsafe base git ref `{base}`"));
     }
-    let out = hadron_lattice::wsl::git_command(check_path)
-        .args(["diff", &format!("{base}...HEAD")])
-        .output()
-        .map_err(|e| format!("failed to run git diff against `{base}`: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let mut cmd = hadron_lattice::wsl::git_command(check_path);
+    cmd.args(["diff", &format!("{base}...HEAD"), "--"]);
+    let out = hadron_forge::exec::run_bounded(
+        cmd,
+        std::time::Duration::from_secs(15),
+        "radar-git-diff",
+    )
+    .map_err(|e| format!("failed to run git diff against `{base}`: {e}"))?;
+    if !out.success() {
+        let stderr = out.stderr_lossy().trim().to_string();
         return Err(format!(
             "git diff `{base}...HEAD` failed ({}): {}",
-            out.status,
+            out.code
+                .map(|c| format!("exit {c}"))
+                .unwrap_or_else(|| if out.timed_out { "timed out".to_string() } else { "terminated".to_string() }),
             if stderr.is_empty() { "no stderr" } else { &stderr }
         ));
     }

@@ -5,6 +5,76 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.81] - 2026-12-06
+
+### Changed
+- **Cross-Crate WSL `PATH` SSOT Unification & Bounded Audio Tone Subprocesses (`hadron-lattice`, `hadron-gatekeeper`, `hadron-forge`, `hadron-gluon`, `hadron-chamber`)**:
+  - Exposed SSOT `wsl_path_env_for_home`, `wsl_shell_path_export`, and `wsl_program_probe_script` from `crates/hadron-lattice/src/wsl.rs` backed by `WSL_USER_BIN_DIRS` / `WSL_SYSTEM_BIN_DIRS` (plus newest NVM `bin` and trailing `:$PATH`), and replaced all three drifted hardcoded WSL `PATH` copies in `crates/hadron-gatekeeper/src/sandbox.rs`, `crates/hadron-forge/src/exec.rs`, and `crates/hadron-gluon/src/adapter/cli.rs`.
+  - Bounded `play_audio_tone` subprocesses (`sh`, `osascript`, `powershell.exe`) in `crates/hadron-chamber/src/sys.rs` via `hadron_forge::exec::run_bounded` with a clamped duration-aware deadline (`audio_tone_deadline`).
+
+### Fixed
+- **Repo-Backed `#[cfg(test)]` Resolution & `InvariantLinter` Line-Number Accuracy (`hadron-gatekeeper`)**:
+  - Fixed the `+1` line-number off-by-one bug in `InvariantLinter::lint_diff_split_in_repo` (`crates/hadron-gatekeeper/src/invariant_linter.rs`) via `.saturating_sub(1)` on `@@ ... +N` hunk headers (matching `RedTeamAuditor`).
+  - Added additive repo-aware `InvariantLinter::lint_diff_split_in_repo` / `lint_diff_in_repo` and `RedTeamAuditor::audit_diff_in_repo` wired through `audit_diff_text_for_repo` (`crates/hadron-gatekeeper/src/merge.rs`), loading per-file `#[cfg(test)]` line masks via `is_safe_relative_rs_path` / `load_repo_rs_cfg_test_mask` with traversal/symlink-escape rejection and multi-line `BraceScanState` tracking (`crates/hadron-gatekeeper/src/cfg_test.rs`). Eliminates deep test-hunk false positives across `InvariantLinter` (including `skip_tests` project rules) and non-secret `RedTeamAuditor` heuristics while preserving Critical secret scanning in tests and offline diff-only fallback.
+
+## [0.33.80] - 2026-12-06
+
+### Added
+- **Extended Merge-Gate `InvariantLinter` Guards (`hadron-gatekeeper`)**:
+  - Extended `UI Render-Thread I/O Guard` (`has_ui_subprocess_call`) in `crates/hadron-gatekeeper/src/invariant_linter.rs` to block `git_command(`, `wsl_aware_command(`, `hidden_powershell_`, `.output()`, and subprocess `.status()` calls across Chamber UI paths and UI-thread methods while ignoring comments/strings/`#[cfg(test)]` and non-subprocess `.status()` getters.
+  - Promoted `Unguarded Git Diff Separator Guard` (`has_unguarded_git_diff`) blocking added production Rust lines invoking `git diff` with dynamic ref/range arguments without `"--"` across slice literals and `.arg()` chains.
+
+### Changed
+- **Unified GUI/CLI Self-Update Pipeline & Bounded Chamber Subprocesses (`hadron-chamber`)**:
+  - Consolidated `InstallMethod`, `detect_install_method_from_path`, `HOMEBREW_UPDATE_GUIDANCE`, Windows `.exe.old` overwrite/rollback helpers, installer download-with-404-fallback, and installer exec command construction into SSOT `crates/hadron-chamber/src/headless_runner.rs` (re-exported by `crates/hadron-chamber/src/app/update.rs`), fixing Homebrew guidance and Windows `.exe.old` rollback in `hadron update`.
+  - Bounded `is_release_build_ready` (`20s`), `perform_binary_install` (`300s`), `perform_cargo_install` (`1800s`), `/timelapse` `git log` (`15s`), `/radar` `git diff` (`15s`), and `open_path_or_url_blocking` `wslpath -w` (`5s`) via `hadron_forge::exec::run_bounded`, and pruned dead zero-caller `verify_sha256_manifest` from `update.rs`.
+
+### Fixed
+- **Dangling-Symlink Jail Fix, Absolute Nucleus Read Telemetry & `git diff --` Closure (`hadron-forge`, `hadron-forge-mcp`, `hadron-gluon`, `hadron-chamber`)**:
+  - Replaced `Path::exists()` walks in `hadron_forge::file::canonicalize_allowing_missing` (`crates/hadron-forge/src/file.rs`) with `std::fs::symlink_metadata` so dangling leaf or parent symlinks inside the worktree are rejected with `ForgeError::OutsideRoot`.
+  - Updated `ForgeMcpServer::nucleus_note_slug` (`crates/hadron-forge-mcp/src/tools/inspect.rs`) to resolve via `resolve_jailed_path` and strip canonical `nucleus_root`, ensuring absolute worktree nucleus reads record usage telemetry.
+  - Closed all remaining unguarded `git diff` sites with `is_safe_git_ref` and `"--"` across `crates/hadron-forge-mcp/src/tools/exec.rs`, `crates/hadron-gluon/src/{engine/run,merge,worktree}.rs`, and `crates/hadron-chamber/src/{vcs,app/actions}.rs`, and bounded `reap_build_artifacts_wsl` (`60s` via `run_bounded`).
+  - Hardened `open_path_or_url_blocking` PowerShell `Start-Process` quoting in `crates/hadron-chamber/src/sys.rs` via SSOT `escape_powershell_single_quoted`.
+- **WSL Probe Timeout Non-Caching, PATH SSOT & Bounded `wsl.exe kill` (`hadron-lattice`)**:
+  - Propagated `timed_out` through `resolve_wsl_program_path_probe` into `should_run_in_wsl` (`WSL_ROUTE_CACHE`) and replaced `OnceLock` in `list_installed_wsl_distros` with a poison-resilient `Mutex<Option<Vec<String>>>` cache (`get_or_probe_slot` / `get_or_probe_map`) so WSL2 cold-boot timeouts never permanently poison route or distro caches (`crates/hadron-lattice/src/wsl.rs`).
+  - Deduplicated WSL bin directory lists and duplicated doc comments into SSOT `WSL_USER_BIN_DIRS` / `WSL_SYSTEM_BIN_DIRS` + `wsl_program_probe_script`, and bounded Windows `wsl.exe --exec kill` (`-0`, `-TERM`, `-KILL`) calls in `crates/hadron-lattice/src/sys/{inspect,process}.rs` (`5s` deadline).
+
+## [0.33.79] - 2026-12-06
+
+### Added
+- **Zero-Cargo `hadron_forge_audit_diff` MCP Tool & Worktree-Internal Path Relativisation (`hadron-forge`, `hadron-forge-mcp`, `hadron-gluon`)**:
+  - Updated `hadron_forge::file::resolve` (`crates/hadron-forge/src/file.rs`) to accept worktree-internal absolute paths whose canonical existing ancestor lies inside `canonicalize(root.path())` while continuing to reject outside-root and symlink-escaping absolute paths (`ForgeError::OutsideRoot`), and simplified `crates/hadron-gluon/src/adapter/local_tools.rs` to delegate directly to `hadron-forge` (keeping `relativise_for_git_diff` for `git diff`).
+  - Added read-only `hadron_forge_audit_diff` to `gate_router` (`ToolFilter::default_profile()`) in `crates/hadron-forge-mcp/src/tools/gate.rs`, validating `base` via `is_safe_git_ref` + `arg_is_jailed`, running bounded `git diff` via `wsl_aware_command` + `run_bounded`, and evaluating `RedTeamAuditor`, `InvariantLinter`, and `.hadron/rules.json` via `audit_diff_text_for_repo` without running `cargo test`.
+  - Synced `AVAILABLE_FORGE_TOOLS_DESCRIPTION` in `crates/hadron-gluon/src/adapter/prompt/mod.rs` with `hadron_forge_audit_diff` and omitted `ToolFilter::default_profile()` tools.
+- **Multi-Session `/eval --recent N` & Chamber Stats Eval Scope Toggle (`hadron-chamber`)**:
+  - Extended Chamber `/eval` (`crates/hadron-chamber/src/app/actions.rs`, `crates/hadron-chamber/src/text.rs`) to accept optional `--recent <N>` / `-r <N>` / `<N>` (`1..=50`), delegating strictly off-thread to `hadron_gluon::eval::evaluate_field_with_recent` with non-waking usage error feedback on invalid inputs.
+  - Added `EvalScope` (`Current`, `Recent5`, `Recent10`) and scope-keyed `CachedEvalReport` with `Current` / `Last 5` / `Last 10` capsule filter pills and off-thread evaluation in `ChatTab::Stats` (`crates/hadron-chamber/src/app/mod.rs`, `crates/hadron-chamber/src/app/render/stats.rs`).
+
+### Fixed
+- **DreamDaemon Cold-Note Observation Window & Bounded WSL/Host Probe Subprocesses (`hadron-lattice`, `hadron-gatekeeper`, `hadron-gluon`)**:
+  - Added optional `tracking_started_epoch_secs` and `telemetry_started_epoch_secs()` to schema-v1 `NucleusUsageLedger` (`crates/hadron-lattice/src/nucleus_usage.rs`, removing unwired `record_note_open`) and gated `DreamDaemon::run_cycle_at` (`crates/hadron-gluon/src/dream_daemon.rs`) so `cold_notes` are only reported once telemetry spans `>= cold_note_days`.
+  - Routed remaining probe subprocesses in `crates/hadron-lattice/src/wsl.rs`, `crates/hadron-gatekeeper/src/sandbox.rs`, `crates/hadron-gluon/src/env/sccache.rs`, and `crates/hadron-gluon/src/worktree/build_cache.rs` through SSOT `hadron_lattice::sys::process::run_bounded`.
+- **UI Picker Relocation, PowerShell Dialog Escaping & Merge Git-Ref Guards (`hadron-chamber`, `hadron-gluon`)**:
+  - Relocated OS dialog picker subprocesses (`fallback_pick_image`, `fallback_pick_directory`, `pick_directory_at`, `wsl_to_linux`) from UI-guarded `crates/hadron-chamber/src/app/widgets.rs` into `crates/hadron-chamber/src/sys.rs`, bounded `wslpath` via `run_bounded`, and escaped single quotes and CR/LF via `escape_powershell_single_quoted` across both `OpenFileDialog` and `FolderBrowserDialog` scripts.
+  - Guarded all merge/land/sync/ff_only/coupled entrypoints in `crates/hadron-gluon/src/merge.rs` (`validate_git_refs`) and all branch diff sites in `crates/hadron-gluon/src/engine/merge.rs` (`safe_branch_diff_range` + `--`) with `hadron_gatekeeper::is_safe_git_ref`.
+
+## [0.33.78] - 2026-12-06
+
+### Added
+- **Automatic Session Naming, Retroactive Archive Titles & Live Session Menu (`hadron-lattice`, `hadron-gluon`, `hadron-chamber`)**:
+  - Added pure, zero-I/O, UTF-8 char-boundary-safe SSOT session title inference (`explicit_session_name`, `has_manual_session_name`, `infer_session_name`, `resolve_session_name`, `should_emit_auto_session_name`, `truncate_title`) in `crates/hadron-lattice/src/session_title.rs`, prioritizing manual human `/rename`, authored dated plan slugs for `/evolve`/`/plan`/`/brainstorm` sessions, cleaned substantive prompts (stripping `@mentions`, `@path` attachments, workflow boilerplate, and code fences), `**Done**:` headlines, human workflow fallback before `Kind::Assign` echoes, and scheduled tasks while leaving trivial greetings on timestamp fallback.
+  - Wired `Engine::maybe_emit_auto_session_name` into `Engine::finish_turn_with_gate` (`crates/hadron-gluon/src/engine/turn.rs`) to automatically append non-waking `Actor::Gluon` `Kind::SessionName` events on completed turns (idempotent once stabilized, refining when dated plan slugs land, and never overwriting manual `Actor::Human` renames).
+  - Updated `hadron-chamber` (`crates/hadron-chamber/src/{model/mod,app/widgets,app/actions}.rs`) to resolve historical and live session titles retroactively, display `<name> · <Mon DD>` (`SessionInfo::menu_label`) in the 3-line App Menu → `Sessions` submenu, surface the live session title in App Menu → `Rename` purely from in-memory `chamber.events` (zero disk I/O), refine/stamp auto-names before archiving on `/clear`, and stamp `Kind::SessionName` on `/fork-field`.
+
+### Changed
+- **Schema-Versioned `SessionsIndexCache` Unification (`hadron-chamber`, `hadron-lattice`)**:
+  - Exported `hadron_lattice::json_store::check_schema_version` as SSOT and froze `SESSIONS_INDEX_SCHEMA_VERSION = 1` on `SessionsIndexCache` (`crates/hadron-chamber/src/model/mod.rs`) with automatic legacy v0 rebuild, forward-version non-overwrite protection, atomic persistence via `write_json_atomic`, deleted-session pruning, and shared `open_sessions_cache`/`prune_and_save_sessions_cache` wiring across both `list_sessions_with_cache` and `load_archives_and_sessions_with_cache`.
+
+### Fixed
+- **Remaining Subprocess Bounding & Dynamic Default Branch Detection (`hadron-forge`, `hadron-gluon`)**:
+  - Bounded all 5 git `.output()` calls in `crates/hadron-forge/src/peers.rs` via `crate::exec::run_bounded` (`Stdio::null()`, `GIT_TERMINAL_PROMPT=0`, `WSLENV` on Windows WSL UNC) and replaced hardcoded `"main..HEAD"` literals with `detect_default_branch` (`origin/HEAD` → `main` → `master` → `"main"`, validated with `hadron_gatekeeper::is_safe_git_ref`).
+  - Bounded `probe_cli_models` host and Windows `wsl.exe` probes (`crates/hadron-gluon/src/adapter/cli.rs`, 15s), `fetch_and_cache_registry` `curl` (`crates/hadron-gluon/src/adapter/registry/loader.rs`, 10s), and `heal_rebase_conflicts` `git rebase --continue` (`crates/hadron-gluon/src/merge/ast_healer.rs`, `GIT_DEADLINE`) through SSOT `hadron_lattice::sys::process::run_bounded`.
+
 ## [0.33.77] - 2026-12-05
 
 ### Added

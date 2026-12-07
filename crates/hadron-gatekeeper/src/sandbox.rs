@@ -28,12 +28,18 @@ pub fn is_bwrap_available() -> bool {
     use std::sync::OnceLock;
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
-        Path::new("/usr/bin/bwrap").exists()
-            && Command::new("/usr/bin/bwrap")
-                .args(["--ro-bind", "/", "/", "true"])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
+        if !Path::new("/usr/bin/bwrap").exists() {
+            return false;
+        }
+        let mut cmd = Command::new("/usr/bin/bwrap");
+        cmd.args(["--ro-bind", "/", "/", "true"]);
+        hadron_lattice::sys::process::run_bounded(
+            cmd,
+            std::time::Duration::from_secs(5),
+            "bwrap-probe",
+        )
+        .map(|o| o.success())
+        .unwrap_or(false)
     })
 }
 
@@ -129,11 +135,7 @@ pub fn build_bwrap_args(
         }
         bwrap.extend(["--setenv".to_string(), "HOME".to_string(), home.clone()]);
         let mut sandbox_path = hadron_lattice::wsl::wsl_user_path_env(&effective_work_dir)
-            .unwrap_or_else(|| {
-                format!(
-                    "{home}/.local/bin:{home}/.cargo/bin:{home}/.gemini/antigravity-cli/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
-                )
-            });
+            .unwrap_or_else(|| hadron_lattice::wsl::wsl_path_env_for_home(&home));
         if program.starts_with('/') {
             if let Some(parent) = Path::new(program).parent().and_then(|p| p.to_str()) {
                 if !parent.is_empty() && !sandbox_path.split(':').any(|d| d == parent) {
@@ -896,6 +898,17 @@ mod tests {
             assert!(expected.is_dir(), "expected {} to be pre-created", expected.display());
             let expected_str = expected.to_string_lossy().replace('\\', "/");
             assert!(bwrap_args.contains(&expected_str));
+        }
+
+        // Non-/home worktree fallback PATH must still include all SSOT WSL user/system bin dirs
+        if let Some(path_idx) = bwrap_args.windows(3).position(|w| w[0] == "--setenv" && w[1] == "PATH") {
+            let path_val = &bwrap_args[path_idx + 2];
+            for dir in hadron_lattice::wsl::WSL_USER_BIN_DIRS {
+                assert!(
+                    path_val.contains(dir),
+                    "bwrap fallback PATH missing SSOT dir {dir}: {path_val}"
+                );
+            }
         }
     }
 }

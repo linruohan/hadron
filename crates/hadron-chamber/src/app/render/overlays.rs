@@ -20,6 +20,57 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.81",
+        date: Some("2026-12-06"),
+        added: &[],
+        changed: &[
+            "Cross-Crate WSL PATH SSOT Unification & Bounded Audio Tone Subprocesses (hadron-lattice, hadron-gatekeeper, hadron-forge, hadron-gluon, hadron-chamber): Exposed wsl_path_env_for_home, wsl_shell_path_export, and wsl_program_probe_script from hadron_lattice::wsl, unified all three drifted WSL PATH copies in sandbox.rs, exec.rs, and adapter/cli.rs, and bounded play_audio_tone subprocesses via run_bounded",
+        ],
+        fixed: &[
+            "Repo-Backed #[cfg(test)] Resolution & InvariantLinter Line-Number Accuracy (hadron-gatekeeper): Fixed the +1 line-number off-by-one in InvariantLinter::lint_diff_split_in_repo and wired audit_diff_text_for_repo to load traversal/symlink-safe per-file #[cfg(test)] masks with multi-line BraceScanState tracking, eliminating deep test-hunk false positives while keeping Critical secret scanning active",
+        ],
+    },
+    Release {
+        version: "0.33.80",
+        date: Some("2026-12-06"),
+        added: &[
+            "Extended Merge-Gate InvariantLinter Guards (hadron-gatekeeper): Extended UI Render-Thread I/O Guard to block git_command(, wsl_aware_command(, hidden_powershell_, .output(), and subprocess .status() calls (exempting non-subprocess status getters and #[cfg(test)]), and promoted Unguarded Git Diff Separator Guard blocking dynamic git diff invocations without '--'",
+        ],
+        changed: &[
+            "Unified GUI/CLI Self-Update Pipeline & Bounded Chamber Subprocesses (hadron-chamber): Consolidated InstallMethod detection, Homebrew guidance, Windows .exe.old prepare/rollback, and installer fetch/exec helpers into SSOT headless_runner.rs (re-exported by update.rs), bounded update/timelapse/radar/wslpath subprocesses via run_bounded, and pruned dead verify_sha256_manifest",
+        ],
+        fixed: &[
+            "Dangling-Symlink Jail Fix, Absolute Nucleus Read Telemetry & git diff -- Closure (hadron-forge, hadron-forge-mcp, hadron-gluon, hadron-chamber): Inspected symlink_metadata in canonicalize_allowing_missing to reject dangling leaf/parent symlinks with OutsideRoot, resolved absolute nucleus note paths in ForgeMcpServer::nucleus_note_slug for usage telemetry, closed all remaining git diff calls with is_safe_git_ref and '--', bounded reap_build_artifacts_wsl (60s), and hardened Start-Process quoting via escape_powershell_single_quoted",
+            "WSL Probe Timeout Non-Caching, PATH SSOT & Bounded wsl.exe kill (hadron-lattice): Propagated timed_out from resolve_wsl_program_path_probe into should_run_in_wsl and replaced list_installed_wsl_distros OnceLock with a poison-resilient Mutex cache that skips persistence on timeout, deduplicated WSL_USER_BIN_DIRS / WSL_SYSTEM_BIN_DIRS SSOT, and bounded Windows wsl.exe kill calls in sys/{inspect,process}.rs (5s)",
+        ],
+    },
+    Release {
+        version: "0.33.79",
+        date: Some("2026-12-06"),
+        added: &[
+            "Zero-Cargo hadron_forge_audit_diff MCP Tool & Worktree-Internal Path Relativisation (hadron-forge, hadron-forge-mcp, hadron-gluon): Auto-allowed canonicalized worktree-internal absolute paths in hadron_forge::file::resolve while preserving OutsideRoot for symlink escapes and outside paths, added fast zero-cargo hadron_forge_audit_diff MCP tool (is_safe_git_ref + wsl_aware_command + run_bounded + audit_diff_text_for_repo) in ToolFilter::default_profile(), and synced AVAILABLE_FORGE_TOOLS_DESCRIPTION",
+            "Multi-Session /eval --recent N & Chamber Stats Eval Scope Toggle (hadron-chamber): Extended /eval to parse optional --recent <N> / -r <N> / <N> (1..=50) off-thread via evaluate_field_with_recent and added Current / Last 5 / Last 10 EvalScope filter pills with scope-keyed off-thread caching in ChatTab::Stats",
+        ],
+        changed: &[],
+        fixed: &[
+            "DreamDaemon Cold-Note Observation Window & Bounded WSL/Host Probe Subprocesses (hadron-lattice, hadron-gatekeeper, hadron-gluon): Tracked tracking_started_epoch_secs on schema-v1 NucleusUsageLedger (pruning unwired record_note_open), gated DreamDaemon cold_notes until usage telemetry spans >= cold_note_days, and bounded remaining probe subprocesses in wsl.rs, sandbox.rs, sccache.rs, and build_cache.rs via run_bounded",
+            "UI Picker Relocation, PowerShell Dialog Escaping & Merge Git-Ref Guards (hadron-chamber, hadron-gluon): Relocated OS dialog pickers from UI-guarded app/widgets.rs into sys.rs with 5s-bounded wslpath and single-quote/CR/LF PowerShell escaping across OpenFileDialog and FolderBrowserDialog, and guarded merge/land/sync/ff_only/coupled entrypoints and engine/merge.rs diff ranges with is_safe_git_ref and '--'",
+        ],
+    },
+    Release {
+        version: "0.33.78",
+        date: Some("2026-12-06"),
+        added: &[
+            "Automatic Session Naming, Retroactive Archive Titles & Live Session Menu (hadron-lattice, hadron-gluon, hadron-chamber): Added pure zero-I/O UTF-8-safe session_title inference SSOT (preferring manual /rename, authored plan slugs, cleaned prompts stripping @mentions/@paths/boilerplate, Done summaries, and workflow fallbacks), wired non-waking Gluon auto SessionName emission on completed turns, retroactively named all historical archives in the 3-line Sessions menu (<name> · <Mon DD>), surfaced the live session title in Rename purely from memory, and stamped titles on /clear and /fork-field",
+        ],
+        changed: &[
+            "Schema-Versioned SessionsIndexCache Unification (hadron-chamber, hadron-lattice): Exported check_schema_version as SSOT and froze SESSIONS_INDEX_SCHEMA_VERSION = 1 on SessionsIndexCache with legacy v0 rebuild, forward-version non-overwrite guard, atomic write_json_atomic persistence, stale-entry pruning, and unified cache population across startup/reload and /sessions",
+        ],
+        fixed: &[
+            "Remaining Subprocess Bounding & Dynamic Default Branch Detection (hadron-forge, hadron-gluon): Bounded all 5 peers.rs git calls via run_bounded and replaced hardcoded main..HEAD with safe detect_default_branch (origin/HEAD -> main -> master), and bounded probe_cli_models (host + WSL), fetch_and_cache_registry curl, and ast_healer git rebase --continue via SSOT run_bounded",
+        ],
+    },
+    Release {
         version: "0.33.77",
         date: Some("2026-12-05"),
         added: &[
