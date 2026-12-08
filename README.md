@@ -59,6 +59,12 @@ Source builds require Rust `1.93+` (pinned `gpui_util` uses `[T]::as_array`, sta
 cargo install --locked --git https://github.com/s0lda/hadron.git hadron
 ```
 
+For headless Linux servers or CI runners without Vulkan/X11/Wayland, install the CLI/daemon/MCP binaries without GPUI:
+
+```bash
+cargo install --locked --git https://github.com/s0lda/hadron.git hadron --no-default-features
+```
+
 </details>
 
 ### 2. Run in Any Git Repository
@@ -69,11 +75,11 @@ hadron init     # initializes .hadron/ and detects local CLI/ACP agents and API 
 hadron          # launches the desktop workspace and spawns hadron-gluon
 ```
 
-Or run headlessly from the terminal or CI:
+Or run headlessly from the terminal or CI (waking a running `hadron-gluon` over RPC, with optional `--wait`, `--timeout <secs>`, `--repo <path>`, and `--json`):
 
 ```bash
-hadron run "Add unit tests for the request parser"
-hadron ci --plan .hadron/docs/plans/<plan>.md
+hadron run --wait "Add unit tests for the request parser"
+hadron ci --plan .hadron/docs/plans/<plan>.md --wait --timeout 600 --json
 ```
 
 ---
@@ -84,13 +90,19 @@ You do not need to adopt the desktop app to use Hadron's core guards.
 
 ### Diff & Invariant Auditing in CI or Git Hooks
 
-Run fail-closed secret scanning, built-in invariant checks, and repo-specific `.hadron/rules.json` rules against any branch without starting a daemon or compiling your project:
+Run fail-closed secret scanning, built-in invariant checks, and repo-specific `.hadron/rules.json` rules against any branch, staged diff, or working tree without starting a daemon or compiling your project:
 
 ```bash
-hadron-gluon audit-diff --base main
+hadron-gluon rules init rust              # seed .hadron/rules.json (rust|typescript|python|general)
+hadron-gluon rules list                   # inspect active repo gate rules (--json supported)
+hadron-gluon rules validate               # verify schema and regexes fail-closed
+hadron-gluon audit-diff --staged          # pre-commit hook: audit staged changes
+hadron-gluon audit-diff --working-tree    # audit uncommitted tracked & untracked edits locally
+hadron-gluon audit-diff --base main --format github --strict  # GitHub Actions annotations
+hadron-gluon audit-diff --base main --format json             # structured JSON report
 ```
 
-Exit codes: `0` clean (or non-blocking warnings only), `1` blocking finding, `2` CLI usage error, `3` git diff or audit unavailable.
+Exit codes: `0` clean (or non-blocking warnings only, unless `--strict`), `1` blocking finding (or warnings under `--strict`), `2` CLI usage error, `3` git diff or audit unavailable.
 
 ### Content-Addressed AST Editing via MCP
 

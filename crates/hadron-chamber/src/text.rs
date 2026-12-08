@@ -1696,12 +1696,19 @@ pub fn format_live_rule_test_markdown(
 /// The markdown `/theme` prints.
 #[cfg(test)]
 pub fn theme_body(arg: &str, current: crate::config::ThemePreset) -> String {
-    let active_custom = crate::theme::active_custom_theme();
-    let active_pair = active_custom
-        .as_ref()
-        .map(|c| (c.id.as_str(), c.name.as_str()));
-    let custom_themes = crate::theme::load_custom_themes();
-    theme_body_with_custom_themes(arg, current, active_pair, &custom_themes)
+    #[cfg(feature = "gui")]
+    {
+        let active_custom = crate::theme::active_custom_theme();
+        let active_pair = active_custom
+            .as_ref()
+            .map(|c| (c.id.as_str(), c.name.as_str()));
+        let custom_themes = crate::theme::load_custom_themes();
+        theme_body_with_custom_themes(arg, current, active_pair, &custom_themes)
+    }
+    #[cfg(not(feature = "gui"))]
+    {
+        theme_body_with_custom_themes(arg, current, None, &[])
+    }
 }
 
 /// What `/add-skill`'s captured `Arity::Body` argument turned out to name.
@@ -4557,6 +4564,78 @@ mod tests {
         let clean = evaluate_live_rule_sample(&file.rules, "src/index.ts", "const x = 42;").unwrap();
         assert!(clean.blocks.is_empty() && clean.warnings.is_empty());
         assert!(format_live_rule_test_markdown("src/index.ts", &clean).contains("PASS"));
+    }
+
+    #[test]
+    fn docs_commands_md_stays_in_parity_with_commands_table() {
+        let docs_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates dir")
+            .parent()
+            .expect("repo root")
+            .join("docs/commands.md");
+        let content = std::fs::read_to_string(&docs_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", docs_path.display()));
+
+        let mut documented = std::collections::BTreeSet::new();
+        for line in content.lines() {
+            let trimmed = line.trim_start();
+            if !trimmed.starts_with('|') {
+                continue;
+            }
+            let Some(first_col) = trimmed.split('|').nth(1).map(str::trim) else {
+                continue;
+            };
+            if first_col.is_empty()
+                || first_col.eq_ignore_ascii_case("Command")
+                || first_col.chars().all(|c| matches!(c, '-' | ':' | ' '))
+            {
+                continue;
+            }
+            let mut rest = first_col;
+            while let Some(open) = rest.find('`') {
+                let after_open = &rest[open + 1..];
+                let Some(close) = after_open.find('`') else {
+                    break;
+                };
+                let token = after_open[..close].trim();
+                if let Some(cmd) = token.strip_prefix('/') {
+                    let name = cmd.split_whitespace().next().unwrap_or("");
+                    if !name.is_empty() {
+                        documented.insert(name.to_string());
+                    }
+                }
+                rest = &after_open[close + 1..];
+            }
+        }
+
+        assert!(
+            !documented.is_empty(),
+            "parsed zero slash commands from {}",
+            docs_path.display()
+        );
+
+        let known: std::collections::BTreeSet<&str> = COMMANDS.iter().map(|c| c.name).collect();
+
+        let missing_from_docs: Vec<&str> = COMMANDS
+            .iter()
+            .filter(|c| c.listed && !documented.contains(c.name))
+            .map(|c| c.name)
+            .collect();
+        assert!(
+            missing_from_docs.is_empty(),
+            "listed COMMANDS missing from docs/commands.md: {missing_from_docs:?}"
+        );
+
+        let unknown_in_docs: Vec<&str> = documented
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !known.contains(name))
+            .collect();
+        assert!(
+            unknown_in_docs.is_empty(),
+            "docs/commands.md advertises slash commands/aliases not in COMMANDS: {unknown_in_docs:?}"
+        );
     }
 }
 

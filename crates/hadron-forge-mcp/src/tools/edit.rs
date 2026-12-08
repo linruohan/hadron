@@ -98,7 +98,7 @@ impl ForgeMcpServer {
         if full_path.exists() {
             if let Ok(hash) = guard.watch_file(&full_path) {
                 if let Some(expected) = &args.expected_hash {
-                    if !hash.starts_with(expected) {
+                    if !hadron_forge::cas_digest_matches(expected, &hash) {
                         return Json(ToolResponse::error(format!(
                             "TreeGuard detected stale buffer conflict on {}: expected hash {} but disk has {}",
                             args.path, expected, hash
@@ -135,8 +135,7 @@ impl ForgeMcpServer {
     )]
     pub async fn batch_edit(&self, Parameters(args): Parameters<BatchEditArgs>) -> Json<ToolResponse> {
         let mut guard = hadron_forge::tree_guard::TreeGuard::new();
-        let mut fs_tx = hadron_forge::fs_tx::FsTx::new("mcp-batch-tx");
-        let mut resolved_ops = Vec::with_capacity(args.operations.len());
+        let mut tx = hadron_forge::transaction::BatchEditTransaction::new();
 
         for op in args.operations {
             let full_path = match resolve_jailed_path_for_write(&self.root, &op.path) {
@@ -151,7 +150,7 @@ impl ForgeMcpServer {
             if full_path.exists() {
                 if let Ok(hash) = guard.watch_file(&full_path) {
                     if let Some(expected) = &op.expected_hash {
-                        if !hash.starts_with(expected) {
+                        if !hadron_forge::cas_digest_matches(expected, &hash) {
                             return Json(ToolResponse::error(format!(
                                 "TreeGuard detected stale buffer conflict on {}: expected hash {} but disk has {}",
                                 op.path, expected, hash
@@ -160,32 +159,22 @@ impl ForgeMcpServer {
                     }
                 }
             }
-            fs_tx.stage_write(&full_path, &op.new_content);
-            resolved_ops.push((full_path, op));
-        }
-
-        let mut tx = hadron_forge::transaction::BatchEditTransaction::new();
-        for (full_path, op) in resolved_ops {
             tx.add_edit(hadron_forge::transaction::FileEditOp {
                 path: full_path,
                 expected_hash: op.expected_hash,
                 new_content: op.new_content,
             });
         }
+
         match tx.validate_and_apply() {
             Ok(report) => Json(ToolResponse::success(Some(format!(
                 "Committed batch transaction: {} file(s) modified, {} bytes written",
                 report.files_modified.len(),
                 report.total_bytes_written
             )))),
-            Err(e) => {
-                if let Err(rb_err) = fs_tx.rollback() {
-                    return Json(ToolResponse::error(format!(
-                        "Batch transaction failed ({e}); rollback also failed: {rb_err}"
-                    )));
-                }
-                Json(ToolResponse::error(format!("Batch transaction rolled back: {e}")))
-            }
+            Err(e) => Json(ToolResponse::error(format!(
+                "Batch transaction rolled back: {e}"
+            ))),
         }
     }
 
@@ -371,5 +360,177 @@ mod tests {
             "write_file must reject escaped path before probing file hash, got: {err_msg}"
         );
         assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "untouched");
+    }
+
+    #[tokio::test]
+    async fn batch_edit_accepts_short_hash_and_rolls_back_atomically_on_mid_batch_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = ForgeMcpServer::new(dir.path());
+        std::fs::write(dir.path().join("a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        std::fs::write(dir.path().join("b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+        std::fs::write(dir.path().join("blocker"), "not a directory").unwrap();
+
+        let short_a = hadron_forge::block::short_hash("pub fn a() -> i32 { 1 }\n");
+        let full_b = hadron_forge::transaction::BatchEditTransaction::hash_content(
+            "pub fn b() -> i32 { 2 }\n",
+        );
+
+        // 1. Empty / partial prefix hash must be rejected on an existing file.
+        let bad = server
+            .batch_edit(Parameters(BatchEditArgs {
+                operations: vec![BatchEditItem {
+                    path: "a.rs".into(),
+                    expected_hash: Some(String::new()),
+                    new_content: "bad".into(),
+                }],
+            }))
+            .await;
+        assert!(!bad.0.ok, "empty expected_hash on existing file must fail");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.rs")).unwrap(),
+            "pub fn a() -> i32 { 1 }\n"
+        );
+
+        // 2. Both 8-hex short_hash and 64-hex full blake3 hash succeed atomically.
+        let ok = server
+            .batch_edit(Parameters(BatchEditArgs {
+                operations: vec![
+                    BatchEditItem {
+                        path: "a.rs".into(),
+                        expected_hash: Some(short_a),
+                        new_content: "pub fn a() -> i32 { 10 }\n".into(),
+                    },
+                    BatchEditItem {
+                        path: "b.rs".into(),
+                        expected_hash: Some(full_b),
+                        new_content: "pub fn b() -> i32 { 20 }\n".into(),
+                    },
+                ],
+            }))
+            .await;
+        assert!(ok.0.ok, "batch_edit with short_hash + full hash failed: {:?}", ok.0.reason);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.rs")).unwrap(),
+            "pub fn a() -> i32 { 10 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("b.rs")).unwrap(),
+            "pub fn b() -> i32 { 20 }\n"
+        );
+
+        // 3. Mid-batch write failure rolls back both modified and newly created files cleanly.
+        let short_a2 = hadron_forge::block::short_hash("pub fn a() -> i32 { 10 }\n");
+        let rb = server
+            .batch_edit(Parameters(BatchEditArgs {
+                operations: vec![
+                    BatchEditItem {
+                        path: "a.rs".into(),
+                        expected_hash: Some(short_a2),
+                        new_content: "pub fn a() -> i32 { 999 }\n".into(),
+                    },
+                    BatchEditItem {
+                        path: "new_temp.rs".into(),
+                        expected_hash: None,
+                        new_content: "pub fn temp() {}\n".into(),
+                    },
+                    BatchEditItem {
+                        path: "blocker/child.rs".into(),
+                        expected_hash: None,
+                        new_content: "fails mkdir".into(),
+                    },
+                ],
+            }))
+            .await;
+        assert!(!rb.0.ok, "mid-batch mkdir failure must fail");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.rs")).unwrap(),
+            "pub fn a() -> i32 { 10 }\n",
+            "a.rs must be restored to its pre-batch content"
+        );
+        assert!(
+            !dir.path().join("new_temp.rs").exists(),
+            "newly created file in failed batch must be removed on rollback"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_file_and_delete_file_accept_short_and_full_hash_and_reject_empty_or_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = ForgeMcpServer::new(dir.path());
+        std::fs::write(dir.path().join("cas.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+
+        let short1 = hadron_forge::block::short_hash("pub fn v() -> i32 { 1 }\n");
+        let full1 = hadron_forge::transaction::BatchEditTransaction::hash_content(
+            "pub fn v() -> i32 { 1 }\n",
+        );
+
+        // Reject empty, partial, and stale hashes on write_file.
+        for bad in ["", &short1[..4], &full1[..12], "00000000"] {
+            let err = server
+                .write_file(Parameters(WriteFileArgs {
+                    path: "cas.rs".into(),
+                    content: "pub fn v() -> i32 { 99 }\n".into(),
+                    expected_hash: Some(bad.to_string()),
+                }))
+                .await;
+            assert!(!err.0.ok, "write_file must reject bad expected_hash {bad:?}");
+        }
+
+        // Accept full 64-hex blake3 hash on write_file.
+        let ok_full = server
+            .write_file(Parameters(WriteFileArgs {
+                path: "cas.rs".into(),
+                content: "pub fn v() -> i32 { 2 }\n".into(),
+                expected_hash: Some(full1),
+            }))
+            .await;
+        assert!(ok_full.0.ok, "write_file with full hash failed: {:?}", ok_full.0.reason);
+
+        // Accept 8-hex short_hash on write_file.
+        let short2 = hadron_forge::block::short_hash("pub fn v() -> i32 { 2 }\n");
+        let ok_short = server
+            .write_file(Parameters(WriteFileArgs {
+                path: "cas.rs".into(),
+                content: "pub fn v() -> i32 { 3 }\n".into(),
+                expected_hash: Some(short2),
+            }))
+            .await;
+        assert!(ok_short.0.ok, "write_file with short_hash failed: {:?}", ok_short.0.reason);
+
+        // Reject empty, partial, and stale hashes on delete_file.
+        let short3 = hadron_forge::block::short_hash("pub fn v() -> i32 { 3 }\n");
+        let full3 = hadron_forge::transaction::BatchEditTransaction::hash_content(
+            "pub fn v() -> i32 { 3 }\n",
+        );
+        for bad in ["", &short3[..4], &full3[..12], "00000000"] {
+            let err = server
+                .delete_file(Parameters(DeleteFileArgs {
+                    path: "cas.rs".into(),
+                    expected_hash: Some(bad.to_string()),
+                }))
+                .await;
+            assert!(!err.0.ok, "delete_file must reject bad expected_hash {bad:?}");
+            assert!(dir.path().join("cas.rs").exists());
+        }
+
+        // Accept full 64-hex blake3 hash on delete_file, then short_hash on a second file.
+        let del_full = server
+            .delete_file(Parameters(DeleteFileArgs {
+                path: "cas.rs".into(),
+                expected_hash: Some(full3),
+            }))
+            .await;
+        assert!(del_full.0.ok, "delete_file with full hash failed: {:?}", del_full.0.reason);
+        assert!(!dir.path().join("cas.rs").exists());
+
+        std::fs::write(dir.path().join("cas2.rs"), "pub fn w() {}\n").unwrap();
+        let del_short = server
+            .delete_file(Parameters(DeleteFileArgs {
+                path: "cas2.rs".into(),
+                expected_hash: Some(hadron_forge::block::short_hash("pub fn w() {}\n")),
+            }))
+            .await;
+        assert!(del_short.0.ok, "delete_file with short_hash failed: {:?}", del_short.0.reason);
+        assert!(!dir.path().join("cas2.rs").exists());
     }
 }
