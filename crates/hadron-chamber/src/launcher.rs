@@ -8,6 +8,40 @@ use hadron_lattice::term::{self, Source};
 
 use crate::sys::read_lock_pid;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GluonSubcommand {
+    AuditDiff,
+    Rules,
+    Eval,
+}
+
+impl GluonSubcommand {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::AuditDiff => "audit-diff",
+            Self::Rules => "rules",
+            Self::Eval => "eval",
+        }
+    }
+}
+
+/// Forwards a standalone CLI subcommand from `hadron` to `hadron_gluon::cli`'s SSOT entrypoint,
+/// returning the exact exit code (`0`/`1`/`2`/`3`).
+fn dispatch_gluon_subcommand(sub: GluonSubcommand, args: Vec<String>) -> i32 {
+    let forwarded = std::iter::once(sub.as_str().to_string()).chain(args);
+    match sub {
+        GluonSubcommand::AuditDiff => hadron_gluon::cli::run_audit_diff_cli(forwarded),
+        GluonSubcommand::Rules => hadron_gluon::cli::run_rules_cli(forwarded),
+        GluonSubcommand::Eval => match hadron_gluon::cli::run_eval_cli(forwarded) {
+            Ok(code) => code,
+            Err(e) => {
+                term::error(Source::Gluon, &format!("eval error: {e:#}"));
+                2
+            }
+        },
+    }
+}
+
 /// Main entrypoint invoked by the `hadron` binary (`src/main.rs`).
 pub fn run_cli() {
     // `--no-daemon` attaches to an already-running gluon without auto-spawning one;
@@ -53,6 +87,15 @@ pub fn run_cli() {
                     std::process::exit(1);
                 }
             }
+        }
+        crate::headless_runner::CliAction::AuditDiff(sub_args) => {
+            std::process::exit(dispatch_gluon_subcommand(GluonSubcommand::AuditDiff, sub_args));
+        }
+        crate::headless_runner::CliAction::Rules(sub_args) => {
+            std::process::exit(dispatch_gluon_subcommand(GluonSubcommand::Rules, sub_args));
+        }
+        crate::headless_runner::CliAction::Eval(sub_args) => {
+            std::process::exit(dispatch_gluon_subcommand(GluonSubcommand::Eval, sub_args));
         }
         crate::headless_runner::CliAction::LaunchChamber => {
             #[cfg(feature = "gui")]
@@ -492,6 +535,18 @@ fn resolve_field_path_in(cwd: &std::path::Path, args: &[String]) -> Option<Strin
     resolve_field_path_with_home(cwd, args, hadron_lattice::user_home_dir().as_deref())
 }
 
+/// Joins a user-supplied relative subpath onto `base`, splitting on both `/` and `\`
+/// so tilde-expanded paths always use the host OS's native path separator.
+fn join_normalized_subpath(base: &std::path::Path, subpath: &str) -> std::path::PathBuf {
+    let mut path = base.to_path_buf();
+    for segment in subpath.split(['/', '\\']) {
+        if !segment.is_empty() && segment != "." {
+            path.push(segment);
+        }
+    }
+    path
+}
+
 /// [`resolve_field_path`] with explicit `home` directory parameter for testability.
 fn resolve_field_path_with_home(
     cwd: &std::path::Path,
@@ -535,7 +590,7 @@ fn resolve_field_path_with_home(
                 .or_else(|| trimmed.strip_prefix("~\\"))
             {
                 if let Some(h) = home {
-                    h.join(stripped)
+                    join_normalized_subpath(h, stripped)
                 } else {
                     std::path::PathBuf::from(trimmed)
                 }
@@ -975,10 +1030,61 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let repo = home.path().join("dev").join("my_repo");
         std::fs::create_dir_all(&repo).unwrap();
-        let args = vec!["hadron".to_string(), "~/dev/my_repo".to_string()];
-        let resolved =
-            resolve_field_path_with_home(tmp.path(), &args, Some(home.path())).unwrap();
-        let expected = repo.join(".hadron").join("field.jsonl");
-        assert_eq!(resolved, expected.to_string_lossy().to_string());
+        let expected = repo.join(".hadron").join("field.jsonl").to_string_lossy().to_string();
+
+        for input in ["~/dev/my_repo", r"~\dev\my_repo", r"~/dev\my_repo"] {
+            let args = vec!["hadron".to_string(), input.to_string()];
+            let resolved =
+                resolve_field_path_with_home(tmp.path(), &args, Some(home.path())).unwrap();
+            assert_eq!(resolved, expected, "tilde expansion failed for input `{input}`");
+        }
+    }
+
+    #[test]
+    fn test_join_normalized_subpath_normalizes_separators() {
+        let base = std::path::Path::new("home_root");
+        let expected = base.join("dev").join("my_repo");
+        assert_eq!(join_normalized_subpath(base, "dev/my_repo"), expected);
+        assert_eq!(join_normalized_subpath(base, r"dev\my_repo"), expected);
+        assert_eq!(join_normalized_subpath(base, r"dev/./my_repo\"), expected);
+        assert_eq!(join_normalized_subpath(base, ""), base.to_path_buf());
+    }
+
+    #[test]
+    fn test_dispatch_gluon_subcommand_forwards_help_and_usage_errors() {
+        assert_eq!(
+            dispatch_gluon_subcommand(GluonSubcommand::AuditDiff, vec!["--help".into()]),
+            0
+        );
+        assert_eq!(
+            dispatch_gluon_subcommand(GluonSubcommand::AuditDiff, vec!["--bogus".into()]),
+            2
+        );
+        assert_eq!(
+            dispatch_gluon_subcommand(GluonSubcommand::Rules, vec!["--help".into()]),
+            0
+        );
+        assert_eq!(
+            dispatch_gluon_subcommand(GluonSubcommand::Rules, vec!["init".into()]),
+            2
+        );
+        assert_eq!(
+            dispatch_gluon_subcommand(GluonSubcommand::Eval, vec!["--help".into()]),
+            0
+        );
+        assert_eq!(
+            dispatch_gluon_subcommand(GluonSubcommand::Eval, vec!["--bogus".into()]),
+            2
+        );
+
+        let missing = tempfile::tempdir().unwrap();
+        let missing_field = missing.path().join("missing-field.jsonl");
+        assert_eq!(
+            dispatch_gluon_subcommand(
+                GluonSubcommand::Eval,
+                vec![missing_field.to_string_lossy().to_string()],
+            ),
+            2
+        );
     }
 }

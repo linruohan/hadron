@@ -14,6 +14,9 @@ pub enum CliAction {
     Init,
     Update { version: Option<String> },
     Batch(HeadlessCommand),
+    AuditDiff(Vec<String>),
+    Rules(Vec<String>),
+    Eval(Vec<String>),
     LaunchChamber,
 }
 
@@ -49,27 +52,40 @@ pub fn parse_cli_action(args: &[String]) -> CliAction {
                 CliAction::Help
             }
         }
+        "audit-diff" => CliAction::AuditDiff(args[2..].to_vec()),
+        "rules" => CliAction::Rules(args[2..].to_vec()),
+        "eval" => CliAction::Eval(args[2..].to_vec()),
         _ => CliAction::LaunchChamber,
     }
 }
 
+/// Formats top-level CLI help text.
+pub fn format_help() -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    format!(
+        "Hadron {version}\n\
+         A desktop chamber for orchestrating a swarm of AI coding agents across isolated git worktrees\n\n\
+         USAGE:\n\
+         \x20   hadron [OPTIONS] [FIELD_PATH]\n\
+         \x20   hadron <SUBCOMMAND>\n\n\
+         OPTIONS:\n\
+         \x20   -h, --help       Print help information\n\
+         \x20   -V, --version    Print version information\n\
+         \x20   --no-daemon      Attach to an already-running gluon daemon without auto-spawning one\n\n\
+         SUBCOMMANDS:\n\
+         \x20   init                        Initialize Git repository and auto-discover Quark roster\n\
+         \x20   run [FLAGS] <prompt>        Submit a headless swarm turn (`--wait`, `--timeout <secs>`, `--repo <path>`, `--json`)\n\
+         \x20   ci [FLAGS] <plan>           Run autonomous headless CI plan (`--plan <path>`, `--wait`, `--timeout <secs>`, `--repo <path>`, `--json`)\n\
+         \x20   audit-diff [FLAGS]          Run fail-closed static diff audit (`--base <ref>`, `--staged`, `--working-tree`, `--commit <rev>`, `--format <markdown|json|github|sarif>`, `--strict`, `--repo <path>`)\n\
+         \x20   rules [ACTION] [FLAGS]      Manage and test `.hadron/rules.json` gate rules (`list`, `init <preset>`, `validate`, `test`, `--strict`, `--repo <path>`, `--json`)\n\
+         \x20   eval [FIELD] [FLAGS]        Evaluate trajectory metrics from `field.jsonl` (`--recent <N>`, `--baseline <path>`, `--team <path>`, `--json`)\n\
+         \x20   update [--version <v>]      Self-update to latest or specific release version\n"
+    )
+}
+
 /// Prints top-level CLI help text.
 pub fn print_help() {
-    let version = env!("CARGO_PKG_VERSION");
-    println!("Hadron {version}");
-    println!("A desktop chamber for orchestrating a swarm of AI coding agents across isolated git worktrees\n");
-    println!("USAGE:");
-    println!("    hadron [OPTIONS] [FIELD_PATH]");
-    println!("    hadron <SUBCOMMAND>\n");
-    println!("OPTIONS:");
-    println!("    -h, --help       Print help information");
-    println!("    -V, --version    Print version information");
-    println!("    --no-daemon      Attach to an already-running gluon daemon without auto-spawning one\n");
-    println!("SUBCOMMANDS:");
-    println!("    init                    Initialize Git repository and auto-discover Quark roster");
-    println!("    run [FLAGS] <prompt>    Submit a headless swarm turn (`--wait`, `--timeout <secs>`, `--repo <path>`, `--json`)");
-    println!("    ci [FLAGS] <plan>       Run autonomous headless CI plan (`--plan <path>`, `--wait`, `--timeout <secs>`, `--repo <path>`, `--json`)");
-    println!("    update [--version <v>]  Self-update to latest or specific release version");
+    print!("{}", format_help());
 }
 
 /// The numeric components of a `v`-prefixed release tag, or `None` for anything else.
@@ -446,6 +462,50 @@ pub(crate) fn build_installer_exec_command(
     cmd
 }
 
+/// Hard wall-clock deadline for `cargo install` self-updates (SSOT shared with `app::update`).
+pub(crate) const CARGO_INSTALL_DEADLINE: Duration = Duration::from_secs(30 * 60);
+
+/// Hard wall-clock deadline for running `install.sh` / `install.ps1` binary self-updates
+/// (SSOT shared with `app::update`).
+pub(crate) const BINARY_INSTALL_DEADLINE: Duration = Duration::from_secs(5 * 60);
+
+/// Formats the outcome of a `run_bounded` CLI self-update subprocess into `Result<(), String>`.
+pub(crate) fn format_bounded_update_outcome(
+    label: &str,
+    out: &hadron_forge::exec::BoundedOutput,
+) -> Result<(), String> {
+    if !out.timed_out && out.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let tail: Vec<&str> = stderr
+        .lines()
+        .rev()
+        .take(5)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let tail_str = tail.join("\n");
+    if out.timed_out {
+        if tail_str.trim().is_empty() {
+            Err(format!("{label} timed out"))
+        } else {
+            Err(format!("{label} timed out: {}", tail_str.trim()))
+        }
+    } else {
+        let code_str = out
+            .code
+            .map(|c| format!("exit code {c}"))
+            .unwrap_or_else(|| "terminated by signal".to_string());
+        if tail_str.trim().is_empty() {
+            Err(format!("{label} failed with {code_str}"))
+        } else {
+            Err(format!("{label} failed with {code_str}:\n{}", tail_str.trim()))
+        }
+    }
+}
+
 /// Runs self-update from the CLI.
 pub fn run_cli_update(target_version: Option<&str>) -> Result<(), String> {
     if let Some(v) = target_version {
@@ -473,22 +533,19 @@ pub fn run_cli_update(target_version: Option<&str>) -> Result<(), String> {
                 .stdin(std::process::Stdio::null())
                 .env("GIT_TERMINAL_PROMPT", "0");
             term::info(Source::Chamber, &format!("Executing cargo: {:?}", cmd));
-            let res = cmd.status();
+            let res = hadron_forge::exec::run_bounded(cmd, CARGO_INSTALL_DEADLINE, "cargo install");
 
             #[cfg(windows)]
-            if !matches!(&res, Ok(s) if s.success()) {
+            if !matches!(&res, Ok(o) if !o.timed_out && o.success()) {
                 if let Some(ref dir) = cargo_bin {
                     restore_windows_bin_if_missing_in(dir);
                 }
             }
 
-            let status = res.map_err(|e| format!("Failed to run cargo: {e}"))?;
-            if status.success() {
-                term::info(Source::Chamber, "Hadron updated successfully via Cargo.");
-                Ok(())
-            } else {
-                Err(format!("Cargo install failed with status: {status}"))
-            }
+            let out = res.map_err(|e| format!("Failed to run cargo: {e}"))?;
+            format_bounded_update_outcome("Cargo install", &out)?;
+            term::info(Source::Chamber, "Hadron updated successfully via Cargo.");
+            Ok(())
         }
         InstallMethod::Binary => {
             let parent = exe
@@ -524,22 +581,19 @@ pub fn run_cli_update(target_version: Option<&str>) -> Result<(), String> {
             #[cfg(windows)]
             prepare_windows_bin_overwrite_in(parent);
 
-            let mut cmd = build_installer_exec_command(&script_path, target_version, parent);
+            let cmd = build_installer_exec_command(&script_path, target_version, parent);
             term::info(Source::Chamber, &format!("Executing installer: {:?}", cmd));
-            let res = cmd.status();
+            let res = hadron_forge::exec::run_bounded(cmd, BINARY_INSTALL_DEADLINE, "installer");
 
             #[cfg(windows)]
-            if !matches!(&res, Ok(s) if s.success()) {
+            if !matches!(&res, Ok(o) if !o.timed_out && o.success()) {
                 restore_windows_bin_if_missing_in(parent);
             }
 
-            let status = res.map_err(|e| format!("Failed to run installer: {e}"))?;
-            if status.success() {
-                term::info(Source::Chamber, "Hadron updated successfully.");
-                Ok(())
-            } else {
-                Err(format!("Installer failed with status: {status}"))
-            }
+            let out = res.map_err(|e| format!("Failed to run installer: {e}"))?;
+            format_bounded_update_outcome("Installer", &out)?;
+            term::info(Source::Chamber, "Hadron updated successfully.");
+            Ok(())
         }
     }
 }
@@ -1635,9 +1689,57 @@ mod tests {
             CliAction::Init
         );
         assert_eq!(
+            parse_cli_action(&["hadron".into(), "audit-diff".into()]),
+            CliAction::AuditDiff(Vec::new())
+        );
+        assert_eq!(
+            parse_cli_action(&[
+                "hadron".into(),
+                "audit-diff".into(),
+                "--staged".into(),
+                "--strict".into(),
+            ]),
+            CliAction::AuditDiff(vec!["--staged".into(), "--strict".into()])
+        );
+        assert_eq!(
+            parse_cli_action(&[
+                "hadron".into(),
+                "rules".into(),
+                "init".into(),
+                "rust".into(),
+                "--force".into(),
+            ]),
+            CliAction::Rules(vec!["init".into(), "rust".into(), "--force".into()])
+        );
+        assert_eq!(
+            parse_cli_action(&[
+                "hadron".into(),
+                "eval".into(),
+                "--recent".into(),
+                "5".into(),
+                "--json".into(),
+            ]),
+            CliAction::Eval(vec!["--recent".into(), "5".into(), "--json".into()])
+        );
+        assert_eq!(
             parse_cli_action(&["hadron".into()]),
             CliAction::LaunchChamber
         );
+    }
+
+    #[test]
+    fn test_print_help_parity_with_subcommands() {
+        let help = format_help();
+        for sub in ["init", "run ", "ci ", "audit-diff", "rules", "eval", "update"] {
+            assert!(help.contains(sub), "help output missing `{sub}`:\n{help}");
+        }
+        assert!(help.contains("--staged"));
+        assert!(help.contains("--working-tree"));
+        assert!(help.contains("--commit"));
+        assert!(help.contains("sarif"));
+        assert!(help.contains("test"));
+        assert!(help.contains("--strict"));
+        assert!(help.contains("--recent"));
     }
 
     #[test]
@@ -1784,6 +1886,37 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(!latest_args.iter().any(|a| a == "--version" || a == "-Version"));
+    }
+
+    #[test]
+    fn test_format_bounded_update_outcome_handles_success_failure_and_timeout() {
+        let ok = hadron_forge::exec::BoundedOutput {
+            code: Some(0),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            timed_out: false,
+        };
+        assert_eq!(format_bounded_update_outcome("Cargo install", &ok), Ok(()));
+
+        let failed = hadron_forge::exec::BoundedOutput {
+            code: Some(101),
+            stdout: Vec::new(),
+            stderr: b"line1\nerror: failed to compile\n".to_vec(),
+            timed_out: false,
+        };
+        let err = format_bounded_update_outcome("Cargo install", &failed).unwrap_err();
+        assert!(err.contains("exit code 101"), "{err}");
+        assert!(err.contains("failed to compile"), "{err}");
+
+        let timed_out = hadron_forge::exec::BoundedOutput {
+            code: None,
+            stdout: Vec::new(),
+            stderr: b"installer timed out after 300s".to_vec(),
+            timed_out: true,
+        };
+        let err = format_bounded_update_outcome("Installer", &timed_out).unwrap_err();
+        assert!(err.contains("Installer timed out"), "{err}");
+        assert!(err.contains("300s"), "{err}");
     }
 }
 

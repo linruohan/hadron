@@ -268,9 +268,21 @@ fn is_backend_subprocess_guarded_path(path: &str) -> bool {
         "crates/hadron-gatekeeper/src/",
         "crates/hadron-lattice/src/",
     ];
+    // Non-UI Chamber backend modules must also route subprocesses through `run_bounded`,
+    // while `crates/hadron-chamber/src/sys.rs` stays excluded for interactive OS file dialogs.
+    const CHAMBER_BACKEND_FILES: [&str; 5] = [
+        "crates/hadron-chamber/src/headless_runner.rs",
+        "crates/hadron-chamber/src/launcher.rs",
+        "crates/hadron-chamber/src/vcs.rs",
+        "crates/hadron-chamber/src/rpc_client.rs",
+        "crates/hadron-chamber/src/app/update.rs",
+    ];
     BACKEND_SRC_PREFIXES
         .iter()
         .any(|prefix| norm.contains(prefix))
+        || CHAMBER_BACKEND_FILES
+            .iter()
+            .any(|suffix| norm.ends_with(suffix))
 }
 
 fn has_backend_unbounded_subprocess_call(trimmed: &str) -> bool {
@@ -2618,5 +2630,100 @@ diff --git a/crates/hadron-gluon/tests/smoke.rs b/crates/hadron-gluon/tests/smok
                 "crates/hadron-lattice/src/wsl.rs",
             ]
         );
+    }
+
+    #[test]
+    fn test_backend_unbounded_subprocess_guard_covers_chamber_backend_but_allows_sys_dialogs() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-chamber/src/headless_runner.rs b/crates/hadron-chamber/src/headless_runner.rs
++++ b/crates/hadron-chamber/src/headless_runner.rs
+@@ -10,1 +10,3 @@ fn run_update()
++    let _ = cmd.status();
++    let _ = resp.status();
+diff --git a/crates/hadron-chamber/src/launcher.rs b/crates/hadron-chamber/src/launcher.rs
++++ b/crates/hadron-chamber/src/launcher.rs
+@@ -10,1 +10,2 @@ fn launch()
++    let _ = Command::new(\"git\").output();
+diff --git a/crates/hadron-chamber/src/vcs.rs b/crates/hadron-chamber/src/vcs.rs
++++ b/crates/hadron-chamber/src/vcs.rs
+@@ -10,1 +10,5 @@ fn check_git()
++    let _ = cmd.output();
++#[cfg(test)]
++mod tests {
++    fn ok_test() { let _ = Command::new(\"git\").output(); }
++}
+diff --git a/crates/hadron-chamber/src/rpc_client.rs b/crates/hadron-chamber/src/rpc_client.rs
++++ b/crates/hadron-chamber/src/rpc_client.rs
+@@ -10,1 +10,2 @@ fn probe()
++    let _ = cmd.status();
+diff --git a/crates/hadron-chamber/src/app/update.rs b/crates/hadron-chamber/src/app/update.rs
++++ b/crates/hadron-chamber/src/app/update.rs
+@@ -10,1 +10,2 @@ fn install()
++    let _ = cmd.status();
+diff --git a/crates/hadron-chamber/src/sys.rs b/crates/hadron-chamber/src/sys.rs
++++ b/crates/hadron-chamber/src/sys.rs
+@@ -10,1 +10,3 @@ fn pick_file_dialog()
++    let _ = Command::new(\"zenity\").output();
++    let _ = Command::new(\"open\").status();
+";
+        let violations = linter.lint_diff(diff);
+        let backend_violations: Vec<&InvariantViolation> = violations
+            .iter()
+            .filter(|v| v.rule_name == "Backend Unbounded Subprocess Guard")
+            .collect();
+        let files: Vec<&str> = backend_violations
+            .iter()
+            .map(|v| v.file_path.as_str())
+            .collect();
+        assert_eq!(
+            files,
+            vec![
+                "crates/hadron-chamber/src/headless_runner.rs",
+                "crates/hadron-chamber/src/launcher.rs",
+                "crates/hadron-chamber/src/vcs.rs",
+                "crates/hadron-chamber/src/rpc_client.rs",
+                "crates/hadron-chamber/src/app/update.rs",
+            ],
+            "expected Chamber backend modules blocked and sys.rs/tests/getters allowed, got: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn test_cfg_test_host_interop_and_theme_guard_boundaries_stay_clean() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-chamber/src/sys.rs b/crates/hadron-chamber/src/sys.rs
++++ b/crates/hadron-chamber/src/sys.rs
+@@ -10,1 +10,8 @@ pub fn send_desktop_notification()
++    if cfg!(test) {
++        return;
++    }
++    let _ = run_bounded(&mut cmd, NOTIFICATION_SUBPROCESS_DEADLINE);
++#[cfg(test)]
++mod tests {
++    fn ok_test() { let _ = std::sync::Mutex::new(()).lock().unwrap(); }
++}
+diff --git a/crates/hadron-chamber/src/theme.rs b/crates/hadron-chamber/src/theme.rs
++++ b/crates/hadron-chamber/src/theme.rs
+@@ -1060,1 +1060,11 @@
++#[cfg(test)]
++static THEME_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
++#[cfg(test)]
++pub(crate) fn lock_obsidian_theme() -> std::sync::MutexGuard<'static, ()> {
++    THEME_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner())
++}
++pub fn prod_bad_lock() {
++    let _ = ACTIVE_CUSTOM_THEME.read().unwrap();
++}
+";
+        let violations = linter.lint_diff(diff);
+        assert_eq!(
+            violations.len(),
+            1,
+            "expected only production lock unwrap violation after inline #[cfg(test)] items, got: {violations:?}"
+        );
+        assert_eq!(violations[0].rule_name, "Production Lock Unwrap/Expect Guard");
+        assert_eq!(violations[0].file_path, "crates/hadron-chamber/src/theme.rs");
     }
 }

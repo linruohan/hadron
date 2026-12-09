@@ -1057,6 +1057,8 @@ pub enum DiffScope {
     Staged,
     /// Uncommitted working-tree diff `git diff HEAD --` (or `git diff --` when `HEAD` is unborn).
     WorkingTree,
+    /// Single commit diff `git show --format= --patch --first-parent <rev> --`.
+    Commit { rev: String },
 }
 
 /// Structured result of [`audit_diff_with_scope`], preserving the typed
@@ -1088,93 +1090,10 @@ fn audit_branch_report(repo: &Path, base: &str, head: &str) -> StructuredDiffAud
     }
 }
 
-/// Per-file byte cap when synthesizing unified diffs for untracked working-tree files.
-const MAX_UNTRACKED_AUDIT_FILE_BYTES: u64 = 1024 * 1024;
-/// Total byte cap across all untracked working-tree files audited in one pass.
-const MAX_UNTRACKED_AUDIT_TOTAL_BYTES: usize = 8 * 1024 * 1024;
-
-fn is_safe_relative_untracked_path(rel: &str) -> bool {
-    if rel.is_empty() || rel.starts_with('/') || rel.starts_with('\\') {
-        return false;
-    }
-    !Path::new(rel).components().any(|c| {
-        matches!(
-            c,
-            std::path::Component::ParentDir
-                | std::path::Component::RootDir
-                | std::path::Component::Prefix(_)
-        )
-    })
-}
-
-fn append_synthetic_new_file_diff(buf: &mut String, rel_forward: &str, bytes: &[u8]) {
-    use std::fmt::Write;
-    let text = String::from_utf8_lossy(bytes);
-    let lines: Vec<&str> = text.lines().collect();
-    let _ = writeln!(buf, "diff --git a/{rel_forward} b/{rel_forward}");
-    let _ = writeln!(buf, "new file mode 100644");
-    let _ = writeln!(buf, "--- /dev/null");
-    let _ = writeln!(buf, "+++ b/{rel_forward}");
-    if !lines.is_empty() {
-        let _ = writeln!(buf, "@@ -0,0 +1,{} @@", lines.len());
-        for line in lines {
-            let _ = writeln!(buf, "+{line}");
-        }
-    }
-}
-
 fn synthesize_untracked_working_tree_diff(repo: &Path) -> Result<String, String> {
-    use std::io::Read;
-
     let raw_paths = git(repo, &["ls-files", "--others", "--exclude-standard", "-z"])
         .map_err(|e| format!("git ls-files --others --exclude-standard -z failed: {e:#}"))?;
-    let mut out = String::new();
-    let mut total_bytes = 0usize;
-
-    for raw_rel in raw_paths.split('\0').filter(|p| !p.is_empty()) {
-        let rel_forward = raw_rel.replace('\\', "/");
-        if !is_safe_relative_untracked_path(&rel_forward) {
-            continue;
-        }
-        let full_path = repo.join(Path::new(&rel_forward));
-        let Ok(meta) = std::fs::symlink_metadata(&full_path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            continue;
-        }
-        if meta.len() > MAX_UNTRACKED_AUDIT_FILE_BYTES {
-            continue;
-        }
-        let remaining = MAX_UNTRACKED_AUDIT_TOTAL_BYTES.saturating_sub(total_bytes);
-        if remaining == 0 {
-            break;
-        }
-        if meta.len() as usize > remaining {
-            continue;
-        }
-        let Ok(file) = std::fs::File::open(&full_path) else {
-            continue;
-        };
-        let mut bytes = Vec::new();
-        if file
-            .take(MAX_UNTRACKED_AUDIT_FILE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .is_err()
-        {
-            continue;
-        }
-        if bytes.len() as u64 > MAX_UNTRACKED_AUDIT_FILE_BYTES || bytes.len() > remaining {
-            continue;
-        }
-        if bytes.contains(&0) {
-            continue;
-        }
-        total_bytes += bytes.len();
-        append_synthetic_new_file_diff(&mut out, &rel_forward, &bytes);
-    }
-
-    Ok(out)
+    Ok(hadron_gatekeeper::synthesize_untracked_files_diff(repo, &raw_paths))
 }
 
 /// Run the static diff audit over `scope` in `repo` via
@@ -1220,6 +1139,20 @@ pub fn audit_diff_with_scope(repo: &Path, scope: &DiffScope) -> StructuredDiffAu
                 diff.push_str(&untracked);
             }
             audit_diff_text_for_repo_structured(repo, &diff)
+        }
+        DiffScope::Commit { rev } => {
+            if let Err(err) = validate_git_refs("audit_commit_diff", &[rev.as_str()]) {
+                return StructuredDiffAudit::Unavailable(format!("{err:#}"));
+            }
+            match git(
+                repo,
+                &["show", "--format=", "--patch", "--first-parent", rev, "--"],
+            ) {
+                Ok(diff) => audit_diff_text_for_repo_structured(repo, &diff),
+                Err(e) => {
+                    StructuredDiffAudit::Unavailable(format!("git show {rev} failed: {e:#}"))
+                }
+            }
         }
     }
 }
@@ -3056,7 +2989,7 @@ mod tests {
         // Oversized file (> 1 MiB) must be skipped safely.
         std::fs::write(
             repo.path().join("huge.txt"),
-            vec![b'a'; (MAX_UNTRACKED_AUDIT_FILE_BYTES as usize) + 64],
+            vec![b'a'; (hadron_gatekeeper::MAX_UNTRACKED_AUDIT_FILE_BYTES as usize) + 64],
         )
         .unwrap();
 
@@ -3110,6 +3043,77 @@ mod tests {
             }
             other => panic!("expected WorkingTree secret rejection, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn audit_diff_with_scope_commit_audits_single_commit_and_fails_closed() {
+        let repo = git_repo();
+
+        // Clean commit on main.
+        std::fs::write(repo.path().join("clean.rs"), "pub fn ok() -> u8 { 1 }\n").unwrap();
+        git(repo.path(), &["add", "clean.rs"]).unwrap();
+        git(repo.path(), &["commit", "-q", "-m", "clean commit"]).unwrap();
+        let clean_sha = git(repo.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Bad commit on main (with a secret) followed by another clean commit so HEAD moved past bad_sha.
+        let fake_secret = concat!("sk-", "ant-commitonlysecret1234567890");
+        std::fs::write(
+            repo.path().join("secret.rs"),
+            format!("pub const K: &str = \"{fake_secret}\";\n"),
+        )
+        .unwrap();
+        git(repo.path(), &["add", "secret.rs"]).unwrap();
+        git(repo.path(), &["commit", "-q", "-m", "secret commit"]).unwrap();
+        let bad_sha = git(repo.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        std::fs::write(repo.path().join("later.rs"), "pub fn later() -> u8 { 2 }\n").unwrap();
+        git(repo.path(), &["add", "later.rs"]).unwrap();
+        git(repo.path(), &["commit", "-q", "-m", "later clean commit"]).unwrap();
+
+        match audit_diff_with_scope(repo.path(), &DiffScope::Commit { rev: clean_sha }) {
+            StructuredDiffAudit::Report(report) => assert!(report.passed),
+            other => panic!("expected clean commit Report, got {other:?}"),
+        }
+
+        match audit_diff_with_scope(repo.path(), &DiffScope::Commit { rev: bad_sha }) {
+            StructuredDiffAudit::Report(report) => {
+                assert!(!report.passed);
+                assert!(!report.red_team.passed);
+                assert!(report.red_team.findings.iter().any(|f| f.file == "secret.rs"));
+            }
+            other => panic!("expected secret commit rejection, got {other:?}"),
+        }
+
+        match audit_diff_with_scope(repo.path(), &DiffScope::Commit { rev: "HEAD".into() }) {
+            StructuredDiffAudit::Report(report) => assert!(report.passed),
+            other => panic!("expected HEAD clean commit Report, got {other:?}"),
+        }
+
+        // Unsafe git ref and unknown commit fail closed with Unavailable.
+        assert!(matches!(
+            audit_diff_with_scope(
+                repo.path(),
+                &DiffScope::Commit {
+                    rev: "--output=/tmp/evil".into()
+                }
+            ),
+            StructuredDiffAudit::Unavailable(msg) if msg.contains("refusing unsafe git ref")
+        ));
+        assert!(matches!(
+            audit_diff_with_scope(
+                repo.path(),
+                &DiffScope::Commit {
+                    rev: "deadbeefdeadbeef".into()
+                }
+            ),
+            StructuredDiffAudit::Unavailable(_)
+        ));
     }
 }
 

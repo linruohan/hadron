@@ -20,6 +20,34 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.84",
+        date: Some("2026-12-08"),
+        added: &[
+            "Live Typed Artifact Bus & Interactive Chamber Previewer (hadron-lattice, hadron-forge-mcp, hadron-gatekeeper, hadron-gluon, hadron-chamber, docs/): Hardened artifacts.rs with ARTIFACT_SCHEMA_VERSION = 1, validate_artifact_id, MAX_ARTIFACT_BYTES (2 MiB), read_artifact_full, and delete_artifact; added hadron_forge_artifact_{publish,read,list,delete} MCP tools, sandbox/reconcile \"artifacts\" wiring, and interactive Mission > Artifacts previewer with kind filters, off-thread loading/deletion, Copy/Delete, native GPUI Mermaid/Markdown, tokenized diffs, and syntax-highlighted OpenAPI JSON",
+            "Parallel Wave Fan-Out (▶ Run Wave) & Cross-Worktree File-Collision Radar (hadron-chamber): Added bounded off-thread compute_worktree_collisions in vcs.rs with top collision banner and per-row overlap badges in Git > Worktrees, plus one-click \"▶ Run Wave (N)\" parallel fan-out dispatch buttons on ready wave headers in Mission > Plan & Waves",
+        ],
+        changed: &[],
+        fixed: &[
+            "Windows CI Tilde Path Normalization & ConPTY Test Harness (hadron-chamber): Added join_normalized_subpath in launcher.rs so Windows tilde subpaths normalize '/' and '\\' cleanly, and updated interactive pty.rs tests with cross-platform send_shell_line (\\r + PowerShell syntax on Windows), fixing all 4 windows-headless-and-backend CI failures",
+        ],
+    },
+    Release {
+        version: "0.33.83",
+        date: Some("2026-12-08"),
+        added: &[
+            "SARIF 2.1.0 Export, Single-Commit Auditing & hadron rules test (hadron-gatekeeper, hadron-gluon, hadron-forge-mcp, hadron-chamber, docs/): Added DiffAuditReport::to_sarif and sarif_error_document (SARIF 2.1.0, redacted RedTeam findings), --commit <rev> / --format sarif across CLI and hadron_forge_audit_diff, hadron rules test (--path/--line, --file, --strict, --json with symlink/NUL/1 MiB guards), and unified hadron audit-diff|rules|eval CLI forwarding",
+            "Untracked Diff SSOT, MCP staged/strict Parity & Windows Headless CI (hadron-gatekeeper, hadron-gluon, hadron-forge-mcp, CI): Promoted synthesize_untracked_files_diff SSOT into hadron-gatekeeper, upgraded hadron_forge_audit_diff with staged/strict/untracked/unborn-HEAD support, and added windows-headless-and-backend CI job",
+            "Gate Scope-Mismatch Remediation & Chamber Backend Subprocess Guard (hadron-gluon, hadron-gatekeeper): Injected exact failing gate command and --lib/--bin scope-mismatch remediation into hand_back_to_quark, and extended Backend Unbounded Subprocess Guard to non-UI Chamber backend files",
+        ],
+        changed: &[
+            "Rule 1/10 Cleanup & Unified CLI Self-Update Deadlines (hadron-gluon, hadron-chamber): Pruned unwired Engine.cas, startup .hadron/cache/cas mkdir, BakeOffManager::cache_winner_artifact, and unused audio_intercom::* re-export, and bounded run_cli_update with SSOT update deadlines",
+        ],
+        fixed: &[
+            "Storage Safety, Bounded Notifications & Hermetic CI Fixtures (hadron-gluon, hadron-forge, hadron-chamber, CI): Added SemanticCas key validation + atomic writes, atomic statusline/BatchEditTransaction writes, 10s-bounded desktop notifications, structural cfg(test) host-interop guards in sys.rs, and hermetic git_log CI fixtures",
+            "Rule 1 Liveness Accuracy & Parallel Theme Test Isolation (hadron-gatekeeper, hadron-chamber): Hardened liveness.rs multi-line use/tests.rs/comment/bounds handling, and isolated #[cfg(test)] theme state via thread_local! + poison-resilient RAII ObsidianThemeGuard",
+        ],
+    },
+    Release {
         version: "0.33.82",
         date: Some("2026-12-07"),
         added: &[

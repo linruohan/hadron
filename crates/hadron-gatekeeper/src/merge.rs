@@ -182,6 +182,140 @@ fn format_github_location(file: &str, line: Option<usize>) -> String {
     }
 }
 
+const SARIF_SCHEMA_URI: &str = "https://json.schemastore.org/sarif-2.1.0.json";
+
+struct SarifRule {
+    id: String,
+    name: String,
+    short_description: String,
+    default_level: &'static str,
+}
+
+struct SarifResult {
+    rule_id: String,
+    level: &'static str,
+    message: String,
+    uri: Option<String>,
+    start_line: Option<usize>,
+}
+
+fn sarif_rule_slug(name: &str) -> String {
+    let mut slug = String::with_capacity(name.len());
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        "rule".to_string()
+    } else {
+        slug
+    }
+}
+
+fn push_json_str(out: &mut String, s: &str) {
+    use std::fmt::Write;
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn render_sarif_document(tool_version: &str, rules: &[SarifRule], results: &[SarifResult]) -> String {
+    use std::fmt::Write;
+    let mut out = String::from("{\n  \"$schema\": ");
+    push_json_str(&mut out, SARIF_SCHEMA_URI);
+    out.push_str(",\n  \"version\": \"2.1.0\",\n  \"runs\": [\n    {\n      \"tool\": {\n        \"driver\": {\n          \"name\": \"hadron\",\n          \"version\": ");
+    push_json_str(&mut out, tool_version);
+    out.push_str(",\n          \"rules\": [");
+
+    for (idx, rule) in rules.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("\n            {\n              \"id\": ");
+        push_json_str(&mut out, &rule.id);
+        out.push_str(",\n              \"name\": ");
+        push_json_str(&mut out, &rule.name);
+        out.push_str(",\n              \"shortDescription\": { \"text\": ");
+        push_json_str(&mut out, &rule.short_description);
+        out.push_str(" },\n              \"defaultConfiguration\": { \"level\": ");
+        push_json_str(&mut out, rule.default_level);
+        out.push_str(" }\n            }");
+    }
+    if !rules.is_empty() {
+        out.push_str("\n          ");
+    }
+    out.push_str("]\n        }\n      },\n      \"results\": [");
+
+    for (idx, res) in results.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("\n        {\n          \"ruleId\": ");
+        push_json_str(&mut out, &res.rule_id);
+        out.push_str(",\n          \"level\": ");
+        push_json_str(&mut out, res.level);
+        out.push_str(",\n          \"message\": { \"text\": ");
+        push_json_str(&mut out, &res.message);
+        out.push_str(" }");
+        if let Some(uri) = res.uri.as_deref().filter(|u| !u.is_empty()) {
+            out.push_str(",\n          \"locations\": [\n            {\n              \"physicalLocation\": {\n                \"artifactLocation\": { \"uri\": ");
+            push_json_str(&mut out, uri);
+            out.push_str(" }");
+            if let Some(line) = res.start_line.filter(|&l| l > 0) {
+                let _ = write!(out, ",\n                \"region\": {{ \"startLine\": {line} }}");
+            }
+            out.push_str("\n              }\n            }\n          ]");
+        }
+        out.push_str("\n        }");
+    }
+    if !results.is_empty() {
+        out.push_str("\n      ");
+    }
+    out.push_str("]\n    }\n  ]\n}");
+    out
+}
+
+/// Format a fail-closed tool or rule error as a valid SARIF 2.1.0 JSON document.
+pub fn sarif_error_document(tool_version: &str, rule_id: &str, message: &str) -> String {
+    let rules = [SarifRule {
+        id: rule_id.to_string(),
+        name: rule_id.to_string(),
+        short_description: rule_id.to_string(),
+        default_level: "error",
+    }];
+    let results = [SarifResult {
+        rule_id: rule_id.to_string(),
+        level: "error",
+        message: message.to_string(),
+        uri: None,
+        start_line: None,
+    }];
+    render_sarif_document(tool_version, &rules, &results)
+}
+
 impl DiffAuditReport {
     /// Human-readable rejection reason preserving `{gate_label} rejected by ...`
     /// prefixes and appending non-blocking warnings when both exist.
@@ -259,6 +393,81 @@ impl DiffAuditReport {
             lines.push(format!("::warning {loc}::{msg}"));
         }
         lines.join("\n")
+    }
+
+    /// Format findings, blocking invariants, and project rule warnings as SARIF 2.1.0 JSON.
+    /// Never emits raw secret values (uses redacted descriptions/remediation for RedTeam findings).
+    pub fn to_sarif(&self, tool_version: &str) -> String {
+        let mut rules: Vec<SarifRule> = Vec::new();
+        let mut results: Vec<SarifResult> = Vec::new();
+
+        for f in &self.red_team.findings {
+            let rule_id = format!("hadron/red-team/{:?}", f.category);
+            let level = match f.severity {
+                crate::FindingSeverity::Critical | crate::FindingSeverity::High => "error",
+                crate::FindingSeverity::Medium | crate::FindingSeverity::Low => "warning",
+            };
+            push_sarif_rule(
+                &mut rules,
+                &rule_id,
+                &format!("RedTeamAuditor ({:?})", f.category),
+                &f.description,
+                level,
+            );
+            results.push(SarifResult {
+                rule_id,
+                level,
+                message: format!(
+                    "RedTeamAuditor ({:?}/{:?}): {} — {}",
+                    f.severity, f.category, f.description, f.remediation
+                ),
+                uri: (!f.file.is_empty()).then(|| f.file.replace('\\', "/")),
+                start_line: f.line_number.filter(|&l| l > 0),
+            });
+        }
+
+        for v in &self.invariant_blocks {
+            let rule_id = format!("hadron/invariant/{}", sarif_rule_slug(&v.rule_name));
+            push_sarif_rule(&mut rules, &rule_id, &v.rule_name, &v.rule_name, "error");
+            results.push(SarifResult {
+                rule_id,
+                level: "error",
+                message: format!("InvariantLinter ({}): {}", v.rule_name, v.snippet),
+                uri: (!v.file_path.is_empty()).then(|| v.file_path.replace('\\', "/")),
+                start_line: (v.line_number > 0).then_some(v.line_number),
+            });
+        }
+
+        for w in &self.warnings {
+            let rule_id = format!("hadron/project-rule/{}", sarif_rule_slug(&w.rule_name));
+            push_sarif_rule(&mut rules, &rule_id, &w.rule_name, &w.rule_name, "warning");
+            results.push(SarifResult {
+                rule_id,
+                level: "warning",
+                message: format!("ProjectRule ({}): {}", w.rule_name, w.snippet),
+                uri: (!w.file_path.is_empty()).then(|| w.file_path.replace('\\', "/")),
+                start_line: (w.line_number > 0).then_some(w.line_number),
+            });
+        }
+
+        render_sarif_document(tool_version, &rules, &results)
+    }
+}
+
+fn push_sarif_rule(
+    rules: &mut Vec<SarifRule>,
+    id: &str,
+    name: &str,
+    short_description: &str,
+    default_level: &'static str,
+) {
+    if !rules.iter().any(|r| r.id == id) {
+        rules.push(SarifRule {
+            id: id.to_string(),
+            name: name.to_string(),
+            short_description: short_description.to_string(),
+            default_level,
+        });
     }
 }
 
@@ -358,6 +567,98 @@ pub fn audit_diff_text_for_repo(
         return Err(reason);
     }
     Ok(report.warnings)
+}
+
+/// Per-file byte cap when synthesizing unified diffs for untracked working-tree files.
+pub const MAX_UNTRACKED_AUDIT_FILE_BYTES: u64 = 1024 * 1024;
+/// Total byte cap across all untracked working-tree files audited in one pass.
+pub const MAX_UNTRACKED_AUDIT_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+
+/// True when `rel` is a safe repo-relative path for untracked diff synthesis
+/// (non-empty, no leading slash/backslash, no NUL, no parent/root/prefix components).
+pub fn is_safe_relative_untracked_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.starts_with('/') || rel.starts_with('\\') || rel.contains('\0') {
+        return false;
+    }
+    !std::path::Path::new(rel).components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    })
+}
+
+/// Append a synthetic unified `new file mode 100644` diff section for `rel_forward`
+/// with raw file `bytes` into `buf`.
+pub fn append_synthetic_new_file_diff(buf: &mut String, rel_forward: &str, bytes: &[u8]) {
+    use std::fmt::Write;
+    let text = String::from_utf8_lossy(bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    let _ = writeln!(buf, "diff --git a/{rel_forward} b/{rel_forward}");
+    let _ = writeln!(buf, "new file mode 100644");
+    let _ = writeln!(buf, "--- /dev/null");
+    let _ = writeln!(buf, "+++ b/{rel_forward}");
+    if !lines.is_empty() {
+        let _ = writeln!(buf, "@@ -0,0 +1,{} @@", lines.len());
+        for line in lines {
+            let _ = writeln!(buf, "+{line}");
+        }
+    }
+}
+
+/// Synthesize unified diffs for NUL-delimited untracked paths (`git ls-files --others --exclude-standard -z`)
+/// under `repo`, enforcing traversal, symlink/non-file, NUL-binary, `1 MiB` per-file, and `8 MiB` total caps.
+pub fn synthesize_untracked_files_diff(repo: &std::path::Path, raw_nul_paths: &str) -> String {
+    use std::io::Read;
+    let mut out = String::new();
+    let mut total_bytes = 0usize;
+
+    for raw_rel in raw_nul_paths.split('\0').filter(|p| !p.is_empty()) {
+        let rel_forward = raw_rel.replace('\\', "/");
+        if !is_safe_relative_untracked_path(&rel_forward) {
+            continue;
+        }
+        let full_path = repo.join(std::path::Path::new(&rel_forward));
+        let Ok(meta) = std::fs::symlink_metadata(&full_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        if meta.len() > MAX_UNTRACKED_AUDIT_FILE_BYTES {
+            continue;
+        }
+        let remaining = MAX_UNTRACKED_AUDIT_TOTAL_BYTES.saturating_sub(total_bytes);
+        if remaining == 0 {
+            break;
+        }
+        if meta.len() as usize > remaining {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&full_path) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if file
+            .take(MAX_UNTRACKED_AUDIT_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            continue;
+        }
+        if bytes.len() as u64 > MAX_UNTRACKED_AUDIT_FILE_BYTES || bytes.len() > remaining {
+            continue;
+        }
+        if bytes.contains(&0) {
+            continue;
+        }
+        total_bytes += bytes.len();
+        append_synthetic_new_file_diff(&mut out, &rel_forward, &bytes);
+    }
+
+    out
 }
 
 /// Distill and persist a failure recovery lesson into the nucleus if candidate matches failure pattern.
@@ -802,5 +1103,137 @@ mod tests {
             "::error file=src/a%3Ab%2Cc%251.rs::RedTeamAuditor (Critical/SecretLeak): 100%25 leaked%0D%0Aline2 — rotate%0Anow\n\
              ::warning file=src/lib.rs::ProjectRule (Warn%25Rule): 50%25%0D%0Anext"
         );
+    }
+
+    #[test]
+    fn untracked_path_guard_and_diff_synthesis_enforce_caps_and_safety() {
+        for ok in ["src/lib.rs", "a/b/c.txt", "README.md"] {
+            assert!(is_safe_relative_untracked_path(ok), "{ok} must pass");
+        }
+        for bad in ["", "/etc/passwd", "\\\\host\\share", "../escape.rs", "a/../b.rs", "a\0b"] {
+            assert!(!is_safe_relative_untracked_path(bad), "{bad:?} must be rejected");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/good.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::write(root.join("bin.dat"), b"\0\x01\x02").unwrap();
+        std::fs::write(
+            root.join("oversized.txt"),
+            vec![b'x'; (MAX_UNTRACKED_AUDIT_FILE_BYTES as usize) + 1],
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("sub/good.rs"), root.join("link.rs")).unwrap();
+
+        let raw = "sub\\good.rs\0bin.dat\0oversized.txt\0link.rs\0../escape.rs\0missing.rs\0";
+        let diff = synthesize_untracked_files_diff(root, raw);
+        assert!(diff.contains("+++ b/sub/good.rs"), "expected sub/good.rs in diff: {diff}");
+        assert!(diff.contains("+pub fn ok() {}"), "expected line content: {diff}");
+        assert!(!diff.contains("bin.dat"), "binary NUL file must be skipped: {diff}");
+        assert!(!diff.contains("oversized.txt"), "oversized file must be skipped: {diff}");
+        assert!(!diff.contains("link.rs"), "symlink must be skipped: {diff}");
+        assert!(!diff.contains("escape.rs"), "traversal must be skipped: {diff}");
+
+        // Total 8 MiB cap across multiple <=1 MiB files stops admitting once budget is exhausted.
+        let cap_dir = tempfile::tempdir().unwrap();
+        let mut cap_paths = String::new();
+        for idx in 0..10 {
+            let name = format!("chunk_{idx}.txt");
+            std::fs::write(
+                cap_dir.path().join(&name),
+                vec![b'a'; MAX_UNTRACKED_AUDIT_FILE_BYTES as usize],
+            )
+            .unwrap();
+            cap_paths.push_str(&name);
+            cap_paths.push('\0');
+        }
+        let capped = synthesize_untracked_files_diff(cap_dir.path(), &cap_paths);
+        assert!(capped.contains("+++ b/chunk_7.txt"), "8th 1 MiB file fits 8 MiB cap");
+        assert!(!capped.contains("+++ b/chunk_8.txt"), "9th 1 MiB file must exceed 8 MiB cap");
+    }
+
+    #[test]
+    fn sarif_export_formats_empty_findings_locations_redaction_and_errors() {
+        use hadron_lattice::gate_rules::{
+            ProjectGateRule, RuleSeverity,
+        };
+
+        let empty = audit_diff_report_with_rules("", "Merge gate", &[]).unwrap();
+        let empty_sarif = empty.to_sarif("0.33.82");
+        assert!(empty_sarif.contains("\"version\": \"2.1.0\""));
+        assert!(empty_sarif.contains("\"name\": \"hadron\""));
+        assert!(empty_sarif.contains("\"version\": \"0.33.82\""));
+        assert!(empty_sarif.contains("\"rules\": []"));
+        assert!(empty_sarif.contains("\"results\": []"));
+
+        let fake_secret = concat!("sk-", "ant-neveremittedinsarif1234567890");
+        let rules = vec![ProjectGateRule {
+            id: "warn-fixme".into(),
+            name: "Flag \"FIXME\"".into(),
+            enabled: true,
+            pattern: r"\bFIXME\b".into(),
+            path_globs: vec!["**/*.rs".into()],
+            exclude_globs: vec![],
+            skip_tests: true,
+            severity: RuleSeverity::Warn,
+            message: "Track FIXME".into(),
+        }];
+        let diff = format!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n\
+             +++ b/src/lib.rs\n\
+             @@ -10,1 +10,5 @@\n\
+             +let k = \"{fake_secret}\";\n\
+             +let k2 = \"{fake_secret}\";\n\
+             +let x = res.lock().unwrap();\n\
+             +// FIXME: clean up\n"
+        );
+        let report = audit_diff_report_with_rules(&diff, "Merge gate", &rules).unwrap();
+        let sarif = report.to_sarif("0.33.82");
+        assert!(!sarif.contains(fake_secret), "SARIF must never emit raw secrets");
+        assert!(sarif.contains("\"ruleId\": \"hadron/red-team/SecretLeak\""), "{sarif}");
+        assert!(sarif.contains("\"ruleId\": \"hadron/invariant/production-lock-unwrap-expect-guard\""), "{sarif}");
+        assert!(sarif.contains("\"ruleId\": \"hadron/project-rule/flag-fixme\""), "{sarif}");
+        assert!(sarif.contains("\"startLine\": 10"), "{sarif}");
+        assert!(sarif.contains("\"startLine\": 12"), "{sarif}");
+        assert!(sarif.contains("\"startLine\": 13"), "{sarif}");
+        // Duplicate SecretLeak findings must produce only one rule descriptor entry.
+        assert_eq!(sarif.matches("\"id\": \"hadron/red-team/SecretLeak\"").count(), 1);
+
+        // Zero/absent line_number omits region while preserving physicalLocation.
+        let synthetic = DiffAuditReport {
+            passed: false,
+            red_team: crate::RedTeamReport {
+                passed: false,
+                verdict: crate::AuditVerdict::ApprovedWithWarnings {
+                    medium_count: 1,
+                    low_count: 0,
+                },
+                findings: vec![crate::RedTeamFinding {
+                    severity: crate::FindingSeverity::Medium,
+                    category: crate::FindingCategory::InvariantViolation,
+                    file: r"crates\demo\src\lib.rs".to_string(),
+                    line_number: None,
+                    snippet: "font_family".to_string(),
+                    description: "Line1\nLine2".to_string(),
+                    remediation: "Use single family".to_string(),
+                }],
+                files_audited: 1,
+                lines_audited: 1,
+            },
+            invariant_blocks: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let synth_sarif = synthetic.to_sarif("0.33.82");
+        assert!(synth_sarif.contains("\"level\": \"warning\""), "{synth_sarif}");
+        assert!(synth_sarif.contains("\"uri\": \"crates/demo/src/lib.rs\""), "{synth_sarif}");
+        assert!(!synth_sarif.contains("\"region\""), "{synth_sarif}");
+        assert!(synth_sarif.contains("Line1\\nLine2"), "{synth_sarif}");
+
+        let err_sarif = sarif_error_document("0.33.82", "hadron/audit/unavailable", "git \"failed\"\nline2");
+        assert!(err_sarif.contains("\"version\": \"2.1.0\""), "{err_sarif}");
+        assert!(err_sarif.contains("\"ruleId\": \"hadron/audit/unavailable\""), "{err_sarif}");
+        assert!(err_sarif.contains("git \\\"failed\\\"\\nline2"), "{err_sarif}");
     }
 }
