@@ -5,6 +5,62 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.87] - 2026-12-09
+
+### Fixed
+- **100% Green Windows CI Test Portability (`hadron-gluon`)**:
+  - Fixed all 20 remaining Windows CI unit-test portability issues across `hadron-gluon`:
+    - `worktree/sccache_guard.rs`: joined `target`/`quarks` path segments natively and normalized `\` -> `/` in `test_sccache_env_generation_and_target_isolation`.
+    - `worktree.rs`: switched `prepend_cargo_bin_if_missing` test PATH assembly to `std::env::join_paths`, canonicalized `idle.path` before reaping with slash/case normalization in `reap_removes_an_idle_tree_and_the_sweep_then_takes_its_branch`, and added a portable `set_dir_times` helper (`FILE_FLAG_BACKUP_SEMANTICS | FILE_WRITE_ATTRIBUTES` on Windows, dropping the handle before `remove_dir_all`) across all 5 artifact-sweep tests.
+    - `merge.rs`, `snapshot.rs`, and `skills/tests.rs`: normalized Windows git `core.autocrlf` `\r\n` -> `\n` line endings in checkout/restore/fixture assertions.
+    - `engine/tests.rs`: replaced the fixed 500ms sleep race in `a_slow_merge_gate_does_not_block_sibling_quark_dispatch` with permit-storing `Notify::notify_one` + `gate_active` synchronization (bounded 5s timeout).
+    - `adapter/registry/tests.rs` & `adapter/acp/tests.rs`: used `is_absolute_path_str`, Windows `/Scripts/python.exe` suffixes, and `C:\nonexistent\...` test paths for unprovisioned/absent ACP seat validation, and set `SandboxMode::Off` in `a_dead_agent_fails_the_turn_instead_of_hanging` so direct ENOENT boot failure is tested without Windows PowerShell sandbox startup overhead.
+    - `quark_probe.rs`: gated `/proc`-specific `test_capture_dump_current_process` to `#[cfg(target_os = "linux")]` and added cross-platform `test_format_dump_renders_markdown_summary`.
+
+## [0.33.86] - 2026-12-09
+
+### Added
+- **Type-Safe `FieldListCaches` Encapsulation (`hadron-chamber`)**:
+  - Encapsulated `Chamber`'s 4 coupled virtual-list caches (`chat_ixs`, `log_ixs`, `chat_state`, `log_state`) and filter state (`chat_query`, `log_query`, `log_kind`) inside private-field `FieldListCaches` (`crates/hadron-chamber/src/app/list_caches.rs`) with atomic `resync`, `splice_or_resync`, filter, and scroll operations so `ListState` counts can never diverge from index vectors, migrating all sites across `app/{mod,actions,reload,input}.rs` and `app/render/chat.rs` with regression tests.
+- **Hardened `InvariantLinter` Subprocess & Strict UI I/O Guards (`hadron-gatekeeper`)**:
+  - Promoted synchronous `.wait_with_output(` detection into `Backend Unbounded Subprocess Guard` (`has_sync_wait_with_output`, safely exempting async `.wait_with_output().await` and `sys/process.rs`) and added `crates/hadron-chamber/src/app/command_helpers.rs` to `CHAMBER_BACKEND_FILES` (`crates/hadron-gatekeeper/src/invariant_linter.rs`).
+  - Tightened `UI Render-Thread I/O Guard` to enforce `has_sync_fs_io` and `has_sync_path_stat` unconditionally on non-background production lines across `is_chamber_strict_ui_path` (`app/render/`, `app/settings/`, `app/widgets.rs`), tracking `background_executor` closure lifetimes via brace-depth `ClosureBraceScope`.
+
+### Changed
+- **Chamber Modularization & Non-UI `workspace_io.rs` Relocation (`hadron-chamber`, `docs/`)**:
+  - Relocated all remaining UI-module synchronous disk I/O helpers (`compute_*_fingerprint`, `VisualizerGraphsDiskCache`, `CachedCrateGraph` dropping a dead `crates_dir` walk, `CachedNucleusGraph`, Nucleus remediation, schedule CRUD, and custom skill CRUD) out of `app/render/` and `app/settings/` into crate-level non-UI `crates/hadron-chamber/src/workspace_io.rs`.
+  - Extracted static `struct Release` + `const RELEASES` (`1,969` LOC) out of `app/render/overlays.rs` into `crates/hadron-chamber/src/app/render/releases.rs` (halving `overlays.rs` to `1,768` LOC) and updated `crates/hadron-gluon/invariants/skills/release.md`.
+  - Extracted standalone pure/background slash-command helpers and `slash_command_audit_tests` (`1,693` LOC) out of `app/actions.rs` into `crates/hadron-chamber/src/app/command_helpers.rs` (trimming `actions.rs` from `9,394` to `7,753` LOC).
+  - Updated `docs/forge/power-tools.md` to accurately document `ToolFilter` / `hadron-forge-mcp --skill <name>` as a standalone CLI profile flag rather than per-turn ACP pruning.
+
+### Fixed
+- **Bounded Subprocess Waits & Offloaded/Jailed Chamber File Reads (`hadron-gluon`, `hadron-chamber`)**:
+  - Bounded `statusline::chain_to` (`chain_to_with_timeout`, 5s process-group deadline with piped stdin/stdout worker threads and timeout kill) in `crates/hadron-gluon/src/statusline.rs`, bounded `open_path_or_url_blocking` via `wait_child_bounded` (10s) in `crates/hadron-chamber/src/sys.rs`, and replaced bare `.wait_with_output()` in `/baseline` (`run_baseline_command_bounded` in `crates/hadron-chamber/src/app/command_helpers.rs`) with SSOT `hadron_lattice::sys::process::run_bounded`.
+  - Offloaded file-tree double-click reads in `crates/hadron-chamber/src/app/render/terminal.rs` to `cx.background_executor()`, and switched `git_diff_inspector_section` in `crates/hadron-chamber/src/app/render/diff_inspector.rs` from raw `std::fs::read_to_string` to jailed `sys::read_workspace_file`.
+
+## [0.33.85] - 2026-12-09
+
+### Added
+- **Unified `hadron mcp` CLI Forwarding & Fail-Closed RPC Seat Eligibility (`hadron-chamber`, `hadron-gluon`, `docs/`)**:
+  - Wired `hadron mcp [<field.jsonl> | --field <path>]` (plus `-h`/`--help`) through `crates/hadron-chamber/src/{headless_runner,launcher}.rs` directly to `hadron_gluon::mcp_bridge::run_stdio`, updating CLI help parity, `README.md`, and `docs/architecture/engineering-deep-dive.md`.
+  - Added `check_quark_dispatch_eligibility` / `resolve_seat_with_global` in `crates/hadron-gluon/src/rpc_server/dispatcher.rs` so `swarm/turn/dispatch` rejects disabled seats, active `quota::load_cooldowns` benches, and depleted model-family quota buckets (`quota::depleted_bucket_for_model`) with JSON-RPC `-32000` errors before waking or appending (falling back to the global catalogue when a repo `.hadron/team.json` has empty `roster` and `quarks`).
+- **Type-Safe `PreGateOutcome::AuditRejected` Gate Receipts & `eval.rs` Classification (`hadron-gluon`, `hadron-chamber`)**:
+  - Split `AuditRejectionKind` (`RedTeam`, `InvariantLint`, `ProjectRule`, `Unavailable`) and `PreGateOutcome::AuditRejected { kind, reason }` from `PreGateOutcome::Conflicted` (`crates/hadron-gluon/src/engine/{merge,turn,run}.rs`), stamping distinct `rejected (red-team|invariant|rule|audit)` verdicts tinted with `theme::error()` in Chamber chat (`crates/hadron-chamber/src/app/render/chat.rs`).
+  - Updated `crates/hadron-gluon/src/eval.rs` to classify new `rejected (*)` receipts accurately and upgrade legacy `gate: conflicted` receipts paired with RedTeam/Invariant/ProjectRule handbacks.
+
+### Changed
+- **Dead Experimental Stub Pruning & Update `curl` SSOT (`hadron-forge`, `hadron-forge-mcp`, `hadron-lattice`, `hadron-chamber`, `docs/`)**:
+  - Pruned all 18 zero-production-caller `ToolCategory::Experimental` stub modules and routers (`pty_pairing`, `breakpoints`, `mesh`, `time_travel`, `mutation`, `preon_evolution`, `prompt_distiller`, `fuzz_harness`, `wiretap`) and `ToolFilter::all()` from `hadron-forge`, `hadron-forge-mcp`, and `docs/forge/power-tools.md`, plus zero-production-caller `read_artifact` from `crates/hadron-lattice/src/artifacts.rs`.
+  - Consolidated `base_curl_command`, `build_curl_head_probe_command`, and `probe_url_head_ready` (`run_bounded`-capped) into SSOT `crates/hadron-chamber/src/headless_runner.rs` and removed duplicate `Command::new("curl")` and `hide_console_window` wrappers from `crates/hadron-chamber/src/app/update.rs`.
+  - Added `Swatinem/rust-cache@v2` and `--no-fail-fast` to both Ubuntu and Windows jobs in `.github/workflows/ci.yml`.
+
+### Fixed
+- **Windows Path-Jail Bypass, Attached `-C<path>` Rerooting & Cross-Crate Windows CI Portability (`hadron-forge`, `hadron-forge-mcp`, `hadron-gatekeeper`, `hadron-gluon`)**:
+  - Hardened `hadron_forge::exec::arg_is_jailed` (`crates/hadron-forge/src/exec.rs`) to reject root-relative (`/etc/passwd`, `\Windows\System32`), UNC (`\\server\share`), Windows drive-letter (`C:foo`, `C:\Windows`), backslash `..` traversal, and attached `-C<path>` rerooting arguments across all OSes.
+  - Normalized relative paths to forward slashes (`/`) in `gate::touch_crate_entrypoints`, `nucleus::search_single_file`, and `ast_symbols` (`collect_code_files`/`walk_dir_callers`), canonicalized Windows 8.3 short paths (`RUNNER~1`) in `nucleus::parse_git_common_repo_root` and `worktree::list`, and fixed Windows portability across `hadron-forge`, `hadron-forge-mcp`, `hadron-gatekeeper`, and `hadron-gluon` test suites (`pty.rs`, `nucleus.rs`, `peers.rs`, `symbols.rs`, `invariant_synthesis.rs`, `sandbox.rs`, `sccache.rs`, `snapshot.rs`, `worktree.rs`, `merge.rs`, `runner.rs`).
+- **Defensive Git Ref, Diff Separator & Schedule Append Guards (`hadron-gluon`, `hadron-chamber`)**:
+  - Guarded `worktree::archive_and_prune_branch` and `detach_at_base` with `is_safe_git_ref`, added `--` separators to `git diff HEAD` in `crates/hadron-gluon/src/adapter/cli.rs` and `crates/hadron-chamber/src/vcs.rs`, and gated `job.last_run_at` advancement in `crates/hadron-gluon/src/schedules.rs` on `engine.append(...)` success.
+
 ## [0.33.84] - 2026-12-08
 
 ### Added

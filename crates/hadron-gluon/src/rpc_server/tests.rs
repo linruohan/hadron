@@ -250,6 +250,224 @@ async fn test_rpc_dispatcher_swarm_turn_dispatch_rejects_invalid_params() {
 }
 
 #[tokio::test]
+async fn test_rpc_dispatcher_swarm_turn_dispatch_rejects_disabled_seat() {
+    let bus = ActorBus::new(16);
+    bus.register_quark("agy").await.unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let hadron_dir = tmp.path().join(".hadron");
+    std::fs::create_dir_all(&hadron_dir).unwrap();
+    let field_path = hadron_dir.join("field.jsonl");
+
+    let mut seat = hadron_lattice::Seat::cli(
+        hadron_lattice::QuarkId::new("agy"),
+        "agy",
+        "gemini-4-carbon-medium",
+        hadron_lattice::Flavor::Worker,
+    );
+    seat.enabled = false;
+    let mut team = hadron_lattice::Team::default();
+    team.quarks.push(seat);
+    hadron_lattice::save_team(&hadron_dir.join("team.json"), &team).unwrap();
+
+    let (wake_tx, mut wake_rx) = mpsc::channel(4);
+    let dispatcher = RpcDispatcher::new(bus).with_field_and_wake(field_path.clone(), wake_tx);
+
+    let res = dispatcher
+        .dispatch(JsonRpcRequest::new(
+            "swarm/turn/dispatch",
+            serde_json::json!({ "quark": "agy", "prompt": "do work" }),
+        ))
+        .await;
+    let err = res.error.expect("disabled seat must return JSON-RPC error");
+    assert_eq!(err.code, -32000);
+    assert!(err.message.contains("disabled"), "unexpected error: {}", err.message);
+    assert!(wake_rx.try_recv().is_err(), "disabled rejection must not wake daemon");
+    assert!(!field_path.exists() || hadron_lattice::io::read_events(&field_path).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_rpc_dispatcher_swarm_turn_dispatch_rejects_cooldown_and_quota_depleted_seat() {
+    let bus = ActorBus::new(16);
+    bus.register_quark("agy").await.unwrap();
+    bus.register_quark("claude").await.unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let hadron_dir = tmp.path().join(".hadron");
+    std::fs::create_dir_all(&hadron_dir).unwrap();
+    let field_path = hadron_dir.join("field.jsonl");
+
+    let mut team = hadron_lattice::Team::default();
+    team.quarks.push(hadron_lattice::Seat::cli(
+        hadron_lattice::QuarkId::new("agy"),
+        "agy",
+        "gemini-4-carbon-medium",
+        hadron_lattice::Flavor::Worker,
+    ));
+    team.quarks.push(hadron_lattice::Seat::cli(
+        hadron_lattice::QuarkId::new("claude"),
+        "claude",
+        "claude-opus-4-6",
+        hadron_lattice::Flavor::Worker,
+    ));
+    hadron_lattice::save_team(&hadron_dir.join("team.json"), &team).unwrap();
+
+    let quota_dir = hadron_lattice::quota::quota_dir(&field_path);
+    let future = chrono::Utc::now() + chrono::Duration::hours(2);
+    // 1. Active cooldown on `agy`
+    hadron_lattice::quota::set_cooldown(
+        &quota_dir,
+        &hadron_lattice::QuarkId::new("agy"),
+        future,
+        "manual bench",
+    )
+    .unwrap();
+    // 2. Depleted live quota bucket on `claude` matching its model family
+    hadron_lattice::quota::save(
+        &quota_dir,
+        &hadron_lattice::QuarkId::new("claude"),
+        &[hadron_lattice::QuotaBucket {
+            key: "claude-five_hour".to_string(),
+            remaining_fraction: 0.0,
+            reset_time: Some(future),
+        }],
+    )
+    .unwrap();
+
+    let (wake_tx, mut wake_rx) = mpsc::channel(4);
+    let dispatcher = RpcDispatcher::new(bus).with_field_and_wake(field_path.clone(), wake_tx);
+
+    let agy_res = dispatcher
+        .dispatch(JsonRpcRequest::new(
+            "swarm/turn/dispatch",
+            serde_json::json!({ "quark": "agy", "prompt": "do work" }),
+        ))
+        .await;
+    let agy_err = agy_res.error.expect("cooldown seat must return JSON-RPC error");
+    assert_eq!(agy_err.code, -32000);
+    assert!(
+        agy_err.message.contains("manual bench") || agy_err.message.contains("depleted"),
+        "unexpected error: {}",
+        agy_err.message
+    );
+
+    let claude_res = dispatcher
+        .dispatch(JsonRpcRequest::new(
+            "swarm/turn/dispatch",
+            serde_json::json!({ "quark": "claude", "prompt": "do work" }),
+        ))
+        .await;
+    let claude_err = claude_res.error.expect("quota-depleted seat must return JSON-RPC error");
+    assert_eq!(claude_err.code, -32000);
+    assert!(
+        claude_err.message.contains("claude-five_hour"),
+        "unexpected error: {}",
+        claude_err.message
+    );
+
+    assert!(wake_rx.try_recv().is_err(), "depleted rejections must not wake daemon");
+    assert!(!field_path.exists() || hadron_lattice::io::read_events(&field_path).unwrap().is_empty());
+}
+
+#[test]
+fn test_empty_repo_team_falls_back_to_global_for_disabled_and_model_scoping() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hadron_dir = tmp.path().join(".hadron");
+    std::fs::create_dir_all(&hadron_dir).unwrap();
+    let field_path = hadron_dir.join("field.jsonl");
+
+    // Empty repo `.hadron/team.json` (both `roster` and `quarks` empty).
+    let empty_repo = hadron_lattice::Team::default();
+    hadron_lattice::save_team(&hadron_dir.join("team.json"), &empty_repo).unwrap();
+
+    let mut disabled_seat = hadron_lattice::Seat::cli(
+        hadron_lattice::QuarkId::new("disabled-global"),
+        "agy",
+        "gemini-4-carbon-medium",
+        hadron_lattice::Flavor::Worker,
+    );
+    disabled_seat.enabled = false;
+    let enabled_agy = hadron_lattice::Seat::cli(
+        hadron_lattice::QuarkId::new("agy"),
+        "agy",
+        "gemini-4-carbon-medium",
+        hadron_lattice::Flavor::Worker,
+    );
+    let mut global_team = hadron_lattice::Team::default();
+    global_team.quarks.push(disabled_seat);
+    global_team.quarks.push(enabled_agy);
+
+    // `resolve_seat_with_global` falls back to global catalogue when repo team has empty roster & quarks.
+    let (resolved_disabled, override_disabled) =
+        resolve_seat_with_global(Some(&empty_repo), "disabled-global", || global_team.clone());
+    assert!(!override_disabled);
+    assert_eq!(resolved_disabled.as_ref().map(|s| s.enabled), Some(false));
+
+    let (resolved_agy, _) =
+        resolve_seat_with_global(Some(&empty_repo), "agy", || global_team.clone());
+    assert_eq!(
+        resolved_agy.as_ref().map(|s| s.model.as_str()),
+        Some("gemini-4-carbon-medium")
+    );
+
+    // 1. Global `enabled = false` must still reject dispatch when repo `team.json` is empty.
+    let disabled_err = check_quark_dispatch_eligibility_with_global(
+        &field_path,
+        "disabled-global",
+        || global_team.clone(),
+    )
+    .expect_err("globally disabled seat must be rejected");
+    assert!(
+        disabled_err.contains("disabled"),
+        "unexpected disabled error: {disabled_err}"
+    );
+
+    // 2. Global `seat.model` family scoping prevents false-positive rejection from an unrelated
+    //    depleted family bucket (`3p-weekly` at 0.0 when `gemini-5h` is healthy at 0.8).
+    let quota_dir = hadron_lattice::quota::quota_dir(&field_path);
+    let future = chrono::Utc::now() + chrono::Duration::hours(2);
+    hadron_lattice::quota::save(
+        &quota_dir,
+        &hadron_lattice::QuarkId::new("agy"),
+        &[
+            hadron_lattice::QuotaBucket {
+                key: "3p-weekly".to_string(),
+                remaining_fraction: 0.0,
+                reset_time: Some(future),
+            },
+            hadron_lattice::QuotaBucket {
+                key: "gemini-5h".to_string(),
+                remaining_fraction: 0.8,
+                reset_time: Some(future),
+            },
+        ],
+    )
+    .unwrap();
+
+    check_quark_dispatch_eligibility_with_global(&field_path, "agy", || global_team.clone())
+        .expect("unrelated model family bucket must not falsely block healthy global seat");
+
+    // 3. Matching model-family bucket still rejects dispatch.
+    hadron_lattice::quota::save(
+        &quota_dir,
+        &hadron_lattice::QuarkId::new("agy"),
+        &[hadron_lattice::QuotaBucket {
+            key: "gemini-5h".to_string(),
+            remaining_fraction: 0.0,
+            reset_time: Some(future),
+        }],
+    )
+    .unwrap();
+    let depleted_err =
+        check_quark_dispatch_eligibility_with_global(&field_path, "agy", || global_team.clone())
+            .expect_err("matching model family bucket must reject dispatch");
+    assert!(
+        depleted_err.contains("gemini-5h"),
+        "unexpected depleted error: {depleted_err}"
+    );
+}
+
+#[tokio::test]
 async fn test_rpc_server_live_tcp_loopback() {
     let bus = ActorBus::new(16);
     bus.register_quark("orchestrator").await.unwrap();
