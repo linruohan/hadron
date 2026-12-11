@@ -541,21 +541,28 @@ impl Chamber {
         .detach();
     }
 
+    pub(super) fn next_github_refresh_seq(&mut self) -> u64 {
+        self.github_refresh_seq = self.github_refresh_seq.wrapping_add(1);
+        self.github_refresh_seq
+    }
+
     /// Asynchronously refresh local repository health, git remote tracking, GitHub Actions, Security Alerts, and Issues/PRs.
     pub(super) fn refresh_remote_and_github(&mut self, cx: &mut Context<Self>) {
         let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        let seq = self.next_github_refresh_seq();
         self.github_status_msg = Some("Refreshing remote & GitHub...".to_string());
+        let repo_bg = repo_root.clone();
         cx.spawn(async move |this, cx| {
             let (health, remote_info, issues_res, prs_res, actions_res, alerts_res) = cx
                 .background_executor()
                 .spawn(async move {
-                    let health = hadron_gatekeeper::RepoMonitor::check_repo(&repo_root);
-                    let remote_info = crate::vcs::get_remote_tracking_info(&repo_root);
-                    let issues_res = crate::vcs::fetch_github_issues(&repo_root);
-                    let prs_res = crate::vcs::fetch_github_prs(&repo_root);
-                    let actions_res = crate::vcs::fetch_github_actions(&repo_root);
+                    let health = hadron_gatekeeper::RepoMonitor::check_repo(&repo_bg);
+                    let remote_info = crate::vcs::get_remote_tracking_info(&repo_bg);
+                    let issues_res = crate::vcs::fetch_github_issues(&repo_bg);
+                    let prs_res = crate::vcs::fetch_github_prs(&repo_bg);
+                    let actions_res = crate::vcs::fetch_github_actions(&repo_bg);
                     let alerts_res = crate::vcs::fetch_github_security_alerts(
-                        &repo_root,
+                        &repo_bg,
                         remote_info.repo_slug.as_deref(),
                     );
                     (health, remote_info, issues_res, prs_res, actions_res, alerts_res)
@@ -563,30 +570,28 @@ impl Chamber {
                 .await;
 
             let _ = this.update(cx, |chamber, cx| {
+                let current_root = crate::vcs::repo_root_of(&chamber.path);
+                if !should_apply_github_refresh(
+                    chamber.github_refresh_seq,
+                    seq,
+                    current_root,
+                    &repo_root,
+                ) {
+                    return;
+                }
                 chamber.repo_health_report = Some(health);
                 chamber.git_remote_info = Some(remote_info);
-                match issues_res {
-                    Ok(issues) => {
-                        chamber.github_issues = Some(issues);
-                        chamber.github_status_msg = None;
-                    }
-                    Err(e) => {
-                        chamber.github_issues = None;
-                        chamber.github_status_msg = Some(e);
-                    }
-                }
-                match prs_res {
-                    Ok(prs) => chamber.github_prs = Some(prs),
-                    Err(_) => chamber.github_prs = None,
-                }
-                match actions_res {
-                    Ok(runs) => chamber.github_actions = Some(runs),
-                    Err(_) => chamber.github_actions = None,
-                }
-                match alerts_res {
-                    Ok(alerts) => chamber.github_security_alerts = Some(alerts),
-                    Err(_) => chamber.github_security_alerts = None,
-                }
+                apply_github_refresh_results(
+                    &mut chamber.github_issues,
+                    &mut chamber.github_prs,
+                    &mut chamber.github_actions,
+                    &mut chamber.github_security_alerts,
+                    &mut chamber.github_status_msg,
+                    issues_res,
+                    prs_res,
+                    actions_res,
+                    alerts_res,
+                );
                 cx.notify();
             });
         })
@@ -1188,6 +1193,7 @@ impl Chamber {
                         .or_else(|| Some("active plan".to_string()))
                 } else {
                     self.last_plan_path = None;
+                    let _ = self.next_mission_plan_refresh_seq();
                     *self.cached_plan_dag.borrow_mut() = None;
                     None
                 };
@@ -3461,6 +3467,7 @@ impl Chamber {
                 self.settings_open = true;
                 self.settings_target = crate::app::providers::SettingsTarget::GateRules;
                 self.refresh_project_rules_in_background(cx);
+                self.refresh_git_hooks_in_background(cx);
                 cx.notify();
             }
             Ok(_) => {
@@ -3491,6 +3498,105 @@ impl Chamber {
                 .detach();
             }
         }
+    }
+
+    /// Inspect managed Git audit hooks (`pre-commit` / `pre-push`) off the UI thread.
+    pub(super) fn refresh_git_hooks_in_background(&mut self, cx: &mut Context<Self>) {
+        self.git_hooks_refresh_seq = self.git_hooks_refresh_seq.wrapping_add(1);
+        let seq = self.git_hooks_refresh_seq;
+        let root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        let root_bg = root.clone();
+        self.git_hooks_loading = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { load_git_hooks_status_report(&root_bg) })
+                .await;
+            let _ = this.update(cx, |chamber, cx| {
+                let current_root = crate::vcs::repo_root_of(&chamber.path);
+                if !should_apply_git_hooks_refresh(
+                    chamber.git_hooks_refresh_seq,
+                    seq,
+                    current_root,
+                    &root,
+                ) {
+                    return;
+                }
+                chamber.git_hooks_loading = false;
+                match res {
+                    Ok(report) => {
+                        chamber.cached_git_hooks_status = Some(report);
+                        chamber.cached_git_hooks_error = None;
+                    }
+                    Err(err) => {
+                        chamber.cached_git_hooks_status = None;
+                        chamber.cached_git_hooks_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Install or uninstall a managed Git audit hook off the UI thread and refresh cached status.
+    pub(super) fn run_git_hook_action_in_background(
+        &mut self,
+        kind: hadron_gluon::hooks::GitHookKind,
+        action: GitHookUiAction,
+        cx: &mut Context<Self>,
+    ) {
+        self.git_hooks_refresh_seq = self.git_hooks_refresh_seq.wrapping_add(1);
+        let seq = self.git_hooks_refresh_seq;
+        let root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        let root_bg = root.clone();
+        self.git_hooks_loading = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let (action_res, status_res) = cx
+                .background_executor()
+                .spawn(async move { run_git_hook_action_with_status(&root_bg, kind, action) })
+                .await;
+            let _ = this.update(cx, |chamber, cx| {
+                let current_root = crate::vcs::repo_root_of(&chamber.path).to_path_buf();
+                let same_repo = current_root == root;
+                let should_apply = should_apply_git_hooks_refresh(
+                    chamber.git_hooks_refresh_seq,
+                    seq,
+                    &current_root,
+                    &root,
+                );
+                if same_repo {
+                    match action_res {
+                        Ok(msg) => {
+                            chamber.show_toast(toasts::ToastKind::Success, msg, Some(4), cx);
+                        }
+                        Err(err) => {
+                            chamber.show_toast(toasts::ToastKind::Error, err, Some(6), cx);
+                        }
+                    }
+                }
+                if !should_apply {
+                    return;
+                }
+                chamber.git_hooks_loading = false;
+                match status_res {
+                    Ok(report) => {
+                        chamber.cached_git_hooks_status = Some(report);
+                        chamber.cached_git_hooks_error = None;
+                    }
+                    Err(err) => {
+                        chamber.cached_git_hooks_status = None;
+                        chamber.cached_git_hooks_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Run a scheduled job immediately by ID on the background executor.
@@ -3910,6 +4016,7 @@ impl Chamber {
     /// Close the currently open file preview in the File Tree inspector tab,
     /// returning to the previously active tab (e.g. Plans, Changes) if recorded.
     pub(super) fn close_open_file(&mut self, cx: &mut Context<Self>) {
+        let _ = self.next_file_tree_open_seq();
         self.parsed_markdown.borrow_mut().remove(&usize::MAX);
         self.file_tree_open = None;
         if let Some(prev) = self.file_tree_previous_tab.take() {
@@ -4012,32 +4119,7 @@ impl Chamber {
                 }
             }
             ContextMenuAction::OpenFile(path) => {
-                let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
-                let clean_path = path.trim_matches('`').trim();
-                let clean_path = clean_path
-                    .split('#')
-                    .next()
-                    .unwrap_or(clean_path)
-                    .split(':')
-                    .next()
-                    .unwrap_or(clean_path)
-                    .trim();
-                if let Some(content) = crate::sys::read_workspace_file(&repo_root, clean_path) {
-                    self.parsed_markdown.borrow_mut().remove(&usize::MAX);
-                    if self.right_rail_tab != RightRailTab::FileTree {
-                        self.file_tree_previous_tab = Some(self.right_rail_tab);
-                    }
-                    self.file_tree_open = Some((clean_path.to_string(), content));
-                    self.right_rail_tab = RightRailTab::FileTree;
-                    self.prefs.inspector_collapsed = false;
-                    self.save_prefs_in_background(cx);
-                    cx.notify();
-                } else {
-                    eprintln!(
-                        "chamber: could not read workspace file at {clean_path:?} (repo_root: {})",
-                        repo_root.display()
-                    );
-                }
+                self.open_workspace_file_in_background(path, true, cx);
             }
             ContextMenuAction::CopyPath(path) => {
                 crate::sys::copy_to_system_clipboard(&path);
@@ -4257,6 +4339,7 @@ impl Chamber {
                                 if chamber.file_tree_open.as_ref().is_some_and(|(open_p, _)| {
                                     open_p == &clean || open_p.starts_with(&format!("{clean}/"))
                                 }) {
+                                    let _ = chamber.next_file_tree_open_seq();
                                     chamber.file_tree_open = None;
                                 }
                                 chamber.file_tree_expanded.remove(&clean);
@@ -4308,6 +4391,68 @@ impl Chamber {
     fn next_file_tree_refresh_seq(&mut self) -> u64 {
         self.file_tree_refresh_seq = self.file_tree_refresh_seq.wrapping_add(1);
         self.file_tree_refresh_seq
+    }
+
+    pub(super) fn next_file_tree_open_seq(&mut self) -> u64 {
+        self.file_tree_open_seq = self.file_tree_open_seq.wrapping_add(1);
+        self.file_tree_open_seq
+    }
+
+    /// Read a workspace file off the GPUI UI thread and apply the preview only if no
+    /// newer open/close/delete or project switch occurred while the read was in flight.
+    pub(super) fn open_workspace_file_in_background(
+        &mut self,
+        raw_path: String,
+        switch_to_file_tree: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        let clean_path = normalize_open_file_path(&raw_path);
+        let seq = self.next_file_tree_open_seq();
+        let repo_bg = repo_root.clone();
+        let file_bg = clean_path.clone();
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { crate::sys::read_workspace_file(&repo_bg, &file_bg) })
+                .await;
+            let _ = this.update(cx, |chamber, cx| {
+                let current_root = crate::vcs::repo_root_of(&chamber.path);
+                if !should_apply_file_tree_open(
+                    chamber.file_tree_open_seq,
+                    seq,
+                    current_root,
+                    &repo_root,
+                ) {
+                    return;
+                }
+                if let Some(content) = loaded {
+                    chamber.parsed_markdown.borrow_mut().remove(&usize::MAX);
+                    if switch_to_file_tree {
+                        if chamber.right_rail_tab != RightRailTab::FileTree {
+                            chamber.file_tree_previous_tab = Some(chamber.right_rail_tab);
+                        }
+                        chamber.right_rail_tab = RightRailTab::FileTree;
+                        chamber.prefs.inspector_collapsed = false;
+                        chamber.save_prefs_in_background(cx);
+                    }
+                    chamber.file_tree_open = Some((clean_path, content));
+                    cx.notify();
+                } else {
+                    eprintln!(
+                        "chamber: could not read workspace file at {clean_path:?} (repo_root: {})",
+                        repo_root.display()
+                    );
+                    chamber.toast_manager.push(
+                        ToastKind::Error,
+                        format!("Could not read workspace file `{clean_path}`"),
+                        Some(4),
+                    );
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn apply_file_tree_snapshot(
@@ -4504,52 +4649,69 @@ impl Chamber {
                 };
                 if dst_rel != clean_target {
                     let seq = self.next_file_tree_refresh_seq();
+                    let open_seq_at_start = self.next_file_tree_open_seq();
                     let mut expanded = self.file_tree_expanded.clone();
                     if expanded.remove(&clean_target) {
                         expanded.insert(dst_rel.clone());
                     }
+                    let repo_bg = repo_root.clone();
                     cx.spawn(async move |this, cx| {
                         let src_bg = clean_target.clone();
                         let dst_bg = dst_rel.clone();
                         let res = cx
                             .background_executor()
                             .spawn(async move {
-                                crate::sys::rename_workspace_item(&repo_root, &src_bg, &dst_bg)?;
+                                crate::sys::rename_workspace_item(&repo_bg, &src_bg, &dst_bg)?;
                                 let (paths, statuses) =
-                                    scan_file_tree_snapshot(&repo_root, &expanded);
+                                    scan_file_tree_snapshot(&repo_bg, &expanded);
                                 Ok::<_, String>((paths, statuses))
                             })
                             .await;
                         let _ = this.update(cx, |chamber, cx| {
+                            let same_repo = crate::vcs::repo_root_of(&chamber.path) == repo_root;
                             match res {
                                 Ok((paths, statuses)) => {
-                                    if let Some((open_p, content)) = chamber.file_tree_open.take() {
-                                        if open_p == clean_target {
-                                            chamber.file_tree_open =
-                                                Some((dst_rel.clone(), content));
-                                        } else if let Some(rest) =
-                                            open_p.strip_prefix(&format!("{clean_target}/"))
-                                        {
-                                            chamber.file_tree_open =
-                                                Some((format!("{dst_rel}/{rest}"), content));
-                                        } else {
-                                            chamber.file_tree_open = Some((open_p, content));
+                                    let current_root = crate::vcs::repo_root_of(&chamber.path);
+                                    if should_apply_file_tree_rename(
+                                        chamber.file_tree_open_seq,
+                                        open_seq_at_start,
+                                        current_root,
+                                        &repo_root,
+                                    ) {
+                                        if let Some((open_p, content)) = chamber.file_tree_open.take() {
+                                            if open_p == clean_target {
+                                                let _ = chamber.next_file_tree_open_seq();
+                                                chamber.file_tree_open =
+                                                    Some((dst_rel.clone(), content));
+                                            } else if let Some(rest) =
+                                                open_p.strip_prefix(&format!("{clean_target}/"))
+                                            {
+                                                let _ = chamber.next_file_tree_open_seq();
+                                                chamber.file_tree_open =
+                                                    Some((format!("{dst_rel}/{rest}"), content));
+                                            } else {
+                                                chamber.file_tree_open = Some((open_p, content));
+                                            }
                                         }
                                     }
-                                    if chamber.file_tree_expanded.remove(&clean_target) {
-                                        chamber.file_tree_expanded.insert(dst_rel.clone());
+                                    if same_repo {
+                                        if chamber.file_tree_expanded.remove(&clean_target) {
+                                            chamber.file_tree_expanded.insert(dst_rel.clone());
+                                        }
+                                        chamber.apply_file_tree_snapshot(
+                                            seq, paths, statuses, true, cx,
+                                        );
+                                        chamber.toast_manager.push(
+                                            ToastKind::Success,
+                                            format!("Renamed '{clean_target}' to '{dst_rel}'"),
+                                            Some(3),
+                                        );
                                     }
-                                    chamber.apply_file_tree_snapshot(
-                                        seq, paths, statuses, true, cx,
-                                    );
-                                    chamber.toast_manager.push(
-                                        ToastKind::Success,
-                                        format!("Renamed '{clean_target}' to '{dst_rel}'"),
-                                        Some(3),
-                                    );
                                 }
                                 Err(e) => {
-                                    chamber.toast_manager.push(ToastKind::Error, e, Some(4));
+                                    if same_repo {
+                                        chamber.toast_manager.push(ToastKind::Error, e, Some(4));
+                                    }
                                 }
                             }
                             cx.notify();
@@ -7704,4 +7866,519 @@ error: could not compile `hadron` (lib test) due to 1 previous error
         assert_eq!(cache[0].name, "Alpha Theme");
         assert_eq!(cache[1].name, "Custom Obsidian Neutral 2");
     }
+
+    #[test]
+    fn normalize_open_file_path_strips_anchors_and_line_suffixes_preserving_windows_drives() {
+        assert_eq!(
+            normalize_open_file_path("  `crates/hadron-chamber/src/lib.rs:42:10` "),
+            "crates/hadron-chamber/src/lib.rs"
+        );
+        assert_eq!(
+            normalize_open_file_path("docs/README.md#L12-L20"),
+            "docs/README.md"
+        );
+        assert_eq!(
+            normalize_open_file_path(r"C:\dev\hadron\Cargo.toml:15"),
+            r"C:\dev\hadron\Cargo.toml"
+        );
+        assert_eq!(
+            normalize_open_file_path(r"C:\dev\hadron\Cargo.toml"),
+            r"C:\dev\hadron\Cargo.toml"
+        );
+    }
+
+    #[test]
+    fn should_apply_file_tree_open_rejects_stale_seq_or_project_switch() {
+        let repo_a = std::path::Path::new("/tmp/repo-a");
+        let repo_b = std::path::Path::new("/tmp/repo-b");
+        assert!(should_apply_file_tree_open(3, 3, repo_a, repo_a));
+        assert!(
+            !should_apply_file_tree_open(4, 3, repo_a, repo_a),
+            "newer click/close/delete must drop stale in-flight read"
+        );
+        assert!(
+            !should_apply_file_tree_open(3, 3, repo_b, repo_a),
+            "project switch must drop read from previous repo"
+        );
+    }
+
+    #[test]
+    fn should_apply_file_tree_rename_rejects_mid_rename_open_or_project_switch() {
+        let repo_a = std::path::Path::new("/tmp/repo-a");
+        let repo_b = std::path::Path::new("/tmp/repo-b");
+        assert!(should_apply_file_tree_rename(5, 5, repo_a, repo_a));
+        assert!(
+            !should_apply_file_tree_rename(6, 5, repo_a, repo_a),
+            "in-flight open started during rename must prevent rename from remapping/bumping open_seq"
+        );
+        assert!(
+            !should_apply_file_tree_rename(5, 5, repo_b, repo_a),
+            "project switch must drop rename open-file remap from previous repo"
+        );
+    }
+
+    #[test]
+    fn should_apply_github_refresh_rejects_stale_seq_or_project_switch() {
+        let repo_a = std::path::Path::new("/tmp/repo-a");
+        let repo_b = std::path::Path::new("/tmp/repo-b");
+        assert!(should_apply_github_refresh(2, 2, repo_a, repo_a));
+        assert!(
+            !should_apply_github_refresh(3, 2, repo_a, repo_a),
+            "newer github refresh must drop stale response"
+        );
+        assert!(
+            !should_apply_github_refresh(2, 2, repo_b, repo_a),
+            "project switch must drop github response from previous repo"
+        );
+    }
+
+    #[test]
+    fn apply_github_refresh_results_preserves_cached_data_on_transient_errors() {
+        let cached_issue = crate::vcs::GitHubIssueInfo {
+            number: 10,
+            title: "Cached issue".into(),
+            author: "alice".into(),
+            state: "OPEN".into(),
+            url: "https://example.invalid/issues/10".into(),
+            created_at: "2026-12-10".into(),
+        };
+        let cached_pr = crate::vcs::GitHubPrInfo {
+            number: 20,
+            title: "Cached PR".into(),
+            author: "bob".into(),
+            state: "OPEN".into(),
+            url: "https://example.invalid/pull/20".into(),
+            head_branch: "feat/x".into(),
+        };
+        let cached_run = crate::vcs::GitHubWorkflowRunInfo {
+            id: 30,
+            title: "CI".into(),
+            workflow_name: "Test".into(),
+            head_branch: "main".into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            event: "push".into(),
+            url: "https://example.invalid/actions/runs/30".into(),
+            created_at: "2026-12-10".into(),
+        };
+        let cached_alert = crate::vcs::GitHubSecurityAlertInfo {
+            source: "Dependabot".into(),
+            number: 40,
+            severity: "high".into(),
+            rule_id: "RUSTSEC-0001".into(),
+            summary: "Cached alert".into(),
+            location: Some("Cargo.lock".into()),
+            state: "open".into(),
+            url: "https://example.invalid/security/40".into(),
+            created_at: "2026-12-10".into(),
+        };
+
+        let mut issues = Some(vec![cached_issue.clone()]);
+        let mut prs = Some(vec![cached_pr.clone()]);
+        let mut actions = Some(vec![cached_run.clone()]);
+        let mut alerts = Some(vec![cached_alert.clone()]);
+        let mut status = Some("Refreshing remote & GitHub...".to_string());
+
+        apply_github_refresh_results(
+            &mut issues,
+            &mut prs,
+            &mut actions,
+            &mut alerts,
+            &mut status,
+            Err("gh timeout".into()),
+            Err("rate limit".into()),
+            Err("503".into()),
+            Err("gateway error".into()),
+        );
+
+        assert_eq!(issues.as_ref().map(Vec::len), Some(1));
+        assert_eq!(prs.as_ref().map(Vec::len), Some(1));
+        assert_eq!(actions.as_ref().map(Vec::len), Some(1));
+        assert_eq!(alerts.as_ref().map(Vec::len), Some(1));
+        let msg = status.as_deref().expect("error status recorded");
+        assert!(msg.contains("Issues: gh timeout"), "{msg}");
+        assert!(msg.contains("PRs: rate limit"), "{msg}");
+        assert!(msg.contains("Actions: 503"), "{msg}");
+        assert!(msg.contains("Security alerts: gateway error"), "{msg}");
+
+        // Partial success updates successful slices while preserving failing slices.
+        let new_pr = crate::vcs::GitHubPrInfo {
+            number: 21,
+            title: "Fresh PR".into(),
+            author: "carol".into(),
+            state: "OPEN".into(),
+            url: "https://example.invalid/pull/21".into(),
+            head_branch: "feat/y".into(),
+        };
+        apply_github_refresh_results(
+            &mut issues,
+            &mut prs,
+            &mut actions,
+            &mut alerts,
+            &mut status,
+            Ok(vec![]),
+            Ok(vec![new_pr]),
+            Err("actions still down".into()),
+            Ok(vec![]),
+        );
+        assert_eq!(issues.as_ref().map(Vec::len), Some(0));
+        assert_eq!(prs.as_ref().map(|v| v[0].number), Some(21));
+        assert_eq!(actions.as_ref().map(Vec::len), Some(1));
+        assert_eq!(alerts.as_ref().map(Vec::len), Some(0));
+        assert_eq!(status.as_deref(), Some("Actions: actions still down"));
+
+        // Full success clears error status.
+        apply_github_refresh_results(
+            &mut issues,
+            &mut prs,
+            &mut actions,
+            &mut alerts,
+            &mut status,
+            Ok(vec![cached_issue]),
+            Ok(vec![cached_pr]),
+            Ok(vec![cached_run]),
+            Ok(vec![cached_alert]),
+        );
+        assert_eq!(status, None);
+    }
+
+    #[test]
+    fn should_apply_git_hooks_refresh_rejects_stale_seq_or_project_switch() {
+        let repo_a = std::path::Path::new("/tmp/repo-a");
+        let repo_b = std::path::Path::new("/tmp/repo-b");
+        assert!(should_apply_git_hooks_refresh(4, 4, repo_a, repo_a));
+        assert!(
+            !should_apply_git_hooks_refresh(5, 4, repo_a, repo_a),
+            "newer hook refresh or action must drop stale status snapshot"
+        );
+        assert!(
+            !should_apply_git_hooks_refresh(4, 4, repo_b, repo_a),
+            "project switch must drop hook status from previous repo"
+        );
+    }
+
+    #[test]
+    fn parse_hook_status_report_json_parses_all_states_and_errors() {
+        let json = r#"{
+            "ok": true,
+            "repo_root": "/tmp/repo",
+            "hooks_dir": "/tmp/repo/.git/hooks",
+            "hooks": [
+                {
+                    "hook": "pre-commit",
+                    "path": "/tmp/repo/.git/hooks/pre-commit",
+                    "installed": true,
+                    "strict": true,
+                    "executable": true,
+                    "has_user_hook": true,
+                    "state": "installed"
+                },
+                {
+                    "hook": "pre-push",
+                    "path": "/tmp/repo/.git/hooks/pre-push",
+                    "installed": true,
+                    "strict": false,
+                    "executable": false,
+                    "has_user_hook": false,
+                    "state": "installed_not_executable"
+                }
+            ]
+        }"#;
+        let report = parse_hook_status_report_json(json).expect("valid status JSON");
+        assert!(report.ok);
+        assert_eq!(report.hooks.len(), 2);
+        assert_eq!(report.hooks[0].hook, hadron_gluon::hooks::GitHookKind::PreCommit);
+        assert_eq!(
+            report.hooks[0].state,
+            hadron_gluon::hooks::HookInstallState::Installed
+        );
+        assert!(report.hooks[0].strict);
+        assert!(report.hooks[0].has_user_hook);
+        assert_eq!(report.hooks[1].hook, hadron_gluon::hooks::GitHookKind::PrePush);
+        assert_eq!(
+            report.hooks[1].state,
+            hadron_gluon::hooks::HookInstallState::InstalledNotExecutable
+        );
+
+        for (raw_state, expected) in [
+            ("unmanaged_hook_present", hadron_gluon::hooks::HookInstallState::UnmanagedHookPresent),
+            ("malformed", hadron_gluon::hooks::HookInstallState::Malformed),
+            ("not_installed", hadron_gluon::hooks::HookInstallState::NotInstalled),
+        ] {
+            let single = format!(
+                r#"{{"ok":true,"repo_root":"/r","hooks_dir":"/r/.git/hooks","hooks":[{{"hook":"pre-commit","path":"/r/.git/hooks/pre-commit","installed":false,"strict":false,"executable":false,"has_user_hook":false,"state":"{raw_state}"}}]}}"#
+            );
+            let parsed = parse_hook_status_report_json(&single).expect("parse variant");
+            assert_eq!(parsed.hooks[0].state, expected);
+        }
+
+        let err_json = r#"{"ok":false,"repo_root":"/tmp/nope","hooks_dir":"","hooks":[],"error":"not a git repository"}"#;
+        let err = parse_hook_status_report_json(err_json).expect_err("ok=false must surface error");
+        assert!(err.contains("not a git repository"), "{err}");
+    }
+
+    #[test]
+    fn run_git_hook_action_with_status_round_trips_install_strict_and_uninstall() {
+        let tmp = tempfile::tempdir().unwrap();
+        let init_out = hadron_lattice::wsl::git_command(tmp.path())
+            .arg("init")
+            .output()
+            .expect("git init");
+        assert!(init_out.status.success());
+
+        let initial = load_git_hooks_status_report(tmp.path()).expect("initial status");
+        assert_eq!(initial.hooks.len(), 2);
+        assert_eq!(
+            initial.hooks[0].state,
+            hadron_gluon::hooks::HookInstallState::NotInstalled
+        );
+
+        let (install_res, after_install) = run_git_hook_action_with_status(
+            tmp.path(),
+            hadron_gluon::hooks::GitHookKind::PreCommit,
+            GitHookUiAction::Install { strict: true },
+        );
+        assert!(install_res.is_ok(), "{install_res:?}");
+        let report = after_install.expect("status after install");
+        assert_eq!(
+            report.hooks[0].state,
+            hadron_gluon::hooks::HookInstallState::Installed
+        );
+        assert!(report.hooks[0].strict);
+
+        let (uninstall_res, after_uninstall) = run_git_hook_action_with_status(
+            tmp.path(),
+            hadron_gluon::hooks::GitHookKind::PreCommit,
+            GitHookUiAction::Uninstall,
+        );
+        assert!(uninstall_res.is_ok(), "{uninstall_res:?}");
+        let report = after_uninstall.expect("status after uninstall");
+        assert_eq!(
+            report.hooks[0].state,
+            hadron_gluon::hooks::HookInstallState::NotInstalled
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GitHookUiAction {
+    Install { strict: bool },
+    Uninstall,
+}
+
+#[derive(serde::Deserialize)]
+struct RawHookStatusReport {
+    ok: bool,
+    repo_root: String,
+    hooks_dir: String,
+    #[serde(default)]
+    hooks: Vec<RawSingleHookStatus>,
+    error: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawSingleHookStatus {
+    hook: String,
+    path: String,
+    installed: bool,
+    strict: bool,
+    executable: bool,
+    has_user_hook: bool,
+    state: String,
+}
+
+pub(super) fn should_apply_git_hooks_refresh(
+    current_seq: u64,
+    request_seq: u64,
+    current_repo_root: &std::path::Path,
+    request_repo_root: &std::path::Path,
+) -> bool {
+    current_seq == request_seq && current_repo_root == request_repo_root
+}
+
+fn parse_hook_status_report_json(
+    json: &str,
+) -> Result<hadron_gluon::hooks::HookStatusReport, String> {
+    let raw: RawHookStatusReport =
+        serde_json::from_str(json).map_err(|e| format!("invalid hook status JSON: {e}"))?;
+    if !raw.ok {
+        return Err(raw
+            .error
+            .unwrap_or_else(|| "failed to inspect git hooks".to_string()));
+    }
+    let mut hooks = Vec::with_capacity(raw.hooks.len());
+    for entry in raw.hooks {
+        let hook = match entry.hook.as_str() {
+            "pre-commit" => hadron_gluon::hooks::GitHookKind::PreCommit,
+            "pre-push" => hadron_gluon::hooks::GitHookKind::PrePush,
+            other => return Err(format!("unknown git hook kind `{other}`")),
+        };
+        let state = match entry.state.as_str() {
+            "installed" => hadron_gluon::hooks::HookInstallState::Installed,
+            "installed_not_executable" => {
+                hadron_gluon::hooks::HookInstallState::InstalledNotExecutable
+            }
+            "unmanaged_hook_present" => hadron_gluon::hooks::HookInstallState::UnmanagedHookPresent,
+            "malformed" => hadron_gluon::hooks::HookInstallState::Malformed,
+            "not_installed" => hadron_gluon::hooks::HookInstallState::NotInstalled,
+            other => return Err(format!("unknown git hook state `{other}`")),
+        };
+        hooks.push(hadron_gluon::hooks::SingleHookStatus {
+            hook,
+            path: entry.path,
+            installed: entry.installed,
+            strict: entry.strict,
+            executable: entry.executable,
+            has_user_hook: entry.has_user_hook,
+            state,
+        });
+    }
+    Ok(hadron_gluon::hooks::HookStatusReport {
+        ok: raw.ok,
+        repo_root: raw.repo_root,
+        hooks_dir: raw.hooks_dir,
+        hooks,
+        error: raw.error,
+    })
+}
+
+fn load_git_hooks_status_report(
+    repo_root: &std::path::Path,
+) -> Result<hadron_gluon::hooks::HookStatusReport, String> {
+    let args = hadron_gluon::hooks::HookArgs {
+        action: hadron_gluon::hooks::HookAction::Status,
+        repo: Some(repo_root.to_path_buf()),
+        json: true,
+        help: false,
+    };
+    let (code, output) = hadron_gluon::hooks::execute_hook_cli(&args, repo_root);
+    parse_hook_status_report_json(&output).or_else(|parse_err| {
+        if code == 0 {
+            Err(parse_err)
+        } else if output.trim().is_empty() {
+            Err(format!("hook status exited with code {code}"))
+        } else {
+            Err(output.trim().to_string())
+        }
+    })
+}
+
+fn run_git_hook_action_with_status(
+    repo_root: &std::path::Path,
+    kind: hadron_gluon::hooks::GitHookKind,
+    action: GitHookUiAction,
+) -> (Result<String, String>, Result<hadron_gluon::hooks::HookStatusReport, String>) {
+    let hook_action = match action {
+        GitHookUiAction::Install { strict } => hadron_gluon::hooks::HookAction::Install {
+            targets: vec![kind],
+            strict,
+            force: false,
+        },
+        GitHookUiAction::Uninstall => hadron_gluon::hooks::HookAction::Uninstall {
+            targets: vec![kind],
+        },
+    };
+    let args = hadron_gluon::hooks::HookArgs {
+        action: hook_action,
+        repo: Some(repo_root.to_path_buf()),
+        json: false,
+        help: false,
+    };
+    let (code, output) = hadron_gluon::hooks::execute_hook_cli(&args, repo_root);
+    let action_res = if code == 0 {
+        let msg = output.trim();
+        Ok(if msg.is_empty() {
+            format!("Updated {} hook.", kind.filename())
+        } else {
+            msg.to_string()
+        })
+    } else {
+        let msg = output.trim();
+        Err(if msg.is_empty() {
+            format!("{} hook action failed (exit {code})", kind.filename())
+        } else {
+            msg.to_string()
+        })
+    };
+    let status_res = load_git_hooks_status_report(repo_root);
+    (action_res, status_res)
+}
+
+pub(super) fn normalize_open_file_path(path: &str) -> String {
+    let clean = path.trim().trim_matches('`').trim();
+    let clean = clean.split('#').next().unwrap_or(clean);
+    let clean = match clean.find(':') {
+        Some(1) if clean.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) => {
+            match clean[2..].find(':') {
+                Some(idx) => &clean[..2 + idx],
+                None => clean,
+            }
+        }
+        Some(idx) => &clean[..idx],
+        None => clean,
+    };
+    clean.trim().to_string()
+}
+
+pub(super) fn should_apply_file_tree_open(
+    current_seq: u64,
+    request_seq: u64,
+    current_repo_root: &std::path::Path,
+    request_repo_root: &std::path::Path,
+) -> bool {
+    current_seq == request_seq && current_repo_root == request_repo_root
+}
+
+pub(super) fn should_apply_file_tree_rename(
+    current_open_seq: u64,
+    open_seq_at_start: u64,
+    current_repo_root: &std::path::Path,
+    request_repo_root: &std::path::Path,
+) -> bool {
+    current_open_seq == open_seq_at_start && current_repo_root == request_repo_root
+}
+
+pub(super) fn should_apply_github_refresh(
+    current_seq: u64,
+    request_seq: u64,
+    current_repo_root: &std::path::Path,
+    request_repo_root: &std::path::Path,
+) -> bool {
+    current_seq == request_seq && current_repo_root == request_repo_root
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_github_refresh_results(
+    github_issues: &mut Option<Vec<crate::vcs::GitHubIssueInfo>>,
+    github_prs: &mut Option<Vec<crate::vcs::GitHubPrInfo>>,
+    github_actions: &mut Option<Vec<crate::vcs::GitHubWorkflowRunInfo>>,
+    github_security_alerts: &mut Option<Vec<crate::vcs::GitHubSecurityAlertInfo>>,
+    github_status_msg: &mut Option<String>,
+    issues_res: Result<Vec<crate::vcs::GitHubIssueInfo>, String>,
+    prs_res: Result<Vec<crate::vcs::GitHubPrInfo>, String>,
+    actions_res: Result<Vec<crate::vcs::GitHubWorkflowRunInfo>, String>,
+    alerts_res: Result<Vec<crate::vcs::GitHubSecurityAlertInfo>, String>,
+) {
+    let mut errors = Vec::new();
+    match issues_res {
+        Ok(issues) => *github_issues = Some(issues),
+        Err(e) => errors.push(format!("Issues: {e}")),
+    }
+    match prs_res {
+        Ok(prs) => *github_prs = Some(prs),
+        Err(e) => errors.push(format!("PRs: {e}")),
+    }
+    match actions_res {
+        Ok(runs) => *github_actions = Some(runs),
+        Err(e) => errors.push(format!("Actions: {e}")),
+    }
+    match alerts_res {
+        Ok(alerts) => *github_security_alerts = Some(alerts),
+        Err(e) => errors.push(format!("Security alerts: {e}")),
+    }
+    *github_status_msg = if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join(" | "))
+    };
 }

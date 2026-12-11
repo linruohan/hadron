@@ -84,12 +84,29 @@ impl EvalScope {
     }
 }
 
+/// Uncontaminated archived-session baseline comparison for `EvalScope::Current`.
+///
+/// Uses `EvalDelta::diff(&archives_report, &current)` for scale-invariant Gate/Cache
+/// rate deltas while normalizing Misfires and Reliability counts by `archived_sessions`
+/// (`>= 1`) so 1 current session is compared apples-to-apples against the per-session
+/// archive average instead of a multi-session sum.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EvalBaselineComparison {
+    pub archived_sessions: std::num::NonZeroUsize,
+    pub rate_delta: hadron_gluon::eval::EvalDelta,
+    pub misfires_per_session_delta: f64,
+    pub reliability_per_session_delta: f64,
+    pub turn_errors_per_session_delta: f64,
+    pub worktree_errors_per_session_delta: f64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CachedEvalReport {
     pub scope: EvalScope,
     pub events_fingerprint: u64,
     pub roster_fingerprint: u64,
     pub report: hadron_gluon::eval::TrajectoryEvalReport,
+    pub baseline_delta: Option<EvalBaselineComparison>,
 }
 
 impl CachedEvalReport {
@@ -393,6 +410,7 @@ struct Chamber {
     pub(super) github_actions: Option<Vec<crate::vcs::GitHubWorkflowRunInfo>>,
     pub(super) github_security_alerts: Option<Vec<crate::vcs::GitHubSecurityAlertInfo>>,
     pub(super) github_status_msg: Option<String>,
+    pub(super) github_refresh_seq: u64,
     pub(super) git_focus: FocusHandle,
     pub(super) git_cursor_branch: Option<usize>,
     pub(super) git_cursor_worktree: Option<usize>,
@@ -453,6 +471,7 @@ struct Chamber {
     pub(super) split_canvas: render::split_canvas::SplitCanvasState,
     pub(super) file_tree_previous_tab: Option<RightRailTab>,
     pub(super) last_plan_path: Option<String>,
+    pub(super) mission_plan_refresh_seq: u64,
     pub(super) manual_plan_override_at_message_len: Option<usize>,
     pub(super) last_incomplete_task: Option<String>,
     /// Encapsulated Chat and Event Log virtual list indices, `ListState` handles,
@@ -730,6 +749,9 @@ struct Chamber {
     /// Monotonic sequence guard for asynchronous File Tree refreshes & mutations so
     /// older in-flight background scans never overwrite newer interactive updates.
     file_tree_refresh_seq: u64,
+    /// Monotonic sequence guard for asynchronous workspace file preview reads so
+    /// stale background reads never overwrite a newer click, close, delete, or project switch.
+    file_tree_open_seq: u64,
     _lock_file: Option<std::fs::File>,
     git_statuses: std::collections::HashMap<String, crate::vcs::GitStatus>,
     completion_files: std::rc::Rc<std::cell::RefCell<Vec<(String, bool)>>>,
@@ -829,6 +851,10 @@ struct Chamber {
     pub(super) cached_schedule_registry: hadron_lattice::ScheduleRegistry,
     pub(super) cached_project_rules: hadron_lattice::gate_rules::ProjectRulesFile,
     pub(super) cached_project_rules_error: Option<String>,
+    pub(super) cached_git_hooks_status: Option<hadron_gluon::hooks::HookStatusReport>,
+    pub(super) cached_git_hooks_error: Option<String>,
+    pub(super) git_hooks_refresh_seq: u64,
+    pub(super) git_hooks_loading: bool,
     pub(super) cached_schedule_due_statuses:
         std::collections::HashMap<String, hadron_lattice::DueStatus>,
     pub(super) cached_artifacts: Vec<hadron_lattice::artifacts::ArtifactMeta>,
@@ -1795,6 +1821,7 @@ impl Chamber {
                     chamber.git_branch_diff_seq,
                     chamber.git_working_diff_seq,
                     chamber.git_worktrees_refresh_seq,
+                    chamber.mission_plan_refresh_seq,
                 ))
             }) {
                 Ok(Some(s)) => s,
@@ -1843,6 +1870,7 @@ impl Chamber {
                         state.19,
                         state.20,
                         state.21,
+                        state.22,
                     )
                 })
                 .await;
@@ -2159,6 +2187,7 @@ impl Chamber {
             github_actions: None,
             github_security_alerts: None,
             github_status_msg: None,
+            github_refresh_seq: 0,
             git_focus: cx.focus_handle(),
             git_cursor_branch: None,
             git_cursor_worktree: None,
@@ -2201,6 +2230,7 @@ impl Chamber {
             split_canvas: render::split_canvas::SplitCanvasState::new(),
             file_tree_previous_tab: None,
             last_plan_path: None,
+            mission_plan_refresh_seq: 0,
             manual_plan_override_at_message_len: None,
             last_incomplete_task: None,
             list_caches,
@@ -2347,6 +2377,7 @@ impl Chamber {
             agy_bridge_probe: None,
             file_tree_paths: files,
             file_tree_refresh_seq: 0,
+            file_tree_open_seq: 0,
             _lock_file: lock_file,
             git_statuses: if workspace_mode == WorkspaceMode::Selector || is_wsl {
                 std::collections::HashMap::new()
@@ -2425,6 +2456,10 @@ impl Chamber {
             cached_schedule_registry,
             cached_project_rules: hadron_lattice::gate_rules::ProjectRulesFile::default(),
             cached_project_rules_error: None,
+            cached_git_hooks_status: None,
+            cached_git_hooks_error: None,
+            git_hooks_refresh_seq: 0,
+            git_hooks_loading: false,
             cached_schedule_due_statuses,
             cached_artifacts,
             selected_artifact_id: None,

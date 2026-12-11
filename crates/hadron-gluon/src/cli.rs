@@ -51,12 +51,16 @@ pub(crate) fn format_top_level_usage() -> String {
          \x20      {}\n\
          \x20      {}\n\
          \x20      {}\n\
+         \x20      {}\n\
          Team resolution: --team, else a team.json next to the field\n\
          (e.g. .hadron/team.json), else ~/.hadron/team.json.\n\
          With none, the daemon refuses to start — there are no stand-in quarks.",
         EVAL_USAGE.strip_prefix("usage: ").unwrap_or(EVAL_USAGE),
         AUDIT_DIFF_USAGE.strip_prefix("usage: ").unwrap_or(AUDIT_DIFF_USAGE),
         RULES_USAGE.strip_prefix("usage: ").unwrap_or(RULES_USAGE),
+        crate::hooks::HOOK_USAGE
+            .strip_prefix("usage: ")
+            .unwrap_or(crate::hooks::HOOK_USAGE),
     )
 }
 
@@ -511,15 +515,19 @@ pub(crate) fn is_audit_diff_invocation<I: IntoIterator<Item = String>>(args: I) 
     args.into_iter().next().as_deref() == Some("audit-diff")
 }
 
+pub use crate::hooks::run_hook_cli;
+
 pub(crate) fn is_rules_invocation<I: IntoIterator<Item = String>>(args: I) -> bool {
     args.into_iter().next().as_deref() == Some("rules")
 }
 
-const AUDIT_DIFF_USAGE: &str = "usage: hadron-gluon audit-diff [--base <ref> | --staged | --working-tree | --commit <rev>] [--repo <path>] [--format <markdown|json|github|sarif> | --json] [--strict]";
+const AUDIT_DIFF_USAGE: &str = "usage: hadron-gluon audit-diff [[--base <ref>] [--head <ref>] | --staged | --working-tree | --commit <rev>] [--repo <path>] [--format <markdown|json|github|sarif> | --json] [--liveness] [--strict]";
 
 const AUDIT_DIFF_HELP: &str = "Run the merge gate's static diff audit (RedTeamAuditor + InvariantLinter + .hadron/rules.json)\n\
-over a branch diff (`<base>...HEAD`), staged changes (`--staged`), working tree (`--working-tree`), or a single commit (`--commit <rev>`).\n\
+over a branch diff (`<base>...HEAD`, or `<base>...<head>` with `--head`), staged changes (`--staged`),\n\
+working tree (`--working-tree`), or a single commit (`--commit <rev>`).\n\
   --base <ref>                 base ref to diff against (default: repository default branch)\n\
+  --head <ref>                 audit `<base>...<ref>` instead of `<base>...HEAD` (e.g. a pushed ref)\n\
   --staged, --cached           audit index-staged changes (`git diff --cached --`)\n\
   --working-tree               audit uncommitted tracked changes (`git diff HEAD --`) and untracked non-ignored files\n\
   --commit <rev>               audit a single commit (`git show --format= --patch --first-parent <rev> --`)\n\
@@ -527,6 +535,7 @@ over a branch diff (`<base>...HEAD`), staged changes (`--staged`), working tree 
   --format <markdown|json|github|sarif>\n\
                                output format (default: markdown)\n\
   --json                       shorthand for `--format json`\n\
+  --liveness                   run Rule 1 liveness check for newly added unwired `pub` items (non-blocking warning; fails with --strict)\n\
   --strict                     treat non-blocking warnings as exit status 1\n\
 Exit status: 0 clean, 1 rejected (or warnings with --strict), 2 usage error,\n\
 3 the diff could not be computed (fail-closed: an un-auditable diff is never reported clean).";
@@ -543,11 +552,13 @@ pub(crate) enum AuditDiffFormat {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuditDiffArgs {
     base: Option<String>,
+    head: Option<String>,
     commit: Option<String>,
     repo: Option<PathBuf>,
     staged: bool,
     working_tree: bool,
     format: AuditDiffFormat,
+    liveness: bool,
     strict: bool,
     help: bool,
 }
@@ -559,11 +570,13 @@ pub(crate) fn parse_audit_diff_args<I: IntoIterator<Item = String>>(
     let _subcmd = it.next();
     let mut parsed = AuditDiffArgs {
         base: None,
+        head: None,
         commit: None,
         repo: None,
         staged: false,
         working_tree: false,
         format: AuditDiffFormat::Markdown,
+        liveness: false,
         strict: false,
         help: false,
     };
@@ -587,6 +600,12 @@ pub(crate) fn parse_audit_diff_args<I: IntoIterator<Item = String>>(
                     return Err("--working-tree does not take a value".to_string());
                 }
                 parsed.working_tree = true;
+            }
+            "--liveness" => {
+                if inline.is_some() {
+                    return Err("--liveness does not take a value".to_string());
+                }
+                parsed.liveness = true;
             }
             "--strict" => {
                 if inline.is_some() {
@@ -632,24 +651,23 @@ pub(crate) fn parse_audit_diff_args<I: IntoIterator<Item = String>>(
                 explicit_format = Some(fmt);
                 parsed.format = fmt;
             }
-            "--base" | "--commit" | "--repo" => {
+            "--base" | "--head" | "--commit" | "--repo" => {
                 let value = inline
                     .or_else(|| it.next())
                     .filter(|v| !v.is_empty())
                     .ok_or_else(|| format!("{flag} requires a value"))?;
-                if flag == "--base" {
-                    // Usage error (exit 2) up front; `audit_branch_diff` refuses it too (Rule 4).
-                    if !hadron_gatekeeper::is_safe_git_ref(&value) {
-                        return Err(format!("--base {value:?} is not a safe git ref"));
-                    }
-                    parsed.base = Some(value);
-                } else if flag == "--commit" {
-                    if !hadron_gatekeeper::is_safe_git_ref(&value) {
-                        return Err(format!("--commit {value:?} is not a safe git ref"));
-                    }
-                    parsed.commit = Some(value);
-                } else {
+                if flag == "--repo" {
                     parsed.repo = Some(PathBuf::from(value));
+                    continue;
+                }
+                // Usage error (exit 2) up front; the forge diff collector refuses it too (Rule 4).
+                if !hadron_gatekeeper::is_safe_git_ref(&value) {
+                    return Err(format!("{flag} {value:?} is not a safe git ref"));
+                }
+                match flag.as_str() {
+                    "--base" => parsed.base = Some(value),
+                    "--head" => parsed.head = Some(value),
+                    _ => parsed.commit = Some(value),
                 }
             }
             other => return Err(format!("unexpected argument for audit-diff: {other}")),
@@ -678,6 +696,15 @@ pub(crate) fn parse_audit_diff_args<I: IntoIterator<Item = String>>(
     if parsed.commit.is_some() && parsed.working_tree {
         return Err("--commit cannot be combined with --working-tree".to_string());
     }
+    if parsed.head.is_some() && parsed.staged {
+        return Err("--head cannot be combined with --staged/--cached".to_string());
+    }
+    if parsed.head.is_some() && parsed.working_tree {
+        return Err("--head cannot be combined with --working-tree".to_string());
+    }
+    if parsed.head.is_some() && parsed.commit.is_some() {
+        return Err("--head cannot be combined with --commit".to_string());
+    }
 
     Ok(parsed)
 }
@@ -695,19 +722,16 @@ fn resolve_audit_diff_scope(parsed: &AuditDiffArgs, repo: &Path) -> crate::merge
     } else if parsed.working_tree {
         crate::merge::DiffScope::WorkingTree
     } else {
-        crate::merge::DiffScope::Branch {
-            base: resolve_audit_diff_base(parsed.base.as_deref(), repo),
+        let base = resolve_audit_diff_base(parsed.base.as_deref(), repo);
+        match &parsed.head {
+            Some(head) => crate::merge::DiffScope::Range { base, head: head.clone() },
+            None => crate::merge::DiffScope::Branch { base },
         }
     }
 }
 
 fn scope_description(scope: &crate::merge::DiffScope) -> String {
-    match scope {
-        crate::merge::DiffScope::Branch { base } => format!("`{base}...HEAD`"),
-        crate::merge::DiffScope::Staged => "staged changes (`--cached`)".to_string(),
-        crate::merge::DiffScope::WorkingTree => "working tree changes".to_string(),
-        crate::merge::DiffScope::Commit { rev } => format!("commit `{rev}`"),
-    }
+    scope.describe()
 }
 
 fn github_escape_data(s: &str) -> String {
@@ -759,7 +783,8 @@ pub(crate) fn audit_diff_cli_outcome(
     use crate::merge::StructuredDiffAudit;
     match audit {
         StructuredDiffAudit::Report(report) => {
-            let has_warnings = !report.warnings.is_empty() || !report.red_team.findings.is_empty();
+            let total_warnings = report.total_warning_count();
+            let has_warnings = total_warnings > 0;
             let strict_failed = report.passed && strict && has_warnings;
             let overall_passed = report.passed && !strict_failed;
             let exit_code = if overall_passed { 0 } else { 1 };
@@ -787,10 +812,13 @@ pub(crate) fn audit_diff_cli_outcome(
                             .join("\n"),
                         );
                     }
+                    let liveness_lines = report.format_liveness_warnings();
+                    if !liveness_lines.is_empty() {
+                        sections.push(liveness_lines.join("\n"));
+                    }
                     if !report.red_team.findings.is_empty() {
                         sections.push(report.red_team.to_markdown().trim().to_string());
                     }
-                    let total_warnings = report.warnings.len() + report.red_team.findings.len();
                     let header = if strict_failed {
                         format!(
                             "audit-diff: rejected under --strict ({total_warnings} warning(s)) in {scope_label}:"
@@ -881,14 +909,15 @@ pub fn run_audit_diff_cli<I: IntoIterator<Item = String>>(args: I) -> i32 {
         println!("{AUDIT_DIFF_USAGE}\n{AUDIT_DIFF_HELP}");
         return 0;
     }
-    let repo = parsed
+    let repo_arg = parsed
         .repo
         .clone()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let repo = crate::snapshot::git_toplevel(&repo_arg).unwrap_or(repo_arg);
     let scope = resolve_audit_diff_scope(&parsed, &repo);
     let scope_label = scope_description(&scope);
     let (code, report) = audit_diff_cli_outcome(
-        crate::merge::audit_diff_with_scope(&repo, &scope),
+        crate::merge::audit_diff_with_scope_with_liveness(&repo, &scope, parsed.liveness),
         &scope_label,
         parsed.format,
         parsed.strict,
@@ -1710,6 +1739,14 @@ pub async fn run() {
         return;
     }
 
+    if crate::hooks::is_hook_invocation(std::env::args().skip(1)) {
+        let code = run_hook_cli(std::env::args().skip(1));
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
+
     let args = match parse_top_level_args(std::env::args().skip(1)) {
         Ok(TopLevelCommand::Version) => {
             println!("{}", format_version_line());
@@ -2371,11 +2408,13 @@ mod tests {
             d,
             AuditDiffArgs {
                 base: None,
+                head: None,
                 commit: None,
                 repo: None,
                 staged: false,
                 working_tree: false,
                 format: AuditDiffFormat::Markdown,
+                liveness: false,
                 strict: false,
                 help: false,
             }
@@ -2388,6 +2427,7 @@ mod tests {
             "--repo=/tmp/r",
             "--format",
             "github",
+            "--liveness",
             "--strict",
         ]))
         .unwrap();
@@ -2395,11 +2435,13 @@ mod tests {
             p,
             AuditDiffArgs {
                 base: Some("dev".into()),
+                head: None,
                 commit: None,
                 repo: Some(PathBuf::from("/tmp/r")),
                 staged: false,
                 working_tree: false,
                 format: AuditDiffFormat::Github,
+                liveness: true,
                 strict: true,
                 help: false,
             }
@@ -2448,13 +2490,37 @@ mod tests {
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--commit", "HEAD", "--base", "main"])).is_err());
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--commit", "HEAD", "--staged"])).is_err());
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--commit", "HEAD", "--working-tree"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--head"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--head", "--output=/tmp/x"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--head=a..b"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--head", "x", "--staged"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--head", "x", "--working-tree"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--head", "x", "--commit", "HEAD"])).is_err());
+
+        let ranged = parse_audit_diff_args(argv(&["audit-diff", "--base=dev", "--head", "feature"])).unwrap();
+        assert_eq!(
+            resolve_audit_diff_scope(&ranged, master_repo.path()),
+            crate::merge::DiffScope::Range { base: "dev".into(), head: "feature".into() }
+        );
+        let head_only = parse_audit_diff_args(argv(&["audit-diff", "--head=feature"])).unwrap();
+        assert_eq!(
+            resolve_audit_diff_scope(&head_only, master_repo.path()),
+            crate::merge::DiffScope::Range { base: "master".into(), head: "feature".into() },
+            "omitted --base resolves the default branch"
+        );
+        assert_eq!(
+            resolve_audit_diff_scope(&d, master_repo.path()),
+            crate::merge::DiffScope::Branch { base: "master".into() }
+        );
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--format", "xml"])).is_err());
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--format", "github", "--json"])).is_err());
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--format", "sarif", "--json"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--liveness=1"])).is_err());
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--strict=1"])).is_err());
         assert!(AUDIT_DIFF_HELP.contains("Exit status"));
         assert!(AUDIT_DIFF_HELP.contains("untracked non-ignored files"));
         assert!(AUDIT_DIFF_HELP.contains("--commit <rev>"));
+        assert!(AUDIT_DIFF_HELP.contains("--liveness"));
         assert!(AUDIT_DIFF_HELP.contains("sarif"));
     }
 
@@ -2674,6 +2740,162 @@ mod tests {
             unavail_json["runs"][0]["results"][0]["ruleId"],
             "hadron/audit/unavailable"
         );
+    }
+
+    #[test]
+    fn audit_diff_liveness_is_opt_in_and_surfaces_across_all_formats_and_strict() {
+        let repo = crate::worktree::tests::git_repo();
+        let wt = crate::worktree::ensure(repo.path(), &QuarkId::new("opus"), "01CLILIVE").unwrap();
+        std::fs::create_dir_all(wt.path.join("src")).unwrap();
+        std::fs::write(
+            wt.path.join("src/lib.rs"),
+            "pub fn unwired_symbol() {}\npub fn wired_symbol() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            wt.path.join("src/main.rs"),
+            "fn main() { let _ = \"unwired_symbol\"; crate::lib::wired_symbol(); }\n",
+        )
+        .unwrap();
+        crate::worktree::commit_turn(&wt, "opus: add pub symbols").unwrap();
+        let scope = crate::merge::DiffScope::Branch { base: "main".into() };
+
+        // Default-off fast path skips liveness and omits `liveness` from JSON.
+        let (default_code, default_json_raw) = audit_diff_cli_outcome(
+            crate::merge::audit_diff_with_scope_with_liveness(&wt.path, &scope, false),
+            "`main...HEAD`",
+            AuditDiffFormat::Json,
+            false,
+        );
+        assert_eq!(default_code, 0, "{default_json_raw}");
+        let default_json: serde_json::Value = serde_json::from_str(&default_json_raw).unwrap();
+        assert!(default_json["report"].get("liveness").is_none(), "{default_json}");
+
+        // Opt-in `--liveness` warns (exit 0) in Markdown, JSON, GitHub, and SARIF.
+        let (md_code, md_out) = audit_diff_cli_outcome(
+            crate::merge::audit_diff_with_scope_with_liveness(&wt.path, &scope, true),
+            "`main...HEAD`",
+            AuditDiffFormat::Markdown,
+            false,
+        );
+        assert_eq!(md_code, 0, "{md_out}");
+        assert!(md_out.contains("non-blocking warning(s)"), "{md_out}");
+        assert!(md_out.contains("`unwired_symbol`"), "{md_out}");
+        assert!(!md_out.contains("`wired_symbol`"), "{md_out}");
+
+        let (json_code, json_out) = audit_diff_cli_outcome(
+            crate::merge::audit_diff_with_scope_with_liveness(&wt.path, &scope, true),
+            "`main...HEAD`",
+            AuditDiffFormat::Json,
+            false,
+        );
+        assert_eq!(json_code, 0, "{json_out}");
+        let parsed_json: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(parsed_json["passed"], true);
+        assert_eq!(parsed_json["report"]["liveness"]["checked_symbols"], 2);
+        assert_eq!(
+            parsed_json["report"]["liveness"]["unwired"][0]["symbol"],
+            "unwired_symbol"
+        );
+
+        let (gh_code, gh_out) = audit_diff_cli_outcome(
+            crate::merge::audit_diff_with_scope_with_liveness(&wt.path, &scope, true),
+            "`main...HEAD`",
+            AuditDiffFormat::Github,
+            false,
+        );
+        assert_eq!(gh_code, 0, "{gh_out}");
+        assert!(
+            gh_out.contains("::warning file=src/lib.rs,line=1::Rule 1 Liveness (fn unwired_symbol):"),
+            "{gh_out}"
+        );
+
+        let (sarif_code, sarif_out) = audit_diff_cli_outcome(
+            crate::merge::audit_diff_with_scope_with_liveness(&wt.path, &scope, true),
+            "`main...HEAD`",
+            AuditDiffFormat::Sarif,
+            false,
+        );
+        assert_eq!(sarif_code, 0, "{sarif_out}");
+        let sarif_json: serde_json::Value = serde_json::from_str(&sarif_out).unwrap();
+        assert_eq!(
+            sarif_json["runs"][0]["results"][0]["ruleId"],
+            "hadron/liveness/unwired-symbol"
+        );
+        assert_eq!(sarif_json["runs"][0]["results"][0]["level"], "warning");
+
+        // `--strict` converts liveness warnings to exit 1 across CLI execution.
+        let strict_exit = run_audit_diff_cli(argv(&[
+            "audit-diff",
+            "--base",
+            "main",
+            "--repo",
+            wt.path.to_str().unwrap(),
+            "--liveness",
+            "--strict",
+            "--json",
+        ]));
+        assert_eq!(strict_exit, 1);
+    }
+
+    #[test]
+    fn audit_diff_liveness_from_subdirectory_scans_whole_repo_without_false_positives() {
+        let repo = crate::worktree::tests::git_repo();
+        let wt = crate::worktree::ensure(repo.path(), &QuarkId::new("opus"), "01CLISUB").unwrap();
+        let crate_a_src = wt.path.join("crates/a/src");
+        let crate_b_src = wt.path.join("crates/b/src");
+        std::fs::create_dir_all(&crate_a_src).unwrap();
+        std::fs::create_dir_all(&crate_b_src).unwrap();
+        std::fs::write(crate_a_src.join("lib.rs"), "pub fn cross_crate_helper() {}\n").unwrap();
+        std::fs::write(
+            crate_b_src.join("main.rs"),
+            "fn main() { crate_a::cross_crate_helper(); }\n",
+        )
+        .unwrap();
+        crate::worktree::commit_turn(&wt, "opus: add cross-crate helper and caller").unwrap();
+
+        let subdir = wt.path.join("crates/a");
+        // Without `--show-toplevel` resolution, scanning only `subdir` misses the caller in `crates/b`.
+        let scoped_without_toplevel = crate::merge::audit_diff_with_scope_with_liveness(
+            &subdir,
+            &crate::merge::DiffScope::Branch { base: "main".into() },
+            true,
+        );
+        match scoped_without_toplevel {
+            crate::merge::StructuredDiffAudit::Report(report) => {
+                let unwired: Vec<&str> = report
+                    .liveness
+                    .as_ref()
+                    .unwrap()
+                    .unwired
+                    .iter()
+                    .map(|u| u.symbol.as_str())
+                    .collect();
+                assert_eq!(unwired, vec!["cross_crate_helper"]);
+            }
+            other => panic!("expected Report, got {other:?}"),
+        }
+
+        // `snapshot::git_toplevel` maps `subdir` back to the worktree root and returns `None` on non-git dirs.
+        assert_eq!(
+            std::fs::canonicalize(crate::snapshot::git_toplevel(&subdir).unwrap()).unwrap(),
+            std::fs::canonicalize(&wt.path).unwrap()
+        );
+        let non_git = tempfile::tempdir().unwrap();
+        assert_eq!(crate::snapshot::git_toplevel(non_git.path()), None);
+
+        // `run_audit_diff_cli` invoked from `subdir` resolves toplevel, finds `crates/b` caller, and exits 0.
+        let cli_exit = run_audit_diff_cli(argv(&[
+            "audit-diff",
+            "--base",
+            "main",
+            "--repo",
+            subdir.to_str().unwrap(),
+            "--liveness",
+            "--strict",
+            "--json",
+        ]));
+        assert_eq!(cli_exit, 0);
     }
 
     #[test]
@@ -3104,6 +3326,7 @@ mod tests {
         assert!(usage.contains("hadron-gluon --help | -h"), "{usage}");
         assert!(usage.contains("audit-diff"), "{usage}");
         assert!(usage.contains("rules"), "{usage}");
+        assert!(usage.contains("hook"), "{usage}");
         assert!(usage.contains("eval"), "{usage}");
 
         assert_eq!(

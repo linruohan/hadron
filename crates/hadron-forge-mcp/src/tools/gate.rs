@@ -52,6 +52,9 @@ pub struct AuditDiffArgs {
     /// Treat non-blocking warnings as audit failure (`ok: false`) while preserving `warnings` in JSON output (defaults to false).
     #[serde(default)]
     pub strict: Option<bool>,
+    /// Run opt-in Rule 1 liveness analysis (`audit_diff_liveness`) against the workspace root to flag newly added `pub` items with no detected production caller as non-blocking warnings (or failure when `strict: true`, defaults to false).
+    #[serde(default)]
+    pub include_liveness: Option<bool>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -71,6 +74,8 @@ struct AuditDiffReport {
     include_working_tree: bool,
     staged: bool,
     strict: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    liveness: Option<hadron_gatekeeper::LivenessReport>,
     diff_bytes: usize,
     summary: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -79,53 +84,13 @@ struct AuditDiffReport {
     warnings: Vec<AuditDiffWarning>,
 }
 
-const AUDIT_DIFF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
-fn run_git_diff(cwd: &std::path::Path, args: &[&str], label: &str) -> Result<String, String> {
-    let mut cmd = hadron_lattice::wsl::wsl_aware_command(cwd, "git");
-    cmd.args(args);
-    cmd.env("GIT_TERMINAL_PROMPT", "0");
-    let out = hadron_forge::exec::run_bounded(cmd, AUDIT_DIFF_TIMEOUT, label)
-        .map_err(|e| format!("failed to execute `{label}`: {e}"))?;
-    if out.code != Some(0) || out.timed_out {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("{label} failed: {}", stderr.trim()));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-fn git_has_head(cwd: &std::path::Path) -> Result<bool, String> {
-    let mut cmd = hadron_lattice::wsl::wsl_aware_command(cwd, "git");
-    cmd.args(["rev-parse", "--verify", "HEAD"]);
-    cmd.env("GIT_TERMINAL_PROMPT", "0");
-    let out = hadron_forge::exec::run_bounded(cmd, AUDIT_DIFF_TIMEOUT, "git rev-parse --verify HEAD")
-        .map_err(|e| format!("failed to execute `git rev-parse --verify HEAD`: {e}"))?;
-    if out.timed_out {
-        return Err("git rev-parse --verify HEAD timed out".to_string());
-    }
-    if out.code == Some(0) {
-        return Ok(true);
-    }
-    run_git_diff(cwd, &["rev-parse", "--git-dir"], "git rev-parse --git-dir")?;
-    Ok(false)
-}
-
-fn append_diff_segment(buf: &mut String, segment: &str) {
-    if segment.trim().is_empty() {
-        return;
-    }
-    if !buf.is_empty() && !buf.ends_with('\n') {
-        buf.push('\n');
-    }
-    buf.push_str(segment);
-}
-
 fn run_audit_diff(
     root: &hadron_forge::file::Root,
     args: &AuditDiffArgs,
 ) -> Result<AuditDiffReport, String> {
     let staged = args.staged.unwrap_or(false);
     let strict = args.strict.unwrap_or(false);
+    let include_liveness = args.include_liveness.unwrap_or(false);
     let commit_rev = args.commit.as_deref().map(str::trim);
     if let Some(rev) = commit_rev {
         if args.base.is_some() {
@@ -160,16 +125,13 @@ fn run_audit_diff(
     let cwd = hadron_lattice::sys::paths::canonicalize(root.path())
         .map_err(|e| format!("failed to resolve worktree root: {e}"))?;
 
+    use hadron_forge::git::{collect_branch_with_working_tree_diff, collect_scoped_diff, DiffScope};
+    let scoped = |scope: DiffScope| collect_scoped_diff(&cwd, &scope).map_err(|e| e.to_string());
+
     let (base_branch, diff) = if let Some(rev) = commit_rev {
-        let commit_diff = run_git_diff(
-            &cwd,
-            &["show", "--format=", "--patch", "--first-parent", rev, "--"],
-            &format!("git show {rev}"),
-        )?;
-        (rev.to_string(), commit_diff)
+        (rev.to_string(), scoped(DiffScope::Commit { rev: rev.to_string() })?)
     } else if staged {
-        let staged_diff = run_git_diff(&cwd, &["diff", "--cached", "--"], "git diff --cached")?;
-        ("--cached".to_string(), staged_diff)
+        ("--cached".to_string(), scoped(DiffScope::Staged)?)
     } else {
         if let Some(raw_base) = args.base.as_deref() {
             let trimmed = raw_base.trim();
@@ -181,7 +143,7 @@ fn run_audit_diff(
             }
         }
 
-        let has_head = git_has_head(&cwd)?;
+        let has_head = hadron_forge::git::repo_has_head(&cwd).map_err(|e| e.to_string())?;
         let base_branch = match args.base.as_deref() {
             Some(b) => b.trim().to_string(),
             None => hadron_forge::peers::detect_default_branch(&cwd),
@@ -193,41 +155,33 @@ fn run_audit_diff(
             return Err(format!("base {base_branch:?} is not a safe git ref"));
         }
 
-        let mut diff = if has_head {
-            run_git_diff(&cwd, &["diff", &range, "--"], &format!("git diff {range}"))?
-        } else if args.base.is_some() || !include_working_tree {
-            return Err(
-                "repository has an unborn HEAD; omit `base` with `include_working_tree: true` or use `staged: true`"
-                    .to_string(),
-            );
-        } else {
-            String::new()
+        // Branch + working tree stays two audited segments: netting them into one
+        // merge-base diff would hide a committed secret that was later deleted uncommitted.
+        let diff = match (has_head, include_working_tree) {
+            (true, true) => collect_branch_with_working_tree_diff(&cwd, &base_branch)
+                .map_err(|e| e.to_string())?,
+            (true, false) => scoped(DiffScope::Branch { base: base_branch.clone() })?,
+            (false, true) if args.base.is_none() => scoped(DiffScope::WorkingTree)?,
+            (false, _) => {
+                return Err(
+                    "repository has an unborn HEAD; omit `base` with `include_working_tree: true` or use `staged: true`"
+                        .to_string(),
+                );
+            }
         };
-
-        if include_working_tree {
-            let wt_diff = if has_head {
-                run_git_diff(&cwd, &["diff", "HEAD", "--"], "git diff HEAD")?
-            } else {
-                run_git_diff(&cwd, &["diff", "--"], "git diff")?
-            };
-            append_diff_segment(&mut diff, &wt_diff);
-
-            let raw_untracked = run_git_diff(
-                &cwd,
-                &["ls-files", "--others", "--exclude-standard", "-z"],
-                "git ls-files --others --exclude-standard -z",
-            )?;
-            let untracked_diff =
-                hadron_gatekeeper::synthesize_untracked_files_diff(&cwd, &raw_untracked);
-            append_diff_segment(&mut diff, &untracked_diff);
-        }
-
         (base_branch, diff)
     };
 
     let diff_bytes = diff.len();
     match hadron_gatekeeper::audit_diff_report_for_repo(&cwd, &diff, "Audit diff") {
-        Ok(report) => {
+        Ok(mut report) => {
+            if include_liveness {
+                report.liveness = Some(hadron_gatekeeper::liveness::audit_diff_liveness(
+                    &cwd,
+                    &diff,
+                    Some(&hadron_forge::ast_symbols::ast_reference_lines),
+                ));
+            }
             let warnings: Vec<AuditDiffWarning> = report
                 .warnings
                 .iter()
@@ -238,14 +192,14 @@ fn run_audit_diff(
                     snippet: w.snippet.clone(),
                 })
                 .collect();
-            let total_warnings = warnings.len() + report.red_team.findings.len();
+            let liveness_lines = report.format_liveness_warnings();
+            let total_warnings = report.total_warning_count();
             if let Some(findings) = report.rejection("Audit diff") {
-                let summary = if warnings.is_empty() {
+                let summary = if total_warnings == 0 {
                     "Diff audit FAILED: blocking findings detected".to_string()
                 } else {
                     format!(
-                        "Diff audit FAILED: blocking findings detected ({} warning(s))",
-                        warnings.len()
+                        "Diff audit FAILED: blocking findings detected ({total_warnings} warning(s))"
                     )
                 };
                 Ok(AuditDiffReport {
@@ -255,6 +209,7 @@ fn run_audit_diff(
                     include_working_tree,
                     staged,
                     strict,
+                    liveness: report.liveness,
                     diff_bytes,
                     summary,
                     findings: Some(findings),
@@ -274,6 +229,12 @@ fn run_audit_diff(
                         .collect();
                     strict_notes.push(format!("ProjectRule warnings:\n{}", lines.join("\n")));
                 }
+                if !liveness_lines.is_empty() {
+                    strict_notes.push(format!(
+                        "Rule 1 Liveness warnings:\n{}",
+                        liveness_lines.join("\n")
+                    ));
+                }
                 if !report.red_team.findings.is_empty() {
                     strict_notes.push(report.red_team.to_markdown().trim().to_string());
                 }
@@ -284,6 +245,7 @@ fn run_audit_diff(
                     include_working_tree,
                     staged,
                     strict,
+                    liveness: report.liveness,
                     diff_bytes,
                     summary: format!(
                         "Diff audit FAILED under strict mode: {total_warnings} warning(s) present"
@@ -306,6 +268,7 @@ fn run_audit_diff(
                     include_working_tree,
                     staged,
                     strict,
+                    liveness: report.liveness,
                     diff_bytes,
                     summary,
                     findings: None,
@@ -320,6 +283,7 @@ fn run_audit_diff(
             include_working_tree,
             staged,
             strict,
+            liveness: None,
             diff_bytes,
             summary: "Diff audit FAILED: blocking findings detected".to_string(),
             findings: Some(findings),
@@ -444,7 +408,7 @@ impl ForgeMcpServer {
 
     #[tool(
         name = "hadron_forge_audit_diff",
-        description = "Run fast zero-cargo RedTeamAuditor, InvariantLinter, and .hadron/rules.json diff audit over `<base>...HEAD` + working-tree (including untracked non-ignored files), `--staged` (`git diff --cached`), or a single `commit` (`git show`), with optional `strict` warning enforcement"
+        description = "Run fast zero-cargo RedTeamAuditor, InvariantLinter, and .hadron/rules.json diff audit over `<base>...HEAD` + working-tree (including untracked non-ignored files), `--staged` (`git diff --cached`), or a single `commit` (`git show`), with optional `include_liveness` Rule 1 check and `strict` warning enforcement"
     )]
     pub async fn audit_diff(&self, Parameters(args): Parameters<AuditDiffArgs>) -> Json<ToolResponse> {
         let root = self.root.clone();
@@ -1055,6 +1019,131 @@ mod tests {
             }))
             .await;
         assert!(!missing_res.0.ok, "unknown commit must fail closed");
+    }
+
+    #[tokio::test]
+    async fn audit_diff_tool_supports_opt_in_include_liveness_and_strict() {
+        let dir = fixture_repo();
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        std::fs::write(
+            dir.path().join("src/feature.rs"),
+            "pub fn unwired_mcp() {}\npub fn wired_mcp() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/main.rs"),
+            "fn main() { let _ = \"unwired_mcp\"; crate::feature::wired_mcp(); }\n",
+        )
+        .unwrap();
+        run(&["add", "src/feature.rs", "src/main.rs"]);
+
+        let server = ForgeMcpServer::new(dir.path());
+
+        // Default-off omits `liveness`.
+        let default_res = server
+            .audit_diff(Parameters(AuditDiffArgs {
+                staged: Some(true),
+                ..Default::default()
+            }))
+            .await;
+        assert!(default_res.0.ok);
+        let default_json: serde_json::Value =
+            serde_json::from_str(default_res.0.blocks.as_deref().unwrap()).unwrap();
+        assert!(default_json.get("liveness").is_none(), "{default_json}");
+
+        // Opt-in `include_liveness: true` warns cleanly without blocking.
+        let liv_res = server
+            .audit_diff(Parameters(AuditDiffArgs {
+                staged: Some(true),
+                include_liveness: Some(true),
+                ..Default::default()
+            }))
+            .await;
+        assert!(liv_res.0.ok, "liveness warning should pass non-strict: {:?}", liv_res.0);
+        let liv_json: serde_json::Value =
+            serde_json::from_str(liv_res.0.blocks.as_deref().unwrap()).unwrap();
+        assert_eq!(liv_json["liveness"]["checked_symbols"], 2);
+        assert_eq!(liv_json["liveness"]["unwired"][0]["symbol"], "unwired_mcp");
+        assert!(
+            liv_json["summary"].as_str().unwrap_or("").contains("1 warning(s)"),
+            "{liv_json}"
+        );
+
+        // `include_liveness: true` + `strict: true` rejects with `ok: false`.
+        let strict_res = server
+            .audit_diff(Parameters(AuditDiffArgs {
+                staged: Some(true),
+                include_liveness: Some(true),
+                strict: Some(true),
+                ..Default::default()
+            }))
+            .await;
+        assert!(!strict_res.0.ok, "strict mode must reject unwired liveness warning");
+        let strict_json: serde_json::Value =
+            serde_json::from_str(strict_res.0.blocks.as_deref().unwrap()).unwrap();
+        assert!(
+            strict_json["findings"]
+                .as_str()
+                .unwrap_or("")
+                .contains("unwired_mcp"),
+            "{strict_json}"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_diff_tool_branch_scope_uses_forge_ssot_and_keeps_committed_violations() {
+        let dir = fixture_repo();
+        let git = |args: &[&str]| {
+            let status = Command::new("git").args(args).current_dir(dir.path()).status().unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["checkout", "-q", "-b", "feature"]);
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn bad(m: &std::sync::Mutex<i32>) -> i32 { *m.lock().unwrap() }\n",
+        )
+        .unwrap();
+        git(&["commit", "-q", "-am", "commit a violation"]);
+        // Deleting it uncommitted does not remove it from the pushed history.
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn add(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
+
+        let server = ForgeMcpServer::new(dir.path());
+        let res = server
+            .audit_diff(Parameters(AuditDiffArgs {
+                base: Some("main".to_string()),
+                include_working_tree: Some(true),
+                ..Default::default()
+            }))
+            .await;
+        assert!(!res.0.ok, "committed violation must still block: {:?}", res.0);
+        let json: serde_json::Value = serde_json::from_str(res.0.blocks.as_deref().unwrap()).unwrap();
+        let expected = hadron_forge::git::collect_branch_with_working_tree_diff(dir.path(), "main").unwrap();
+        assert_eq!(json["diff_bytes"], expected.len(), "MCP diff must come from the forge SSOT");
+
+        let committed_only = server
+            .audit_diff(Parameters(AuditDiffArgs {
+                base: Some("main".to_string()),
+                include_working_tree: Some(false),
+                ..Default::default()
+            }))
+            .await;
+        assert!(!committed_only.0.ok, "{:?}", committed_only.0);
+        let json: serde_json::Value =
+            serde_json::from_str(committed_only.0.blocks.as_deref().unwrap()).unwrap();
+        let branch = hadron_forge::git::collect_scoped_diff(
+            dir.path(),
+            &hadron_forge::git::DiffScope::Branch { base: "main".into() },
+        )
+        .unwrap();
+        assert_eq!(json["diff_bytes"], branch.len());
     }
 }
 
