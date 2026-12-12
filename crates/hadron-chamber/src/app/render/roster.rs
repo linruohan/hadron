@@ -34,7 +34,7 @@ impl super::Chamber {
                 .then_with(|| a.1.id.to_lowercase().cmp(&b.1.id.to_lowercase()))
         });
 
-        let mut rows = v_flex().w_full().gap_2();
+        let mut rows = v_flex().w_full().min_w_0().gap_2();
         for (orig_ix, r, _) in &sorted_quarks {
             let is_selected = self.selected_quark_ix == Some(*orig_ix);
             let activity = self.last_live_activities.get(&r.id).and_then(|a| a.clone());
@@ -56,45 +56,20 @@ impl super::Chamber {
         }
 
         // Roster filter capsule tabs
-        let tabs = h_flex()
-            .id("roster-capsule-tabs")
-            .items_center()
-            .gap_1()
-            .p_1()
-            .rounded_full()
-            .bg(theme::tab_bar_bg())
-            .border_1()
-            .border_color(theme::glass_highlight())
-            .children(RosterTab::ALL.map(|t| {
-                let is_selected = t == selected_tab;
-                let ix = t.index();
-                let count = match t {
-                    RosterTab::Active => active_count,
-                    RosterTab::All => total_count,
-                };
-                let count_label = format!("{} ({count})", t.label());
-                div()
-                    .id(("roster-tab-pill", ix))
-                    .flex_shrink_0()
-                    .px_2p5()
-                    .py_1()
-                    .rounded_full()
-                    .cursor_pointer()
-                    .when(is_selected, |s| {
-                        s.bg(theme::glass_highlight())
-                            .text_color(theme::accent())
-                            .font_weight(gpui::FontWeight::BOLD)
-                    })
-                    .when(!is_selected, |s| {
-                        s.text_color(theme::text_muted())
-                            .hover(|h| h.text_color(theme::text()))
-                    })
-                    .text_xs()
-                    .child(count_label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_roster_tab(t, cx);
-                    }))
-            }));
+        let tabs = widgets::capsule_tab_bar("roster-capsule-tabs").children(RosterTab::ALL.map(|t| {
+            let is_selected = t == selected_tab;
+            let ix = t.index();
+            let count = match t {
+                RosterTab::Active => active_count,
+                RosterTab::All => total_count,
+            };
+            let count_label = format!("{} ({count})", t.label());
+            widgets::capsule_tab_pill(("roster-tab-pill", ix), is_selected)
+                .child(count_label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_roster_tab(t, cx);
+                }))
+        }));
 
         let close_btn = div()
             .id("roster-toggle")
@@ -109,12 +84,20 @@ impl super::Chamber {
 
         let mut right_items = h_flex().items_center().gap_1p5();
         if self.nucleus_over_budget {
+            let warn_color = theme::quark_state(QuarkState::Waiting);
             right_items = right_items.child(
-                div()
+                h_flex()
                     .id("nucleus-over-budget-warning")
+                    .items_center()
+                    .gap_1()
                     .text_xs()
-                    .text_color(theme::quark_state(QuarkState::Waiting))
-                    .child("⚠ over budget")
+                    .text_color(warn_color)
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .xsmall()
+                            .text_color(warn_color),
+                    )
+                    .child("over budget")
                     .tooltip(|window, cx| {
                         Tooltip::new(
                             ".hadron/nucleus/index.md exceeds 32 KiB and is truncated in prompts",
@@ -130,8 +113,8 @@ impl super::Chamber {
             .w_full()
             .justify_between()
             .items_center()
-            .px_1()
-            .py_0p5()
+            .px_3()
+            .py_2()
             .text_sm()
             .text_color(theme::text_muted())
             .child(tabs)
@@ -141,25 +124,32 @@ impl super::Chamber {
             .w_full()
             .h_full()
             .min_h_0()
-            .p_2()
-            .gap_2()
             .rounded(INNER_RADIUS)
+            .overflow_hidden()
             .bg(theme::glass_surface())
             .border_1()
             .border_color(theme::glass_highlight())
             .child(header)
             .child(
-                div()
-                    .id("roster-scroll")
+                v_flex()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .child(rows),
-            )
-            .child(self.render_security_posture_pill(cx))
-            .child(self.processes_button(cx, false))
-            .child(self.settings_button(cx, false))
-            .child(self.startup_readiness_indicator(false));
+                    .px_2()
+                    .pb_2()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("roster-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(rows),
+                    )
+                    .child(self.render_security_posture_pill(cx))
+                    .child(self.processes_button(cx, false))
+                    .child(self.settings_button(cx, false))
+                    .child(self.startup_readiness_indicator(false)),
+            );
 
         v_flex().w_full().h_full().min_h_0().p_2().child(card)
     }
@@ -193,66 +183,46 @@ impl super::Chamber {
             .on_click(cx.listener(move |this, _, _, cx| this.cycle_quark_mode(&qid, cx)))
             .child(mode_tag(r.mode, !r.mode_is_override));
 
-        // Header line: Halo + Avatar + Quark Name + Transport Badge + Model Tag
+        // Row 1 (Identity): Avatar + Halo Dot + Quark Name + Orchestrator Badge
         let header_row = h_flex()
-            .items_center()
-            .justify_between()
             .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_2()
             .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
+                div()
+                    .relative()
+                    .flex_shrink_0()
                     .child(
-                        div()
-                            .relative()
-                            .child(
-                                identity_avatar_with_state(&identity, 24.0, Some(effective_state), r.enabled),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .bottom_0()
-                                    .right_0()
-                                    .child(halo_dot_el),
-                            ),
+                        identity_avatar_with_state(&identity, 24.0, Some(effective_state), r.enabled),
                     )
                     .child(
                         div()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_sm()
-                            .text_color(if r.enabled { identity.color } else { theme::text_muted().into() })
-                            .truncate()
-                            .child(identity.name.clone()),
-                    )
-                    .when(
-                        r.adopted && r.flavor == Some(hadron_lattice::Flavor::Orchestrator),
-                        |this| {
-                            this.child(widgets::orchestrator_badge(format!("orch-badge-{}", r.id)))
-                        },
-                    )
-                    .child(
+                            .absolute()
+                            .bottom_0()
+                            .right_0()
+                            .child(halo_dot_el),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_sm()
+                    .text_color(if r.enabled { identity.color } else { theme::text_muted().into() })
+                    .truncate()
+                    .child(identity.name.clone()),
+            )
+            .when(
+                r.adopted && r.flavor == Some(hadron_lattice::Flavor::Orchestrator),
+                |this| {
+                    this.child(
                         div()
-                            .text_xs()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_md()
-                            .bg(theme::bg_surface())
-                            .text_color(theme::text_muted())
-                            .child(r.transport.code()),
+                            .flex_shrink_0()
+                            .child(widgets::orchestrator_badge(format!("orch-badge-{}", r.id))),
                     )
-                    .when(!r.model_label().is_empty(), |this| {
-                        this.child(
-                            div()
-                                .text_xs()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(theme::bg_surface())
-                                .text_color(theme::text_secondary())
-                                .truncate()
-                                .child(r.model_label().to_string()),
-                        )
-                    }),
+                },
             );
 
         // Telemetry line: excited_time (time_per_task)  (larger gap)  context/context_window (%)
@@ -296,74 +266,58 @@ impl super::Chamber {
             .get(&r.id)
             .filter(|entry| entry.until > now);
 
-        let header_row = header_row.child(
-            h_flex()
-                .items_center()
-                .gap_1()
-                .when_some(active_cooldown, |this, cooldown| {
-                    let remaining = crate::text::format_cooldown_remaining(cooldown.until, now);
-                    let badge_label = format!("BENCHED {remaining}");
-                    let tip = if cooldown.reason.trim().is_empty() {
-                        format!(
-                            "Benched until {} ({remaining} left). Run `/unbench @{}` to clear.",
-                            cooldown.until.format("%Y-%m-%d %H:%M UTC"),
-                            r.id
-                        )
-                    } else {
-                        format!(
-                            "Benched ({remaining} left): {} — resets {}. Run `/unbench @{}` to clear.",
-                            cooldown.reason.trim(),
-                            cooldown.until.format("%Y-%m-%d %H:%M UTC"),
-                            r.id
-                        )
-                    };
-                    this.child(
-                        div()
-                            .id(SharedString::from(format!("benched-badge-{}", r.id)))
-                            .text_xs()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(theme::warning().opacity(0.15))
-                            .border_1()
-                            .border_color(theme::warning().opacity(0.45))
-                            .text_color(theme::warning())
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(badge_label)
-                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
-                    )
-                })
-                .when(is_gating, |this| {
-                    this.child(
-                        div()
-                            .text_xs()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(theme::halo_active().opacity(0.15))
-                            .border_1()
-                            .border_color(theme::halo_active().opacity(0.4))
-                            .text_color(theme::halo_active())
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("gating"),
-                    )
-                })
-                .when(!is_gating && has_unmerged_branch, |this| {
-                    this.child(
-                        div()
-                            .text_xs()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(theme::warning().opacity(0.15))
-                            .border_1()
-                            .border_color(theme::warning().opacity(0.4))
-                            .text_color(theme::warning())
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("+branch"),
-                    )
-                }),
-        );
+        let model_label = r.model_label();
+        let branch_badge = RosterBranchBadge::resolve(is_gating, has_unmerged_branch);
+
+        // Row 2 (Metadata & Status): Transport + Model + Benched + Gating/+Branch, wrapping cleanly.
+        let badges_row = h_flex()
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_md()
+                    .bg(theme::bg_surface())
+                    .text_color(theme::text_muted())
+                    .whitespace_nowrap()
+                    .child(r.transport.code()),
+            )
+            .when(!model_label.is_empty(), |this| {
+                this.child(
+                    div()
+                        .min_w_0()
+                        .max_w(px(MODEL_BADGE_MAX_W))
+                        .text_xs()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(theme::bg_surface())
+                        .text_color(theme::text_secondary())
+                        .truncate()
+                        .child(model_label),
+                )
+            })
+            .when_some(active_cooldown, |this, cooldown| {
+                let (badge_label, tip) = benched_badge_copy(cooldown, &r.id, now);
+                this.child(
+                    roster_status_pill(badge_label, theme::warning().into(), 0.45)
+                        .id(SharedString::from(format!("benched-badge-{}", r.id)))
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
+                )
+            })
+            .when_some(branch_badge, |this, badge| {
+                let color: gpui::Hsla = match badge {
+                    RosterBranchBadge::Gating => theme::halo_active().into(),
+                    RosterBranchBadge::UnmergedBranch => theme::warning().into(),
+                };
+                this.child(roster_status_pill(badge.label(), color, 0.4))
+            });
 
         let live_activity_row = if let Some(act) = &activity {
             let raw = act.detail.trim();
@@ -389,7 +343,7 @@ impl super::Chamber {
                     .px_1p5()
                     .py_0p5()
                     .rounded_sm()
-                    .bg(theme::glass_card())
+                    .bg(theme::bg_base())
                     .border_1()
                     .border_color(badge_color.opacity(0.28))
                     .child(
@@ -426,7 +380,7 @@ impl super::Chamber {
                     .px_1p5()
                     .py_0p5()
                     .rounded_sm()
-                    .bg(theme::glass_card())
+                    .bg(theme::bg_base())
                     .border_1()
                     .border_color(badge_color.opacity(0.28))
                     .child(
@@ -467,7 +421,7 @@ impl super::Chamber {
                     .px_1p5()
                     .py_0p5()
                     .rounded_sm()
-                    .bg(theme::glass_card())
+                    .bg(theme::bg_base())
                     .border_1()
                     .border_color(badge_color.opacity(0.28))
                     .child(
@@ -512,20 +466,24 @@ impl super::Chamber {
             .items_center()
             .justify_between()
             .w_full()
+            .min_w_0()
+            .gap_2()
             .text_xs()
             .text_color(theme::text_muted())
             .child(
                 div()
-                    .truncate()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .child(time_part),
             )
             .child(
                 h_flex()
+                    .min_w_0()
                     .items_center()
-                    .gap_2()
-                    .child(div().truncate().child(context_str))
+                    .gap_1p5()
+                    .child(div().min_w_0().truncate().child(context_str))
                     .when(matches!(r.effort.as_deref(), Some(e) if !e.is_empty()), |this| {
-                        this.child(effort_tag(&r.effort))
+                        this.child(div().flex_shrink_0().child(effort_tag(&r.effort)))
                     })
                     .child(mode_el),
             );
@@ -533,13 +491,15 @@ impl super::Chamber {
         div()
             .id(SharedString::from(format!("roster-row-{}", r.id)))
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .p_2p5()
             .gap_1p5()
             .rounded_lg()
             .bg(if is_selected {
-                theme::bg_surface_raised()
+                identity.color.opacity(0.12)
             } else {
-                theme::term_bg()
+                theme::glass_card()
             })
             .border_1()
             .cursor_pointer()
@@ -548,17 +508,21 @@ impl super::Chamber {
                 cx.notify();
             }))
             .hover(|s| {
-                s.bg(theme::bg_surface_raised())
-                    .border_color(if is_selected {
-                        identity.color.opacity(0.6)
-                    } else {
-                        theme::glass_highlight()
-                    })
+                s.bg(if is_selected {
+                    identity.color.opacity(0.16)
+                } else {
+                    theme::surface_hover().into()
+                })
+                .border_color(if is_selected {
+                    identity.color.opacity(0.6)
+                } else {
+                    theme::glass_highlight()
+                })
             })
             .border_color(if is_selected {
                 identity.color.opacity(0.45)
             } else {
-                theme::glass_highlight()
+                theme::hairline_border()
             })
             .context_menu({
                 let qid_str = r.id.clone();
@@ -657,8 +621,10 @@ impl super::Chamber {
             .child(
                 v_flex()
                     .w_full()
+                    .min_w_0()
                     .gap_1p5()
                     .child(header_row)
+                    .child(badges_row)
                     .when_some(live_activity_row, |this, row| this.child(row))
                     .child(telemetry_row)
                     .when_some(ctx_opt, |this, ctx| {
@@ -757,6 +723,78 @@ impl super::Chamber {
             .when(!icon_only, |this| this.child("Processes"))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_process_manager(cx)))
     }
+}
+
+const MODEL_BADGE_MAX_W: f32 = 160.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RosterBranchBadge {
+    Gating,
+    UnmergedBranch,
+}
+
+impl RosterBranchBadge {
+    /// Resolves the branch status pill for a roster card (`gating` supersedes `+branch`).
+    fn resolve(is_gating: bool, has_unmerged_branch: bool) -> Option<Self> {
+        if is_gating {
+            Some(Self::Gating)
+        } else if has_unmerged_branch {
+            Some(Self::UnmergedBranch)
+        } else {
+            None
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Gating => "gating",
+            Self::UnmergedBranch => "+branch",
+        }
+    }
+}
+
+/// Formats the roster card `BENCHED <remaining>` badge label and hover tooltip.
+fn benched_badge_copy(
+    cooldown: &hadron_lattice::quota::CooldownEntry,
+    quark_id: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> (String, String) {
+    let remaining = crate::text::format_cooldown_remaining(cooldown.until, now);
+    let label = format!("BENCHED {remaining}");
+    let tip = if cooldown.reason.trim().is_empty() {
+        format!(
+            "Benched until {} ({remaining} left). Run `/unbench @{quark_id}` to clear.",
+            cooldown.until.format("%Y-%m-%d %H:%M UTC"),
+        )
+    } else {
+        format!(
+            "Benched ({remaining} left): {} — resets {}. Run `/unbench @{quark_id}` to clear.",
+            cooldown.reason.trim(),
+            cooldown.until.format("%Y-%m-%d %H:%M UTC"),
+        )
+    };
+    (label, tip)
+}
+
+/// Renders a compact non-shrinking status pill for Row 2 of a roster quark card.
+fn roster_status_pill(
+    label: impl Into<SharedString>,
+    color: gpui::Hsla,
+    border_alpha: f32,
+) -> gpui::Div {
+    div()
+        .flex_shrink_0()
+        .text_xs()
+        .px_1p5()
+        .py_0p5()
+        .rounded_sm()
+        .bg(color.opacity(0.15))
+        .border_1()
+        .border_color(color.opacity(border_alpha))
+        .text_color(color)
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+        .child(label.into())
 }
 
 #[cfg(test)]
@@ -963,6 +1001,59 @@ mod tests {
         assert_eq!(sorted[1].1.id, "a_worker");
         assert_eq!(sorted[2].2, "Charlie");
         assert_eq!(sorted[2].1.id, "charlie");
+    }
+
+    #[test]
+    fn roster_branch_badge_resolves_gating_over_unmerged_branch() {
+        assert_eq!(RosterBranchBadge::resolve(false, false), None);
+        assert_eq!(
+            RosterBranchBadge::resolve(false, true),
+            Some(RosterBranchBadge::UnmergedBranch)
+        );
+        assert_eq!(RosterBranchBadge::resolve(false, true).map(|b| b.label()), Some("+branch"));
+        assert_eq!(
+            RosterBranchBadge::resolve(true, true),
+            Some(RosterBranchBadge::Gating)
+        );
+        assert_eq!(RosterBranchBadge::resolve(true, false).map(|b| b.label()), Some("gating"));
+    }
+
+    #[test]
+    fn benched_badge_copy_formats_with_and_without_reason() {
+        use chrono::TimeZone;
+        let now = chrono::Utc.with_ymd_and_hms(2026, 12, 11, 17, 0, 0).unwrap();
+        let until = chrono::Utc.with_ymd_and_hms(2026, 12, 11, 18, 30, 0).unwrap();
+
+        let no_reason = hadron_lattice::quota::CooldownEntry {
+            until,
+            reason: "   ".to_string(),
+        };
+        let (lbl1, tip1) = benched_badge_copy(&no_reason, "opus", now);
+        assert!(lbl1.starts_with("BENCHED "));
+        assert!(tip1.contains("Benched until 2026-12-11 18:30 UTC"));
+        assert!(tip1.contains("`/unbench @opus`"));
+
+        let with_reason = hadron_lattice::quota::CooldownEntry {
+            until,
+            reason: "quota window".to_string(),
+        };
+        let (lbl2, tip2) = benched_badge_copy(&with_reason, "opus", now);
+        assert_eq!(lbl1, lbl2);
+        assert!(tip2.contains("quota window"));
+        assert!(tip2.contains("resets 2026-12-11 18:30 UTC"));
+    }
+
+    #[test]
+    fn roster_module_uses_vector_icons_without_raw_warning_or_refresh_glyphs() {
+        let src = include_str!("roster.rs");
+        assert!(
+            !src.contains('\u{26A0}'),
+            "roster.rs must use vector IconName::TriangleAlert instead of raw warning glyph"
+        );
+        assert!(
+            !src.contains('\u{21BB}'),
+            "roster.rs must use vector IconName::Redo instead of raw refresh glyph"
+        );
     }
 }
 

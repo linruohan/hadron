@@ -879,6 +879,23 @@ pub(super) fn parse_eval_args(args: &str) -> Result<EvalCommandArgs, String> {
     }
 }
 
+fn format_eval_latency_summary(lat: &hadron_gluon::eval::LatencySummary) -> String {
+    match (lat.p50_secs, lat.p90_secs, lat.max_secs) {
+        (Some(p50), Some(p90), Some(max))
+            if lat.samples > 0
+                && p50.is_finite()
+                && p90.is_finite()
+                && max.is_finite()
+                && p50 >= 0.0
+                && p90 >= 0.0
+                && max >= 0.0 =>
+        {
+            format!("{p50:.1}s/{p90:.1}s/{max:.1}s ({})", lat.samples)
+        }
+        _ => format!("n/a ({})", lat.samples),
+    }
+}
+
 /// Format a concise, non-waking `Actor::Gluon` trajectory summary for `/eval`.
 /// Never begins with `@` and keeps mention-like tokens inside backticks so posting it
 /// to the field wakes no quarks.
@@ -896,6 +913,11 @@ pub(super) fn format_eval_command_summary_with_scope(
         .cache_hit_ratio
         .map(|r| format!("{:.1}%", r * 100.0))
         .unwrap_or_else(|| "n/a".to_string());
+    let audit_suffix = if report.gate.audit_blocks > 0 {
+        format!(" · {} audit block(s)", report.gate.audit_blocks)
+    } else {
+        String::new()
+    };
     let scope_label = match recent_archives {
         Some(n) => format!(" (active + up to {n} recent archive(s))"),
         None => String::new(),
@@ -913,11 +935,17 @@ pub(super) fn format_eval_command_summary_with_scope(
             report.legacy_misfires_prevented
         ),
         format!(
-            "- **Merge Gate & Cache**: {}/{} passed ({}) · cache hit ratio {}",
+            "- **Merge Gate & Cache**: {}/{} passed ({}){} · cache hit ratio {}",
             report.gate.passed,
             report.gate.passed + report.gate.blocked,
             gate_rate,
+            audit_suffix,
             cache_ratio
+        ),
+        format!(
+            "- **Latency**: turn {} · gate {}",
+            format_eval_latency_summary(&report.turn_latency),
+            format_eval_latency_summary(&report.gate_latency),
         ),
         format!(
             "- **Reliability**: {} turn error(s) · {} stream retr(ies) · {} quota skip(s) · {} worktree error(s) · {} Rule 1 / {} evidence advisor(ies)",
@@ -1176,11 +1204,10 @@ impl Chamber {
                     self.resync_lists_to_projection();
                     cx.notify();
                     self.field_write_queue.enqueue(cx, move || {
-                        if let Err(e) = io::replace_events(&field_path, &post_events_bg) {
-                            eprintln!("chamber: failed to soft-clear session: {e}");
-                        } else {
-                            crate::rpc_client::notify_daemon_wake(&field_path);
-                        }
+                        io::replace_events(&field_path, &post_events_bg)
+                            .map_err(|e| format!("Failed to soft-clear session: {e}"))?;
+                        crate::rpc_client::notify_daemon_wake(&field_path);
+                        Ok(())
                     });
                     return true;
                 }
@@ -1234,6 +1261,7 @@ impl Chamber {
                         },
                     );
                     let _ = done_tx.send(ok);
+                    Ok(())
                 });
 
                 let sessions_dir = self.sessions_dir();
@@ -2041,6 +2069,7 @@ impl Chamber {
                         crate::rpc_client::notify_daemon_wake(&enqueue_field_path);
                     }
                     let _ = done_tx.send(result);
+                    Ok(())
                 });
 
                 cx.spawn(async move |this, cx| {
@@ -5201,11 +5230,10 @@ impl Chamber {
         let path = self.path.clone();
         let ev_bg = ev.clone();
         self.field_write_queue.enqueue(cx, move || {
-            if let Err(e) = io::append_event(&path, &ev_bg) {
-                eprintln!("chamber: failed to append event: {e}");
-            } else {
-                crate::rpc_client::notify_daemon_wake(&path);
-            }
+            io::append_event(&path, &ev_bg)
+                .map_err(|e| format!("Failed to persist chat event: {e}"))?;
+            crate::rpc_client::notify_daemon_wake(&path);
+            Ok(())
         });
         let mut next = self.events.clone();
         next.push(ev);
@@ -5222,11 +5250,10 @@ impl Chamber {
         let path = self.path.clone();
         let evs_bg = evs.clone();
         self.field_write_queue.enqueue(cx, move || {
-            if let Err(e) = io::append_events(&path, &evs_bg) {
-                eprintln!("chamber: failed to append events: {e}");
-            } else {
-                crate::rpc_client::notify_daemon_wake(&path);
-            }
+            io::append_events(&path, &evs_bg)
+                .map_err(|e| format!("Failed to persist chat events: {e}"))?;
+            crate::rpc_client::notify_daemon_wake(&path);
+            Ok(())
         });
         let mut next = self.events.clone();
         next.extend(evs);
@@ -6546,6 +6573,8 @@ mod tests {
                 liveness_advisories: 3,
                 evidence_claim_advisories: 5,
             },
+            turn_latency: Default::default(),
+            gate_latency: Default::default(),
         };
 
         let without_dream = format_eval_command_summary_with_scope(&report, None, None);
@@ -6566,6 +6595,7 @@ mod tests {
             dead_index_links: vec!["missing-note".into()],
             duplicate_index_slugs: vec![],
             cold_notes: vec![],
+            oversized_feature_rows: vec![],
             timestamp: 1_700_000_000,
         };
         let with_dream = format_eval_command_summary_with_scope(&report, Some(&dream), None);
@@ -6575,6 +6605,27 @@ mod tests {
         let scoped = format_eval_command_summary_with_scope(&report, None, Some(5));
         assert!(!scoped.trim_start().starts_with('@'));
         assert!(scoped.starts_with("Trajectory Evaluation (active + up to 5 recent archive(s)): 9 turn(s)"));
+        assert!(scoped.contains("- **Latency**: turn n/a (0) · gate n/a (0)"));
+        assert!(!scoped.contains("audit block(s)"));
+
+        let mut timed_report = report.clone();
+        timed_report.gate.audit_blocks = 2;
+        timed_report.turn_latency = hadron_gluon::eval::LatencySummary {
+            samples: 4,
+            p50_secs: Some(3.4),
+            p90_secs: Some(8.2),
+            max_secs: Some(12.1),
+        };
+        timed_report.gate_latency = hadron_gluon::eval::LatencySummary {
+            samples: 3,
+            p50_secs: Some(1.5),
+            p90_secs: Some(4.0),
+            max_secs: Some(6.25),
+        };
+        let timed_summary = format_eval_command_summary_with_scope(&timed_report, None, None);
+        assert!(!timed_summary.trim_start().starts_with('@'));
+        assert!(timed_summary.contains("3/4 passed (75.0%) · 2 audit block(s) · cache hit ratio 75.0%"));
+        assert!(timed_summary.contains("- **Latency**: turn 3.4s/8.2s/12.1s (4) · gate 1.5s/4.0s/6.2s (3)"));
     }
 
     #[test]

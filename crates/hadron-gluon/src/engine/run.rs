@@ -61,7 +61,7 @@ async fn until_silent_with_error_grace(
             .max(std::time::Duration::from_millis(10));
         tokio::time::sleep(tick).await;
         if let Some(activity) = hadron_lattice::live::read(live_dir, quark, chrono::Utc::now()) {
-            let is_error_detail = activity.detail == "error message" || activity.detail == "error";
+            let is_error_detail = activity.is_error_state();
             if is_error_detail {
                 in_error_detail = true;
                 // Start/refresh the error grace window from when each error step arrived
@@ -552,8 +552,6 @@ impl super::Engine {
         // forever-Excited in the field.
         let mut first_err: Option<anyhow::Error> = None;
         let mut backstop = false;
-
-        self.sync_dag_scheduler_from_plans().await;
 
         loop {
             let mut spawned_any = false;
@@ -1557,31 +1555,6 @@ impl super::Engine {
                     let turn_id = target.clone();
                     let turn_tree = tree.clone();
                     let assignment = driver.as_ref().map(|d| d.assignment);
-                    if let Some(asgn) = assignment {
-                        let task_id = asgn.to_string();
-                        let title = driver.as_ref().map(|d| d.task.as_str()).unwrap_or("Task");
-                        let branch = tree.as_ref().map(|t| t.wt.branch.as_str()).unwrap_or("");
-                        let mut sched = self.dag_scheduler.lock().await;
-                        let matched_id = sched
-                            .tasks
-                            .iter()
-                            .find_map(|(id, t)| {
-                                if (title.to_lowercase().contains(&id.to_lowercase())
-                                    || id.to_lowercase().contains(&title.to_lowercase()))
-                                    && matches!(t.state, BarrierState::Unblocked | BarrierState::Pending)
-                                {
-                                    Some(id.clone())
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or(task_id);
-
-                        if !sched.tasks.contains_key(&matched_id) {
-                            let _ = sched.add_task(&matched_id, title, &[]);
-                        }
-                        let _ = sched.dispatch_task(&matched_id, target.clone(), branch);
-                    }
                     let deadline = self.turn_deadline;
                     let max_wall_clock = self.max_turn_wall_clock;
                     let live_dir = hadron_lattice::live::live_dir(&self.field_path);
@@ -1736,22 +1709,6 @@ impl super::Engine {
                             Ok(Some((t, edit_info, runner, heartbeat))) => {
                                 let key = (target.clone(), lane);
                                 in_gate.insert(key.clone());
-                                {
-                                    let mut sched = self.dag_scheduler.lock().await;
-                                    if let Some(asgn) = assignment {
-                                        let _ = sched.hold_at_gate_barrier(&asgn.to_string());
-                                    }
-                                    for task in sched.tasks.values_mut() {
-                                        if let BarrierState::Running { branch, .. } = &task.state {
-                                            if branch == &t.wt.branch {
-                                                task.state = BarrierState::GateHolding {
-                                                    assigned_quark: target.clone(),
-                                                    branch: t.wt.branch.clone(),
-                                                };
-                                            }
-                                        }
-                                    }
-                                }
                                 let shadow_gate = Arc::clone(&self.shadow_gate);
                                 let gate_semaphore = Arc::clone(&self.gate_semaphore);
                                 let fast_path_docs_only = self.fast_path_docs_only;
@@ -1995,7 +1952,7 @@ impl super::Engine {
                             Ok(super::merge::PreGateOutcome::Ready { passed: false, tail, .. }) => {
                                 Some(format!("merge gate FAILED: {tail}"))
                             }
-                            Ok(super::merge::PreGateOutcome::Conflicted(err)) => {
+                            Ok(super::merge::PreGateOutcome::Conflicted { err, .. }) => {
                                 Some(format!("merge gate conflicted: {err}"))
                             }
                             Ok(super::merge::PreGateOutcome::AuditRejected { reason, .. }) => {
@@ -2006,51 +1963,6 @@ impl super::Engine {
                         };
                         match pre_res {
                             Ok(pre_outcome) => {
-                                {
-                                    let mut sched = self.dag_scheduler.lock().await;
-                                    match &pre_outcome {
-                                        super::merge::PreGateOutcome::Ready { passed: true, tail, .. } => {
-                                            if let Some(asgn) = assignment {
-                                                let _ = sched.pass_gate_barrier(&asgn.to_string(), tail);
-                                            }
-                                            let holding_ids: Vec<String> = sched
-                                                .tasks
-                                                .iter()
-                                                .filter_map(|(id, task)| {
-                                                    if matches!(&task.state, BarrierState::GateHolding { branch, .. } if branch == &t.wt.branch) {
-                                                        Some(id.clone())
-                                                    } else {
-                                                        None
-                                                    }
-                                                })
-                                                .collect();
-                                            for id in holding_ids {
-                                                let _ = sched.pass_gate_barrier(&id, tail);
-                                            }
-                                        }
-                                        super::merge::PreGateOutcome::Emptied => {
-                                            if let Some(asgn) = assignment {
-                                                let _ = sched.pass_gate_barrier(&asgn.to_string(), "emptied");
-                                            }
-                                        }
-                                        super::merge::PreGateOutcome::Conflicted(err) => {
-                                            if let Some(asgn) = assignment {
-                                                let _ = sched.fail_gate_barrier(&asgn.to_string(), err);
-                                            }
-                                        }
-                                        super::merge::PreGateOutcome::AuditRejected { reason, .. } => {
-                                            if let Some(asgn) = assignment {
-                                                let _ = sched.fail_gate_barrier(&asgn.to_string(), reason);
-                                            }
-                                        }
-                                        super::merge::PreGateOutcome::Ready { passed: false, .. } => {
-                                            if let Some(asgn) = assignment {
-                                                let _ = sched.fail_gate_barrier(&asgn.to_string(), "pre-gate tests failed");
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
                                 if let Err(err) = self
                                     .finish_turn_with_gate(
                                         &target,
@@ -2070,12 +1982,6 @@ impl super::Engine {
                             }
                             Err(err) => {
                                 drop(heartbeat);
-                                {
-                                    let mut sched = self.dag_scheduler.lock().await;
-                                    if let Some(asgn) = assignment {
-                                        let _ = sched.fail_gate_barrier(&asgn.to_string(), &err.to_string());
-                                    }
-                                }
                                 if first_err.is_none() {
                                     first_err = Some(err);
                                 }
@@ -2279,10 +2185,8 @@ pub(super) fn is_worker_escalation_or_question(event: &Event, orchestrator: &Qua
     let Kind::Message { body } = &event.kind else {
         return false;
     };
-    if let Some(receipt) = event.receipt.as_deref() {
-        let has_work_or_passed = receipt.contains("files (")
-            || receipt.contains("gate: `passed`")
-            || receipt.contains("gate: `already on base`");
+    if let Some(receipt) = event.receipt.as_ref() {
+        let has_work_or_passed = receipt.has_changes() || receipt.gate.is_passed();
         if has_work_or_passed {
             return false;
         }
@@ -2441,6 +2345,36 @@ mod tests {
         assert!(
             silent_duration < std::time::Duration::from_secs(6),
             "until_silent_with_error_grace must clamp 600s deadline to error_grace after the initial 5s poll tick when activity.detail is 'error message', took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn until_silent_clamps_deadline_on_typed_is_error_activity() {
+        let temp = tempfile::tempdir().unwrap();
+        let qid = QuarkId::new("test-quark-typed-err");
+        let live_dir = temp.path().to_path_buf();
+
+        let mut activity = hadron_lattice::live::Activity::new(
+            qid.clone(),
+            hadron_lattice::live::Doing::Working,
+            "retrying upstream EOF",
+        )
+        .with_error(true);
+        crate::adapter::telemetry::TurnTelemetrySink::publish_activity(&live_dir, &mut activity);
+
+        let start = std::time::Instant::now();
+        let silent_duration = until_silent_with_error_grace(
+            &live_dir,
+            &qid,
+            std::time::Duration::from_secs(600),
+            std::time::Duration::from_millis(80),
+        )
+        .await;
+
+        assert!(
+            silent_duration < std::time::Duration::from_secs(6),
+            "until_silent_with_error_grace must clamp deadline when Activity.is_error is true regardless of detail string, took {:?}",
             start.elapsed()
         );
     }

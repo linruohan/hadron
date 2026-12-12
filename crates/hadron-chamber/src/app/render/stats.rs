@@ -227,20 +227,12 @@ impl super::Chamber {
                     .text_sm()
                     .child(div().flex_none().text_color(theme::text_muted()).child("Session"))
                     .child(
-                        h_flex()
-                            .id("info-restart")
-                            .cursor_pointer()
-                            .items_center()
-                            .gap_1p5()
+                        widgets::chip_button("info-restart")
                             .px_2p5()
                             .py_1()
-                            .rounded_md()
-                            .bg(theme::bg_surface())
-                            .border_1()
-                            .border_color(theme::border())
+                            .text_sm()
                             .text_color(theme::text())
-                            .hover(|s| s.bg(theme::bg_surface_raised()).text_color(theme::text()))
-                            .child("⟳")
+                            .child(Icon::new(IconName::Redo).xsmall())
                             .child("Restart agent")
                             .on_click(
                                 cx.listener(move |this, _, _, cx| this.reboot_quark(&rid, cx)),
@@ -516,50 +508,21 @@ impl super::Chamber {
         // Section tabs keep the panel short: the header stays pinned (you always see
         // whose panel this is), and one section shows at a time below it.
         let info_selected = self.info_tab;
-        let info_tabs = h_flex()
-            .w_full()
-            .justify_start()
-            .child(
-                h_flex()
-                    .id("info-capsule-tabs")
-                    .flex_none()
-                    .items_center()
-                    .gap_1()
-                    .p_1()
-                    .rounded_full()
-                    .bg(theme::tab_bar_bg())
-                    .border_1()
-                    .border_color(theme::glass_highlight())
-                    .max_w_full()
-                    .overflow_x_scroll()
-                    .children(InfoTab::ALL.map(|t| {
-                        let is_selected = t.index() == info_selected.index();
-                        let label = t.label();
-                        let ix = t.index();
-                        div()
-                            .id(("info-tab-pill", ix))
-                            .flex_shrink_0()
-                            .px_3()
-                            .py_1()
-                            .rounded_full()
-                            .cursor_pointer()
-                            .when(is_selected, |s| {
-                                s.bg(theme::bg_elevated())
-                                    .text_color(theme::accent())
-                                    .font_weight(gpui::FontWeight::BOLD)
-                            })
-                            .when(!is_selected, |s| {
-                                s.text_color(theme::text_muted())
-                                    .hover(|h| h.text_color(theme::text()))
-                            })
-                            .text_xs()
-                            .child(label)
-                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                this.info_tab = InfoTab::from_index(ix);
-                                cx.notify();
-                            }))
-                    })),
-            );
+        let info_tabs = h_flex().w_full().justify_start().child(
+            widgets::capsule_tab_bar("info-capsule-tabs")
+                .flex_none()
+                .children(InfoTab::ALL.map(|t| {
+                    let is_selected = t.index() == info_selected.index();
+                    let label = t.label();
+                    let ix = t.index();
+                    widgets::capsule_tab_pill(("info-tab-pill", ix), is_selected)
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.info_tab = InfoTab::from_index(ix);
+                            cx.notify();
+                        }))
+                })),
+        );
 
         let body = match info_selected {
             InfoTab::Home => home_section.into_any_element(),
@@ -579,7 +542,7 @@ impl super::Chamber {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000099))
+            .bg(theme::backdrop_scrim())
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -599,7 +562,7 @@ impl super::Chamber {
                     // background.
                     .bg(theme::glass_card())
                     .border_1()
-                    .border_color(theme::glass_highlight())
+                    .border_color(theme::hairline_border())
                     .rounded(INNER_RADIUS)
                     .p_5()
                     .gap_4()
@@ -617,44 +580,20 @@ impl super::Chamber {
     pub(super) fn stats_window_tabs(&self, id: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.stats_window;
         h_flex().flex_none().child(
-            h_flex()
-                .id(id)
-                .items_center()
-                .gap_1()
-                .p_1()
-                .rounded_full()
-                .bg(theme::tab_bar_bg())
-                .border_1()
-                .border_color(theme::glass_highlight())
-                .max_w_full()
-                .overflow_x_scroll()
-                .children(StatsWindow::ALL.map(|w| {
-                    let is_selected = w == selected;
-                    let label = w.label();
-                    let target_window = w;
-                    div()
-                        .id(SharedString::from(format!("{id}-pill-{}", w.label())))
-                        .flex_shrink_0()
-                        .px_3()
-                        .py_1()
-                        .rounded_full()
-                        .cursor_pointer()
-                        .when(is_selected, |s| {
-                            s.bg(theme::bg_elevated())
-                                .text_color(theme::accent())
-                                .font_weight(gpui::FontWeight::BOLD)
-                        })
-                        .when(!is_selected, |s| {
-                            s.text_color(theme::text_muted())
-                                .hover(|h| h.text_color(theme::text()))
-                        })
-                        .text_xs()
-                        .child(label)
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            this.stats_window = target_window;
-                            cx.notify();
-                        }))
+            widgets::capsule_tab_bar(id).children(StatsWindow::ALL.map(|w| {
+                let is_selected = w == selected;
+                let label = w.label();
+                let target_window = w;
+                widgets::capsule_tab_pill(
+                    SharedString::from(format!("{id}-pill-{}", w.label())),
+                    is_selected,
+                )
+                .child(label)
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.stats_window = target_window;
+                    cx.notify();
                 }))
+            })),
         )
     }
 
@@ -822,9 +761,9 @@ impl super::Chamber {
                     .px_2()
                     .py_1()
                     .rounded_md()
-                    .bg(theme::term_bg())
+                    .bg(theme::glass_card())
                     .border_1()
-                    .border_color(theme::glass_highlight())
+                    .border_color(theme::hairline_border())
                     .child(
                         div()
                             .text_xs()
@@ -1050,43 +989,26 @@ impl super::Chamber {
     /// Compact scope filter pills (`Current` / `Last 5` / `Last 10`) for Swarm Eval & Health.
     fn eval_scope_tabs(&self, id: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.eval_scope;
-        h_flex()
-            .id(id)
-            .items_center()
+        widgets::capsule_tab_bar(id)
             .gap_0p5()
             .p_0p5()
-            .rounded_full()
-            .bg(theme::tab_bar_bg())
-            .border_1()
-            .border_color(theme::glass_highlight())
             .children(super::EvalScope::ALL.map(|scope| {
                 let is_selected = scope == selected;
                 let label = scope.label();
                 let target_scope = scope;
-                div()
-                    .id(SharedString::from(format!("{id}-pill-{label}")))
-                    .flex_shrink_0()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_full()
-                    .cursor_pointer()
-                    .when(is_selected, |s| {
-                        s.bg(theme::bg_elevated())
-                            .text_color(theme::accent())
-                            .font_weight(gpui::FontWeight::BOLD)
-                    })
-                    .when(!is_selected, |s| {
-                        s.text_color(theme::text_muted())
-                            .hover(|h| h.text_color(theme::text()))
-                    })
-                    .text_xs()
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, _window, cx| {
-                        if this.eval_scope != target_scope {
-                            this.eval_scope = target_scope;
-                            cx.notify();
-                        }
-                    }))
+                widgets::capsule_tab_pill(
+                    SharedString::from(format!("{id}-pill-{label}")),
+                    is_selected,
+                )
+                .px_2()
+                .py_0p5()
+                .child(label)
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    if this.eval_scope != target_scope {
+                        this.eval_scope = target_scope;
+                        cx.notify();
+                    }
+                }))
             }))
     }
 
@@ -1257,6 +1179,18 @@ impl super::Chamber {
                 format!("{severe} err · {soft} adv")
             };
 
+            let gate_audit_note = (report.gate.audit_blocks > 0)
+                .then(|| format!("{} audit", report.gate.audit_blocks));
+            let gate_audit_tooltip = (report.gate.audit_blocks > 0).then_some(
+                "Fail-closed diff audit blocks (red-team, invariant linter, project rules, or audit unavailable).",
+            );
+            let turn_lat_value = eval_latency_p50_label(&report.turn_latency);
+            let (turn_lat_note, turn_lat_tip) =
+                eval_latency_note_and_tooltip("Turn", &report.turn_latency);
+            let gate_lat_value = eval_latency_p50_label(&report.gate_latency);
+            let (gate_lat_note, gate_lat_tip) =
+                eval_latency_note_and_tooltip("Gate", &report.gate_latency);
+
             card = card
                 .child(
                     h_flex()
@@ -1283,19 +1217,45 @@ impl super::Chamber {
                             Some(&format!("{} prevented", report.legacy_misfires_prevented)),
                             Some("Legacy broadcast skill misfires prevented by the current router/selector."),
                         ))
-                        .child(stat_tile(
+                        .child(stat_tile_with_note(
                             "Gate Pass Rate",
                             gate_label,
-                            if report.gate.blocked == 0 {
+                            if report.gate.audit_blocks > 0 {
+                                theme::error()
+                            } else if report.gate.blocked == 0 {
                                 theme::accent()
                             } else {
                                 theme::warning()
                             },
+                            gate_audit_note.as_deref(),
+                            gate_audit_tooltip,
                         ))
                         .child(stat_tile(
                             "Eval Cache Hit",
                             cache_label,
                             theme::accent_secondary(),
+                        ))
+                        .child(stat_tile_with_note(
+                            "Turn p50",
+                            turn_lat_value,
+                            if report.turn_latency.samples == 0 {
+                                theme::text_muted()
+                            } else {
+                                theme::info()
+                            },
+                            turn_lat_note.as_deref(),
+                            turn_lat_tip.as_deref(),
+                        ))
+                        .child(stat_tile_with_note(
+                            "Gate p50",
+                            gate_lat_value,
+                            if report.gate_latency.samples == 0 {
+                                theme::text_muted()
+                            } else {
+                                theme::accent_secondary()
+                            },
+                            gate_lat_note.as_deref(),
+                            gate_lat_tip.as_deref(),
                         ))
                         .child(stat_tile_with_note(
                             "Reliability",
@@ -1372,6 +1332,18 @@ impl super::Chamber {
                         .child(reliability_display.summary),
                 );
 
+            if report.gate.audit_blocks > 0 {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::error())
+                        .child(format!(
+                            "• Gate audit blocks (fail-closed): {}",
+                            report.gate.audit_blocks
+                        )),
+                );
+            }
+
             for (level, line) in reliability_display.items {
                 let item_color = eval_health_level_color(level);
                 card = card.child(div().text_xs().text_color(item_color).child(line));
@@ -1421,9 +1393,9 @@ impl super::Chamber {
             .p_2p5()
             .gap_1()
             .rounded_md()
-            .bg(theme::term_bg())
+            .bg(theme::glass_card())
             .border_1()
-            .border_color(theme::glass_highlight())
+            .border_color(theme::hairline_border())
             .child(
                 div()
                     .text_xs()
@@ -1636,7 +1608,80 @@ fn eval_trend_pills(baseline: &super::EvalBaselineComparison) -> Vec<EvalTrendPi
     };
     pills.push(rel_pill);
 
+    if let Some(turn_lat_delta) = baseline.rate_delta.turn_latency_p50_delta {
+        if let Some(pill) = format_latency_trend_pill("Turn p50", turn_lat_delta) {
+            pills.push(pill);
+        }
+    }
+
+    if let Some(gate_lat_delta) = baseline.rate_delta.gate_latency_p50_delta {
+        if let Some(pill) = format_latency_trend_pill("Gate p50", gate_lat_delta) {
+            pills.push(pill);
+        }
+    }
+
     pills
+}
+
+fn format_latency_trend_pill(metric: &str, secs_delta: f64) -> Option<EvalTrendPill> {
+    if !secs_delta.is_finite() {
+        return None;
+    }
+    if secs_delta.abs() < 0.05 {
+        return Some(EvalTrendPill {
+            label: format!("{metric} 0.0s"),
+            tone: EvalTrendTone::Neutral,
+        });
+    }
+    if secs_delta < 0.0 {
+        Some(EvalTrendPill {
+            label: format!("{metric} {secs_delta:.1}s"),
+            tone: EvalTrendTone::Improved,
+        })
+    } else if secs_delta >= 5.0 {
+        Some(EvalTrendPill {
+            label: format!("{metric} +{secs_delta:.1}s"),
+            tone: EvalTrendTone::Regressed,
+        })
+    } else {
+        Some(EvalTrendPill {
+            label: format!("{metric} +{secs_delta:.1}s"),
+            tone: EvalTrendTone::Warning,
+        })
+    }
+}
+
+fn eval_latency_p50_label(lat: &hadron_gluon::eval::LatencySummary) -> String {
+    match lat.p50_secs {
+        Some(p50) if lat.samples > 0 && p50.is_finite() && p50 >= 0.0 => format!("{p50:.1}s"),
+        _ => "n/a".to_string(),
+    }
+}
+
+fn eval_latency_note_and_tooltip(
+    kind: &str,
+    lat: &hadron_gluon::eval::LatencySummary,
+) -> (Option<String>, Option<String>) {
+    match (lat.p50_secs, lat.p90_secs, lat.max_secs) {
+        (Some(p50), Some(p90), Some(max))
+            if lat.samples > 0
+                && p50.is_finite()
+                && p90.is_finite()
+                && max.is_finite()
+                && p50 >= 0.0
+                && p90 >= 0.0
+                && max >= 0.0 =>
+        {
+            (
+                Some(format!("p90 {p90:.1}s / {max:.1}s ({})", lat.samples)),
+                Some(format!(
+                    "{kind} latency — p50: {p50:.1}s · p90: {p90:.1}s · max: {max:.1}s (n = {})",
+                    lat.samples
+                )),
+            )
+        }
+        _ => (None, None),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1785,6 +1830,7 @@ fn actionable_dream_issue_count(d: &hadron_lattice::dream::DreamSummary) -> usiz
     d.dead_index_links.len()
         + d.duplicate_index_slugs.len()
         + d.orphan_notes.len()
+        + d.oversized_feature_rows.len()
         + d.stale_worktrees_found
 }
 
@@ -1855,6 +1901,12 @@ fn dream_health_advisories(dream: Option<&hadron_lattice::dream::DreamSummary>) 
         lines.push((
             true,
             preview_items("Orphan notes (unindexed)", &d.orphan_notes),
+        ));
+    }
+    if !d.oversized_feature_rows.is_empty() {
+        lines.push((
+            true,
+            preview_items("Oversized features.md rows", &d.oversized_feature_rows),
         ));
     }
     if d.stale_worktrees_found > 0 {
@@ -2210,6 +2262,8 @@ mod tests {
             cache_hit_ratio: Some(0.5),
             gate: GateSummary::default(),
             reliability: hadron_gluon::eval::RuntimeReliabilitySummary::default(),
+            turn_latency: Default::default(),
+            gate_latency: Default::default(),
         };
 
         assert_eq!(
@@ -2235,6 +2289,7 @@ mod tests {
             dead_index_links: vec![],
             duplicate_index_slugs: vec![],
             cold_notes: vec![],
+            oversized_feature_rows: vec![],
             timestamp: 1_700_000_000,
         };
         let clean_display = dream_health_advisories(Some(&clean_dream));
@@ -2292,15 +2347,20 @@ mod tests {
             dead_index_links: vec!["a".into(), "b".into(), "c".into(), "d".into()],
             duplicate_index_slugs: vec!["dup".into()],
             orphan_notes: vec!["orph".into()],
+            oversized_feature_rows: vec!["Chamber GUI (12100 chars)".into()],
             cold_notes: vec!["cold".into()],
             ..clean_dream
         };
-        assert_eq!(actionable_dream_issue_count(&dirty_dream), 8);
+        assert_eq!(actionable_dream_issue_count(&dirty_dream), 9);
         let dirty_display = dream_health_advisories(Some(&dirty_dream));
-        assert!(dirty_display.header.contains("8 actionable"));
+        assert!(dirty_display.header.contains("9 actionable"));
         assert!(dirty_display.lines.iter().any(|(act, txt)| *act && txt.contains("(+1 more)")));
         assert!(dirty_display.lines.iter().any(|(act, txt)| *act && txt.contains("Duplicate index slugs")));
         assert!(dirty_display.lines.iter().any(|(act, txt)| *act && txt.contains("Orphan notes (unindexed)")));
+        assert!(dirty_display
+            .lines
+            .iter()
+            .any(|(act, txt)| *act && txt.contains("Oversized features.md rows") && txt.contains("Chamber GUI")));
         assert!(dirty_display.lines.iter().any(|(act, txt)| *act && txt.contains("Stale worktrees found: 2")));
         assert!(dirty_display
             .lines
@@ -2308,7 +2368,7 @@ mod tests {
             .is_some_and(|(act, txt)| !*act && txt.contains("MCP-untracked")));
         assert_eq!(
             eval_health_badge(Some(&report), Some(&dirty_dream)),
-            ("8 advisory".to_string(), EvalHealthLevel::Warning)
+            ("9 advisory".to_string(), EvalHealthLevel::Warning)
         );
 
         report.double_wake_incidents.push(hadron_gluon::eval::DoubleWakeIncident {
@@ -2319,7 +2379,7 @@ mod tests {
         });
         assert_eq!(
             eval_health_badge(Some(&report), Some(&dirty_dream)),
-            ("9 alert(s)".to_string(), EvalHealthLevel::Alert)
+            ("10 alert(s)".to_string(), EvalHealthLevel::Alert)
         );
 
         let e1 = Event::new(Actor::Human, None, Kind::Message { body: "hi".into() });
@@ -2365,6 +2425,8 @@ mod tests {
             cache_hit_ratio: Some(0.9),
             gate: GateSummary::default(),
             reliability: RuntimeReliabilitySummary::default(),
+            turn_latency: Default::default(),
+            gate_latency: Default::default(),
         };
 
         let clean = eval_reliability_display(&report.reliability);
@@ -2522,6 +2584,8 @@ mod tests {
                 cache_hit_ratio: None,
                 gate: GateSummary::default(),
                 reliability: RuntimeReliabilitySummary::default(),
+                turn_latency: Default::default(),
+                gate_latency: Default::default(),
             },
             baseline_delta: None,
         };
@@ -2581,6 +2645,8 @@ mod tests {
                     ..Default::default()
                 },
                 reliability,
+                turn_latency: Default::default(),
+                gate_latency: Default::default(),
             }
         };
 
@@ -2824,7 +2890,7 @@ mod tests {
                 .with_answers(ask.id)
                 .with_receipt(format!(
                     "branch: `quark/opus/01PASS{i}` | head: `1111111{i}` | files (1): `a.rs` | gate: `passed`"
-                ));
+                ).into());
                 hadron_lattice::io::append_event(path, &reply).unwrap();
             }
             for i in 0..blocked_gates {
@@ -2838,7 +2904,7 @@ mod tests {
                 .with_answers(ask.id)
                 .with_receipt(format!(
                     "branch: `quark/opus/01FAIL{i}` | head: `2222222{i}` | files (1): `b.rs` | gate: `failed`"
-                ));
+                ).into());
                 hadron_lattice::io::append_event(path, &reply).unwrap();
             }
             for _ in 0..turn_errors {
@@ -2894,5 +2960,111 @@ mod tests {
             ],
             "Gate rate must not be diluted by active session, and Reliability must compare 3 against 5/5=1.0 (+2 Regressed), never 3-(5+3)=-5"
         );
+    }
+
+    #[test]
+    fn eval_latency_tiles_and_trend_pills_format_correctly() {
+        use super::{
+            eval_latency_note_and_tooltip, eval_latency_p50_label, eval_trend_pills,
+            EvalTrendPill, EvalTrendTone,
+        };
+        use hadron_gluon::eval::{
+            EvalDelta, GateSummary, LatencySummary, RuntimeReliabilitySummary, SpendTotals,
+            TrajectoryEvalReport, EVAL_SCHEMA_VERSION,
+        };
+
+        let empty = LatencySummary::default();
+        assert_eq!(eval_latency_p50_label(&empty), "n/a");
+        assert_eq!(eval_latency_note_and_tooltip("Turn", &empty), (None, None));
+
+        let non_finite = LatencySummary {
+            samples: 2,
+            p50_secs: Some(f64::NAN),
+            p90_secs: Some(1.0),
+            max_secs: Some(2.0),
+        };
+        assert_eq!(eval_latency_p50_label(&non_finite), "n/a");
+        assert_eq!(eval_latency_note_and_tooltip("Gate", &non_finite), (None, None));
+
+        let sample = LatencySummary {
+            samples: 6,
+            p50_secs: Some(3.42),
+            p90_secs: Some(8.25),
+            max_secs: Some(12.1),
+        };
+        assert_eq!(eval_latency_p50_label(&sample), "3.4s");
+        let (note, tip) = eval_latency_note_and_tooltip("Turn", &sample);
+        assert_eq!(note.as_deref(), Some("p90 8.2s / 12.1s (6)"));
+        assert_eq!(
+            tip.as_deref(),
+            Some("Turn latency — p50: 3.4s · p90: 8.2s · max: 12.1s (n = 6)")
+        );
+
+        let arch = TrajectoryEvalReport {
+            schema_version: EVAL_SCHEMA_VERSION,
+            total_events: 10,
+            total_turns: 3,
+            human_messages: 1,
+            broadcast_count: 0,
+            double_wake_incidents: vec![],
+            skill_histogram: std::collections::BTreeMap::new(),
+            turns_without_skill: 0,
+            skill_misfires: vec![],
+            selector_version_drift: vec![],
+            legacy_misfires_prevented: 0,
+            spend: SpendTotals::default(),
+            cache_hit_ratio: None,
+            gate: GateSummary::default(),
+            reliability: RuntimeReliabilitySummary::default(),
+            turn_latency: LatencySummary {
+                samples: 4,
+                p50_secs: Some(10.0),
+                p90_secs: Some(15.0),
+                max_secs: Some(20.0),
+            },
+            gate_latency: LatencySummary {
+                samples: 3,
+                p50_secs: Some(2.0),
+                p90_secs: Some(4.0),
+                max_secs: Some(6.0),
+            },
+        };
+        let mut cur = arch.clone();
+        cur.turn_latency.p50_secs = Some(7.5); // -2.5s Improved
+        cur.gate_latency.p50_secs = Some(7.5); // +5.5s Regressed
+        let mut rate_delta = EvalDelta::diff(&arch, &cur);
+        rate_delta.turn_latency_p50_delta = Some(-2.5);
+        rate_delta.gate_latency_p50_delta = Some(5.5);
+
+        let baseline = super::super::EvalBaselineComparison {
+            archived_sessions: std::num::NonZeroUsize::new(1).unwrap(),
+            rate_delta,
+            misfires_per_session_delta: 0.0,
+            reliability_per_session_delta: 0.0,
+            turn_errors_per_session_delta: 0.0,
+            worktree_errors_per_session_delta: 0.0,
+        };
+        let pills = eval_trend_pills(&baseline);
+        assert!(pills.contains(&EvalTrendPill {
+            label: "Turn p50 -2.5s".into(),
+            tone: EvalTrendTone::Improved,
+        }));
+        assert!(pills.contains(&EvalTrendPill {
+            label: "Gate p50 +5.5s".into(),
+            tone: EvalTrendTone::Regressed,
+        }));
+
+        let mut deadband = baseline.clone();
+        deadband.rate_delta.turn_latency_p50_delta = Some(-0.02);
+        deadband.rate_delta.gate_latency_p50_delta = Some(1.4);
+        let deadband_pills = eval_trend_pills(&deadband);
+        assert!(deadband_pills.contains(&EvalTrendPill {
+            label: "Turn p50 0.0s".into(),
+            tone: EvalTrendTone::Neutral,
+        }));
+        assert!(deadband_pills.contains(&EvalTrendPill {
+            label: "Gate p50 +1.4s".into(),
+            tone: EvalTrendTone::Warning,
+        }));
     }
 }

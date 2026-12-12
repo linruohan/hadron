@@ -490,37 +490,18 @@ impl super::Chamber {
             div().into_any_element()
         };
 
-        let category_filter_bar = h_flex()
-            .items_center()
-            .gap_1()
-            .p_1()
-            .rounded_full()
-            .bg(theme::tab_bar_bg())
-            .border_1()
-            .border_color(theme::glass_highlight())
+        let category_filter_bar = crate::app::widgets::capsule_tab_bar("theme-category-tabs")
             .children(ThemeCategoryTab::ALL.map(|cat| {
                 let is_sel = self.theme_category_tab == cat;
-                div()
-                    .id(SharedString::from(format!("theme-cat-tab-{}", cat.label())))
-                    .px_3()
-                    .py_1()
-                    .rounded_full()
-                    .cursor_pointer()
-                    .when(is_sel, |s| {
-                        s.bg(theme::glass_highlight())
-                            .text_color(theme::accent())
-                            .font_weight(gpui::FontWeight::BOLD)
-                    })
-                    .when(!is_sel, |s| {
-                        s.text_color(theme::text_muted())
-                            .hover(|h| h.text_color(theme::text()))
-                    })
-                    .text_xs()
-                    .child(cat.label())
-                    .on_click(cx.listener(move |this, _, _window, cx| {
-                        this.theme_category_tab = cat;
-                        cx.notify();
-                    }))
+                crate::app::widgets::capsule_tab_pill(
+                    SharedString::from(format!("theme-cat-tab-{}", cat.label())),
+                    is_sel,
+                )
+                .child(cat.label())
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.theme_category_tab = cat;
+                    cx.notify();
+                }))
             }));
 
         let active_token_editor = if let Some(token) = self.theme_selected_token {
@@ -534,9 +515,9 @@ impl super::Chamber {
             let current_color = config::parse_hex_color(&current_hex).unwrap_or_else(|| rgb(0x888888));
 
             let quick_colors: [&'static str; 20] = [
-                "#000000", "#0f0f0f", "#171717", "#1f1f1f", "#262626", "#2e2e2e", "#8e8e8e",
-                "#a8a8a8", "#ededed", "#ffffff", "#62c073", "#a87ffb", "#c778dd", "#e5c07b",
-                "#e06c75", "#f97583", "#79b8ff", "#b392f0", "#c084fc", "#f472b6",
+                "#000000", "#0f0f0f", "#141414", "#191919", "#1c1c1c", "#202020", "#282828",
+                "#2c2c2c", "#7a7a7a", "#b4b4b4", "#ededed", "#ffffff", "#62c073", "#a87ffb",
+                "#c778dd", "#e5c07b", "#e06c75", "#f97583", "#79b8ff", "#b392f0",
             ];
 
             let quick_swatches = h_flex()

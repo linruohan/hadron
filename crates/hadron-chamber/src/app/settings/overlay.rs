@@ -266,7 +266,7 @@ impl super::Chamber {
                     .px_1()
                     .pb_2()
                     .border_b_1()
-                    .border_color(theme::border())
+                    .border_color(theme::hairline_border())
                     .child(Icon::new(IconName::Settings).small().text_color(theme::accent()))
                     .child(
                         div()
@@ -727,7 +727,7 @@ impl super::Chamber {
             .flex_col()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000099))
+            .bg(theme::backdrop_scrim())
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, window, cx| this.close_settings(window, cx)),
@@ -958,22 +958,40 @@ impl super::Chamber {
             .rounded_md()
             .border_1()
             .border_color(if selected {
-                theme::glass_highlight()
+                theme::hairline_border()
             } else {
                 gpui::transparent_black()
             })
             .bg(if selected {
-                theme::bg_surface_raised()
+                theme::bg_elevated()
             } else {
                 theme::bg_base()
             })
-            .hover(|s| s.bg(theme::bg_surface()))
+            .hover(|s| {
+                s.bg(if selected {
+                    theme::bg_elevated()
+                } else {
+                    theme::surface_hover()
+                })
+            })
             .child(
                 h_flex()
                     .items_center()
                     .gap_2()
                     .flex_1()
                     .min_w_0()
+                    .child(
+                        div()
+                            .w(px(3.0))
+                            .h(px(16.0))
+                            .rounded_full()
+                            .flex_none()
+                            .bg(if selected {
+                                theme::accent().into()
+                            } else {
+                                gpui::transparent_black()
+                            }),
+                    )
                     .child(icon_or_avatar)
                     .child(
                         div()
@@ -1115,7 +1133,7 @@ impl super::Chamber {
                         .w_full()
                         .pt_1()
                         .border_t_1()
-                        .border_color(theme::border())
+                        .border_color(theme::hairline_border())
                         .child(
                             div()
                                 .text_xs()

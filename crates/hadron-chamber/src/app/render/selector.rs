@@ -29,9 +29,9 @@ impl super::Chamber {
 
         // Quark brand constellation dots
         let quark_dots = h_flex().gap_1p5().items_center().children(
-            [0xc778ddu32, 0xa87ffb, 0x62c073, 0xe5c07b]
+            theme::quark_constellation_colors()
                 .into_iter()
-                .map(|c| div().size(px(9.0)).rounded_full().bg(rgb(c)).into_any_element()),
+                .map(|c| div().size(px(9.0)).rounded_full().bg(c).into_any_element()),
         );
 
         let changelog = self.changelog_open.then(|| self.changelog_overlay(cx));
@@ -68,7 +68,7 @@ impl super::Chamber {
             .size_full()
             .rounded_t(top_radius)
             .rounded_b(bottom_radius)
-            .bg(theme::bg_base())
+            .bg(theme::canvas_base())
             .text_color(theme::text())
             .child(titlebar)
             .child(
@@ -206,7 +206,7 @@ impl super::Chamber {
                                                             .p_1()
                                                             .rounded_sm()
                                                             .cursor_pointer()
-                                                            .hover(|s| s.bg(rgba(0xff000033)))
+                                                            .hover(|s| s.bg(theme::danger_soft()))
                                                             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                                             .on_click(cx.listener({
                                                                 let path_to_del = path_for_delete.clone();
@@ -232,7 +232,7 @@ impl super::Chamber {
                                 v_flex()
                                     .pt_2()
                                     .border_t_1()
-                                    .border_color(theme::glass_highlight())
+                                    .border_color(theme::hairline_border())
                                     .gap_1()
                                     .child(
                                         div()

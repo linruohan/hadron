@@ -6,38 +6,12 @@ impl super::Chamber {
     /// (Internally still `Rail::Inspector` for collapse/size.)
     pub(super) fn terminal_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.right_rail_tab;
-        let tabs = h_flex()
-            .id("right-rail-capsule-tabs")
-            .items_center()
-            .gap_1()
-            .p_1()
-            .rounded_full()
-            .bg(theme::tab_bar_bg())
-            .border_1()
-            .border_color(theme::glass_highlight())
-            .max_w_full()
-            .overflow_x_scroll()
-            .children(RightRailTab::ALL.map(|t| {
+        let tabs = widgets::capsule_tab_bar("right-rail-capsule-tabs").children(
+            RightRailTab::ALL.map(|t| {
                 let is_selected = t.index() == selected.index();
                 let label = t.label();
                 let ix = t.index();
-                div()
-                    .id(("right-rail-tab-pill", ix))
-                    .flex_shrink_0()
-                    .px_3()
-                    .py_1()
-                    .rounded_full()
-                    .cursor_pointer()
-                    .when(is_selected, |s| {
-                        s.bg(theme::glass_highlight())
-                            .text_color(theme::accent())
-                            .font_weight(gpui::FontWeight::BOLD)
-                    })
-                    .when(!is_selected, |s| {
-                        s.text_color(theme::text_muted())
-                            .hover(|h| h.text_color(theme::text()))
-                    })
-                    .text_xs()
+                widgets::capsule_tab_pill(("right-rail-tab-pill", ix), is_selected)
                     .child(label)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.right_rail_tab = RightRailTab::from_index(ix);
@@ -81,7 +55,8 @@ impl super::Chamber {
                         }
                         cx.notify();
                     }))
-            }));
+            }),
+        );
 
         let close_btn = div()
             .id("inspector-close-btn")
@@ -109,18 +84,8 @@ impl super::Chamber {
 
         let content = match selected {
             RightRailTab::Terminal => {
-                let sub_tab_bar = h_flex()
-                    .id("terminal-capsule-tabs")
-                    .items_center()
+                let sub_tab_bar = widgets::capsule_tab_bar("terminal-capsule-tabs")
                     .justify_between()
-                    .gap_1()
-                    .p_1()
-                    .rounded_full()
-                    .bg(theme::tab_bar_bg())
-                    .border_1()
-                    .border_color(theme::glass_highlight())
-                    .max_w_full()
-                    .overflow_x_scroll()
                     .child(
                         h_flex()
                             .items_center()
@@ -128,41 +93,29 @@ impl super::Chamber {
                             .overflow_x_scrollbar()
                             .children(self.terminals.iter().enumerate().map(|(ix, tab)| {
                                 let is_active = ix == self.active_terminal_index;
-                                h_flex()
-                                    .id(SharedString::from(format!("terminal-tab-{ix}")))
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .gap_1()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .when(is_active, |s| {
-                                        s.bg(theme::glass_highlight())
-                                            .text_color(theme::accent())
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                    })
-                                    .when(!is_active, |s| {
-                                        s.text_color(theme::text_muted())
-                                            .hover(|h| h.text_color(theme::text()))
-                                    })
-                                    .text_xs()
-                                    .on_click(cx.listener(move |this, _, _window, cx| {
-                                        this.select_terminal(ix, cx);
-                                    }))
-                                    .child(tab.title.clone())
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("close-terminal-tab-{ix}")))
-                                            .px_1()
-                                            .rounded_full()
-                                            .hover(|s| s.bg(theme::glass_surface()))
-                                            .text_color(theme::text_muted())
-                                            .child("×")
-                                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                                this.close_terminal(ix, cx);
-                                            })),
-                                    )
+                                widgets::capsule_tab_pill(
+                                    SharedString::from(format!("terminal-tab-{ix}")),
+                                    is_active,
+                                )
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    this.select_terminal(ix, cx);
+                                }))
+                                .child(tab.title.clone())
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("close-terminal-tab-{ix}")))
+                                        .px_1()
+                                        .rounded_full()
+                                        .hover(|s| s.bg(theme::surface_hover()))
+                                        .text_color(theme::text_muted())
+                                        .child("×")
+                                        .on_click(cx.listener(move |this, _, _window, cx| {
+                                            this.close_terminal(ix, cx);
+                                        })),
+                                )
                             })),
                     )
                     .child(
@@ -175,7 +128,7 @@ impl super::Chamber {
                             .cursor_pointer()
                             .text_xs()
                             .text_color(theme::text_muted())
-                            .hover(|s| s.bg(theme::glass_highlight()).text_color(theme::text()))
+                            .hover(|s| s.bg(theme::surface_hover()).text_color(theme::text()))
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 this.add_terminal(cx);
                             }))
@@ -487,8 +440,8 @@ impl super::Chamber {
                         .gap_1p5()
                         .items_center()
                         .border_b_1()
-                        .border_color(theme::border())
-                        .bg(theme::bg_surface())
+                        .border_color(theme::hairline_border())
+                        .bg(theme::glass_card())
                         .child(
                             div()
                                 .flex_1()
@@ -995,18 +948,8 @@ impl super::Chamber {
                     .count()
                     + model::tasks::live_rows_from_activities(&self.last_gate_activities).len();
 
-                let mission_subtabs = h_flex()
-                    .id("mission-capsule-subtabs")
-                    .items_center()
-                    .gap_1()
-                    .p_1()
-                    .rounded_full()
-                    .bg(theme::tab_bar_bg())
-                    .border_1()
-                    .border_color(theme::glass_highlight())
-                    .max_w_full()
-                    .overflow_x_scroll()
-                    .children(MissionSubtab::ALL.map(|t| {
+                let mission_subtabs = widgets::capsule_tab_bar("mission-capsule-subtabs").children(
+                    MissionSubtab::ALL.map(|t| {
                         let is_selected = t.index() == selected_subtab.index();
                         let ix = t.index();
                         let active_gate_count = self
@@ -1030,23 +973,7 @@ impl super::Chamber {
                         } else {
                             t.label().to_string()
                         };
-                        div()
-                            .id(("mission-subtab-pill", ix))
-                            .flex_shrink_0()
-                            .px_3()
-                            .py_1()
-                            .rounded_full()
-                            .cursor_pointer()
-                            .when(is_selected, |s| {
-                                s.bg(theme::glass_highlight())
-                                    .text_color(theme::accent())
-                                    .font_weight(gpui::FontWeight::BOLD)
-                            })
-                            .when(!is_selected, |s| {
-                                s.text_color(theme::text_muted())
-                                    .hover(|h| h.text_color(theme::text()))
-                            })
-                            .text_xs()
+                        widgets::capsule_tab_pill(("mission-subtab-pill", ix), is_selected)
                             .child(label)
                             .on_click(cx.listener(move |this, _, _window, cx| {
                                 this.mission_subtab = MissionSubtab::from_index(ix);
@@ -1055,7 +982,8 @@ impl super::Chamber {
                                 }
                                 cx.notify();
                             }))
-                    }));
+                    }),
+                );
 
                 let mission_body: gpui::AnyElement = match selected_subtab {
                     MissionSubtab::Plan => {
@@ -1105,9 +1033,9 @@ impl super::Chamber {
                             .w_full()
                             .p_3()
                             .rounded_lg()
-                            .bg(theme::bg_surface())
+                            .bg(theme::glass_card())
                             .border_1()
-                            .border_color(theme::glass_highlight())
+                            .border_color(theme::hairline_border())
                             .gap_2p5();
 
                         let progress_badge_text = if branch_count > 0 {
@@ -1160,25 +1088,13 @@ impl super::Chamber {
                                             .child(progress_badge_text),
                                     )
                                     .child(
-                                        div()
-                                            .id("mission-plan-refresh-btn")
+                                        widgets::chip_button("mission-plan-refresh-btn")
                                             .px_1p5()
-                                            .py_0p5()
-                                            .rounded_md()
-                                            .bg(theme::bg_base())
-                                            .border_1()
-                                            .border_color(theme::glass_highlight())
-                                            .text_xs()
-                                            .text_color(theme::text_muted())
-                                            .cursor_pointer()
-                                            .hover(|s| {
-                                                s.bg(theme::bg_elevated())
-                                                    .text_color(theme::text())
-                                            })
+                                            .py_1()
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.refresh_mission_plan(cx);
                                             }))
-                                            .child("↻"),
+                                            .child(Icon::new(IconName::Redo).xsmall()),
                                     ),
                             );
 
@@ -1192,7 +1108,7 @@ impl super::Chamber {
                                     .rounded_md()
                                     .bg(theme::bg_base())
                                     .border_1()
-                                    .border_color(theme::glass_highlight())
+                                    .border_color(theme::hairline_border())
                                     .text_xs()
                                     .font_family(cx.theme().mono_font_family.clone())
                                     .text_color(theme::text_muted())
@@ -1477,7 +1393,7 @@ impl super::Chamber {
                                     .rounded_full()
                                     .bg(theme::bg_base())
                                     .border_1()
-                                    .border_color(theme::glass_highlight())
+                                    .border_color(theme::hairline_border())
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(theme::accent())
@@ -1780,9 +1696,9 @@ impl super::Chamber {
                             .p_2p5()
                             .gap_2()
                             .rounded_lg()
-                            .bg(theme::bg_surface())
+                            .bg(theme::glass_card())
                             .border_1()
-                            .border_color(theme::glass_highlight())
+                            .border_color(theme::hairline_border())
                             .child(
                                 h_flex()
                                     .w_full()
@@ -1811,16 +1727,10 @@ impl super::Chamber {
                                             ),
                                     )
                                     .child(
-                                        div()
-                                            .id("mission-manage-schedules-btn")
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_sm()
+                                        widgets::chip_button("mission-manage-schedules-btn")
                                             .bg(theme::accent_soft())
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .border_color(theme::accent().opacity(0.45))
                                             .text_color(theme::accent())
-                                            .cursor_pointer()
                                             .hover(|s| s.opacity(0.85))
                                             .child(if total_schedules == 0 { "+ Add Schedule" } else { "Manage" })
                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1881,9 +1791,9 @@ impl super::Chamber {
                                         .gap_1()
                                         .p_2()
                                         .rounded_md()
-                                        .bg(theme::bg_surface_raised())
+                                        .bg(theme::bg_elevated())
                                         .border_1()
-                                        .border_color(theme::border())
+                                        .border_color(theme::hairline_border())
                                         .child(
                                             h_flex()
                                                 .w_full()

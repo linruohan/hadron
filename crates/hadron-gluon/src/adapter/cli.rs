@@ -969,11 +969,8 @@ impl<R: CliRunner> CliQuark<R> {
                     }
                 }
             }
-            let status_is_error = acc.status() == "error message" || acc.status() == "error";
-            in_error_for_line.store(
-                acc.in_error_state() || status_is_error,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            let is_error = acc.in_error_state();
+            in_error_for_line.store(is_error, std::sync::atomic::Ordering::Relaxed);
             if acc.error_step_count() >= 3 {
                 return false;
             }
@@ -986,8 +983,7 @@ impl<R: CliRunner> CliQuark<R> {
             let Some(dir) = &dir else { return true };
             if !changed {
                 if !line.trim().is_empty()
-                    && !acc.in_error_state()
-                    && !status_is_error
+                    && !is_error
                     && last_heartbeat.is_none_or(|t: Instant| t.elapsed() >= PUBLISH_THROTTLE)
                 {
                     last_heartbeat = Some(Instant::now());
@@ -1004,7 +1000,7 @@ impl<R: CliRunner> CliQuark<R> {
             if due {
                 let now = Instant::now();
                 last_publish = Some(now);
-                if !acc.in_error_state() && !status_is_error {
+                if !is_error {
                     last_heartbeat = Some(now);
                 }
                 let mut activity = if is_status_update {
@@ -1024,7 +1020,8 @@ impl<R: CliRunner> CliQuark<R> {
                     a
                 } else {
                     Activity::speaking(quark_id.clone(), acc.draft())
-                };
+                }
+                .with_error(is_error);
                 activity.started = Some(turn_started);
                 crate::adapter::telemetry::TurnTelemetrySink::publish_activity(dir, &mut activity);
             }
