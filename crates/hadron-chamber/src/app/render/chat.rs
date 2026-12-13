@@ -7,6 +7,119 @@ use gpui_component::ActiveTheme;
 /// pushing the editor input off-screen.
 pub(super) const COMPOSER_PREVIEW_MAX_HEIGHT_PX: f32 = 220.0;
 
+/// Pixel distance above the bottom tail before the floating "Jump to latest" pill
+/// appears in `chat_view` / `log_view`, avoiding subpixel/padding flicker at the end.
+pub(super) const LIST_JUMP_TO_LATEST_THRESHOLD_PX: f32 = 32.0;
+
+/// Pure scroll-tail helper: returns `true` when a bottom-aligned virtual list
+/// overflows its viewport and sits more than [`LIST_JUMP_TO_LATEST_THRESHOLD_PX`]
+/// above the bottom tail.
+///
+/// `max_offset_y` is `state.max_offset_for_scrollbar().y` (`>= 0.0`), and
+/// `scroll_offset_y` is `state.scroll_px_offset_for_scrollbar().y` (`<= 0.0`).
+pub(super) fn is_list_scrolled_up_metrics(
+    item_count: usize,
+    max_offset_y: f32,
+    scroll_offset_y: f32,
+) -> bool {
+    if item_count == 0 || max_offset_y <= 0.0 {
+        return false;
+    }
+    let distance_from_bottom = max_offset_y + scroll_offset_y;
+    distance_from_bottom > LIST_JUMP_TO_LATEST_THRESHOLD_PX
+}
+
+/// Returns `true` when a bottom-aligned virtual list (`chat_state` / `log_state`)
+/// is scrolled away from the bottom tail.
+pub(super) fn is_list_scrolled_up(state: &gpui::ListState) -> bool {
+    is_list_scrolled_up_metrics(
+        state.item_count(),
+        f32::from(state.max_offset_for_scrollbar().y),
+        f32::from(state.scroll_px_offset_for_scrollbar().y),
+    )
+}
+
+/// Returns `Some(items_below_viewport)` when a bottom-aligned virtual list is
+/// scrolled away from the bottom tail, or `None` when already at the latest tail.
+///
+/// Walks only the currently visible rows starting at `logical_scroll_top().item_ix`
+/// (`O(visible)`), avoiding full-list scans even for thousands of messages.
+pub(super) fn list_items_below_viewport(state: &gpui::ListState) -> Option<usize> {
+    if !is_list_scrolled_up(state) {
+        return None;
+    }
+    let total = state.item_count();
+    let viewport_bottom = state.viewport_bounds().bottom();
+    let start = state.logical_scroll_top().item_ix.min(total);
+    let mut last_visible: Option<usize> = None;
+    for ix in start..total {
+        let Some(bounds) = state.bounds_for_item(ix) else {
+            break;
+        };
+        if bounds.top() >= viewport_bottom {
+            break;
+        }
+        last_visible = Some(ix);
+    }
+    let below = last_visible
+        .map(|last| total.saturating_sub(last + 1))
+        .unwrap_or(0);
+    Some(below)
+}
+
+/// Human-readable label for the floating "Jump to latest" pill.
+pub(super) fn format_jump_to_latest_label(items_below: usize) -> String {
+    if items_below == 0 {
+        "Jump to latest".to_string()
+    } else {
+        format!("Jump to latest · {items_below} below")
+    }
+}
+
+/// Human-readable summary for the compact chat-filter banner above the composer.
+pub(super) fn format_chat_filter_summary(
+    shown: usize,
+    total: usize,
+    query: &str,
+    role: crate::model::ChatRoleFilter,
+) -> String {
+    match (role != crate::model::ChatRoleFilter::All, !query.is_empty()) {
+        (true, true) => format!(
+            "Filtering chat ({}): {shown} of {total} messages — \u{201c}{query}\u{201d}",
+            role.label()
+        ),
+        (true, false) => format!(
+            "Filtering chat ({}): {shown} of {total} messages",
+            role.label()
+        ),
+        (false, true) => format!(
+            "Filtering chat: {shown} of {total} messages — \u{201c}{query}\u{201d}"
+        ),
+        (false, false) => format!("Filtering chat: {shown} of {total} messages"),
+    }
+}
+
+/// Detail copy for the filtered empty-chat state, naming the active query and/or role filter.
+pub(super) fn chat_empty_filter_message(
+    query: &str,
+    role: crate::model::ChatRoleFilter,
+) -> String {
+    let q = query.trim();
+    let noun = match role {
+        crate::model::ChatRoleFilter::All => "messages",
+        crate::model::ChatRoleFilter::Human => "human messages",
+        crate::model::ChatRoleFilter::Quarks => "quark messages",
+        crate::model::ChatRoleFilter::Errors => "error messages",
+    };
+    match (!q.is_empty(), role) {
+        (true, _) => format!("No {noun} match \u{201c}{q}\u{201d}."),
+        (false, crate::model::ChatRoleFilter::All) => {
+            "No chat messages match your filter.".to_string()
+        }
+        (false, _) => format!("No {noun} in this session."),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SkillBlockReason {
     ModeMismatch {
@@ -943,7 +1056,7 @@ impl super::Chamber {
                     .children(self.overdue_schedule_banners(cx))
                     .when_some(draft_card, |el, card| el.child(card))
                     .when_some(live_card, |el, card| el.child(card))
-                    .when(!self.list_caches.chat_query().is_empty(), |el| {
+                    .when(!self.chat_search_open && self.list_caches.has_chat_filter(), |el| {
                         el.child(self.chat_filter_pill(cx))
                     })
                     .child({
@@ -1121,6 +1234,10 @@ impl super::Chamber {
                                                             .border_color(theme::hairline_border())
                                                     })
                                                     .cursor_pointer()
+                                                    .tooltip(|window, cx| {
+                                                        Tooltip::new("Mention a Quark (@)")
+                                                            .build(window, cx)
+                                                    })
                                                     .child(Icon::new(IconName::Bot).xsmall())
                                                     .child("@Quark")
                                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1146,6 +1263,10 @@ impl super::Chamber {
                                                             .border_color(theme::hairline_border())
                                                     })
                                                     .cursor_pointer()
+                                                    .tooltip(|window, cx| {
+                                                        Tooltip::new("Reference a workspace file (@)")
+                                                            .build(window, cx)
+                                                    })
                                                     .child(Icon::new(IconName::File).xsmall())
                                                     .child("@File")
                                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1171,6 +1292,10 @@ impl super::Chamber {
                                                             .border_color(theme::hairline_border())
                                                     })
                                                     .cursor_pointer()
+                                                    .tooltip(|window, cx| {
+                                                        Tooltip::new("Insert a slash command (/)")
+                                                            .build(window, cx)
+                                                    })
                                                     .child(Icon::new(IconName::SquareTerminal).xsmall())
                                                     .child("/Command")
                                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1208,6 +1333,10 @@ impl super::Chamber {
                                                             .border_color(theme::hairline_border())
                                                     })
                                                     .cursor_pointer()
+                                                    .tooltip(|window, cx| {
+                                                        Tooltip::new("Toggle live Markdown preview")
+                                                            .build(window, cx)
+                                                    })
                                                     .child(Icon::new(if self.composer_preview_mode { IconName::EyeOff } else { IconName::Eye }).xsmall())
                                                     .child("Preview")
                                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1796,15 +1925,57 @@ impl super::Chamber {
     /// The Chat tab: the conversation only (message events), styled like a chat
     /// with each author's avatar and name.
     pub(super) fn chat_view(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let search_bar = self.chat_search_open.then(|| self.chat_find_bar(cx));
+
         if self.list_caches.chat_ixs().is_empty() {
-            // An active `/find` that matches nothing is not an empty session: keep the
+            // An active find that matches nothing is not an empty session: keep the
             // onboarding card for sessions that really have no chat yet.
-            if !self.list_caches.chat_query().is_empty()
+            if self.list_caches.has_chat_filter()
                 && self.view.messages.iter().any(|m| m.is_chat())
             {
+                let detail = chat_empty_filter_message(
+                    self.list_caches.chat_query(),
+                    self.list_caches.chat_role(),
+                );
                 return v_flex()
+                    .size_full()
                     .p_4()
-                    .child(empty_hint("No chat messages match your filter."))
+                    .gap_3()
+                    .children(search_bar)
+                    .child(
+                        widgets::empty_state(
+                            Some(IconName::Search),
+                            "No matching messages",
+                            detail,
+                        )
+                        .child(
+                            div().pt_1().child(
+                                widgets::chip_button("chat-empty-clear-filters")
+                                    .rounded_full()
+                                    .px_2p5()
+                                    .py_1()
+                                    .text_color(theme::accent())
+                                    .border_color(theme::accent().opacity(0.4))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("Reset chat search and role filters (Esc)")
+                                            .build(window, cx)
+                                    })
+                                    .child("Clear filters")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.clear_chat_filter(window, cx);
+                                        window.focus(&this.input.focus_handle(cx), cx);
+                                    })),
+                            ),
+                        ),
+                    )
+                    .into_any_element();
+            }
+            if let Some(bar) = search_bar {
+                return v_flex()
+                    .size_full()
+                    .p_4()
+                    .child(bar)
+                    .child(self.render_onboarding_card(cx))
                     .into_any_element();
             }
             return self.render_onboarding_card(cx).into_any_element();
@@ -1813,65 +1984,209 @@ impl super::Chamber {
         let weak_view = cx.entity().downgrade();
         let local_offset = *chrono::Local::now().offset();
         let today = chrono::Local::now().date_naive();
+        let chat_items_below = list_items_below_viewport(self.list_caches.chat_state());
 
-        // Wrap the virtual list with padding
+        // Wrap the virtual list with padding and an optional inline find bar + floating jump pill
         v_flex()
             .size_full()
             .p_4()
+            .children(search_bar)
             .child(
-                gpui::list(self.list_caches.chat_state().clone(), move |ix, _window, cx| {
-                    if let Some(view) = weak_view.upgrade() {
-                        let this = view.read(cx);
-                        if let Some(&real_ix) = this.list_caches.chat_ixs().get(ix) {
-                            if let Some(m) = this.view.messages.get(real_ix) {
-                                let mut add_divider = false;
-                                let m_date = m.ts.with_timezone(&local_offset).date_naive();
-                                if ix > 0 {
-                                    if let Some(&prev_real_ix) = this.list_caches.chat_ixs().get(ix - 1) {
-                                        if let Some(prev_m) = this.view.messages.get(prev_real_ix) {
-                                            if prev_m.ts.with_timezone(&local_offset).date_naive() != m_date {
-                                                add_divider = true;
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        gpui::list(self.list_caches.chat_state().clone(), move |ix, _window, cx| {
+                            if let Some(view) = weak_view.upgrade() {
+                                let this = view.read(cx);
+                                if let Some(&real_ix) = this.list_caches.chat_ixs().get(ix) {
+                                    if let Some(m) = this.view.messages.get(real_ix) {
+                                        let mut add_divider = false;
+                                        let m_date = m.ts.with_timezone(&local_offset).date_naive();
+                                        if ix > 0 {
+                                            if let Some(&prev_real_ix) = this.list_caches.chat_ixs().get(ix - 1) {
+                                                if let Some(prev_m) = this.view.messages.get(prev_real_ix) {
+                                                    if prev_m.ts.with_timezone(&local_offset).date_naive() != m_date {
+                                                        add_divider = true;
+                                                    }
+                                                }
                                             }
+                                        } else {
+                                            add_divider = true;
                                         }
+
+                                        let mut row = div().w_full().pb(px(16.0));
+                                        if add_divider {
+                                            let label = crate::model::date_divider_label(
+                                                m_date,
+                                                today,
+                                            );
+                                            row = row.child(
+                                                div().flex().items_center().justify_center().pt_2().pb_6().child(
+                                                    div().text_sm().font_weight(gpui::FontWeight::BOLD).text_color(theme::text_muted()).child(label)
+                                                )
+                                            );
+                                        }
+
+                                        return row
+                                            .child(this.chat_message_row(
+                                                &this.resolve_identity(&m.from),
+                                                m,
+                                                real_ix,
+                                                &this.view.roster,
+                                                local_offset,
+                                                &cx.theme().mono_font_family,
+                                                view.clone(),
+                                            ))
+                                            .into_any_element();
                                     }
-                                } else {
-                                    add_divider = true;
                                 }
-                                
-                                let mut row = div().w_full().pb(px(16.0));
-                                if add_divider {
-                                    let label = crate::model::date_divider_label(
-                                        m_date,
-                                        today,
-                                    );
-                                    row = row.child(
-                                        div().flex().items_center().justify_center().pt_2().pb_6().child(
-                                            div().text_sm().font_weight(gpui::FontWeight::BOLD).text_color(theme::text_muted()).child(label)
-                                        )
-                                    );
-                                }
-                                
-                                return row
-                                    .child(this.chat_message_row(
-                                        &this.resolve_identity(&m.from),
-                                        m,
-                                        real_ix,
-                                        &this.view.roster,
-                                        local_offset,
-                                        &cx.theme().mono_font_family,
-                                        view.clone(),
-                                    ))
-                                    .into_any_element();
+                                div().into_any_element()
+                            } else {
+                                div().into_any_element()
                             }
-                        }
-                        div().into_any_element()
-                    } else {
-                        div().into_any_element()
-                    }
-                })
-                .size_full(),
+                        })
+                        .size_full(),
+                    )
+                    .when_some(chat_items_below, |el, items_below| {
+                        el.child(self.jump_to_latest_pill(
+                            "chat-jump-to-latest",
+                            "Scroll to the latest chat message",
+                            items_below,
+                            |this, window, cx| this.scroll_chat_to_latest(window, cx),
+                            cx,
+                        ))
+                    }),
             )
             .into_any_element()
+    }
+
+        /// Dedicated inline Chat Find bar (toggled by `Ctrl+F` / `Cmd+F`), mirroring
+    /// `log_filter_bar` so searching chat never clobbers an unsent draft in `self.input`.
+    fn chat_find_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let shown = self.list_caches.chat_ixs().len();
+        let total = self.view.messages.iter().filter(|m| m.is_chat()).count();
+        let selected_role = self.list_caches.chat_role();
+        let has_active_filter = self.list_caches.has_chat_filter()
+            || !self.chat_search_input.read(cx).value().is_empty();
+        v_flex()
+            .id("chat-find-bar")
+            .flex_none()
+            .w_full()
+            .gap_1p5()
+            .px_2p5()
+            .py_1p5()
+            .mb_3()
+            .rounded_lg()
+            .bg(theme::glass_card())
+            .border_1()
+            .border_color(theme::hairline_border())
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .child(Icon::new(IconName::Search).xsmall().text_color(theme::text_muted()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                                this.clear_chat_filter(window, cx);
+                                window.focus(&this.input.focus_handle(cx), cx);
+                                cx.stop_propagation();
+                            }))
+                            .child(Input::new(&self.chat_search_input).xsmall()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(format!("{shown} / {total}")),
+                    )
+                    .when(has_active_filter, |el| {
+                        el.child(
+                            widgets::chip_button("chat-search-clear")
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Clear search query & role filter").build(window, cx)
+                                })
+                                .child("Clear")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.clear_chat_search_query_keep_open(window, cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        widgets::chip_button("chat-search-close")
+                            .px_1p5()
+                            .tooltip(|window, cx| Tooltip::new("Close search (Esc)").build(window, cx))
+                            .child(Icon::new(IconName::Close).xsmall())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.clear_chat_filter(window, cx);
+                                window.focus(&this.input.focus_handle(cx), cx);
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_1()
+                    .flex_wrap()
+                    .children(crate::model::ChatRoleFilter::ALL.map(|role| {
+                        let is_selected = role == selected_role;
+                        widgets::chip_button(SharedString::from(format!(
+                            "chat-role-pill-{}",
+                            role.label().to_lowercase()
+                        )))
+                        .rounded_full()
+                        .when(is_selected, |s| {
+                            s.bg(theme::bg_elevated())
+                                .text_color(theme::accent())
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .border_color(theme::accent().opacity(0.45))
+                        })
+                        .child(role.label())
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.set_chat_role_filter(role, cx);
+                        }))
+                    })),
+            )
+    }
+
+    /// Shared floating "Jump to latest" pill anchored bottom-right (omitting `left_0`
+    /// so pointer events pass through everywhere outside the pill footprint).
+    fn jump_to_latest_pill(
+        &self,
+        id: &'static str,
+        tooltip_text: &'static str,
+        items_below: usize,
+        on_jump: fn(&mut Self, &mut Window, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let label = format_jump_to_latest_label(items_below);
+        div()
+            .absolute()
+            .bottom_2()
+            .right_3()
+            .child(
+                widgets::chip_button(id)
+                    .rounded_full()
+                    .px_3()
+                    .py_1()
+                    .bg(theme::glass_card())
+                    .border_color(theme::accent().opacity(0.55))
+                    .text_color(theme::text())
+                    .hover(|s| s.bg(theme::surface_hover()).border_color(theme::accent()))
+                    .tooltip(move |window, cx| Tooltip::new(tooltip_text).build(window, cx))
+                    .child(label)
+                    .child(Icon::new(IconName::ArrowDown).xsmall().text_color(theme::accent()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        on_jump(this, window, cx);
+                    })),
+            )
     }
 
     /// The Log tab: every event on the field, compact (the raw activity).
@@ -1896,12 +2211,20 @@ impl super::Chamber {
                 .into_any_element();
         }
 
+        let log_items_below = list_items_below_viewport(self.list_caches.log_state());
+
         v_flex()
             .size_full()
             .p_3()
             .child(filter_bar)
             .child(
-                gpui::list(self.list_caches.log_state().clone(), move |list_ix, _window, cx| {
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        gpui::list(self.list_caches.log_state().clone(), move |list_ix, _window, cx| {
                     if let Some(view) = weak_view.upgrade() {
                         let this = view.read(cx);
                         // `ix` is the row's index in `view.messages` (what `log_expanded`
@@ -2082,9 +2405,17 @@ impl super::Chamber {
                         div().into_any_element()
                     }
                 })
-                // Not `size_full`: the filter bar above takes its share of the height.
-                .flex_1()
-                .w_full(),
+                .size_full(),
+                    )
+                    .when_some(log_items_below, |el, items_below| {
+                        el.child(self.jump_to_latest_pill(
+                            "log-jump-to-latest",
+                            "Scroll to the latest event",
+                            items_below,
+                            |this, window, cx| this.scroll_log_to_latest(window, cx),
+                            cx,
+                        ))
+                    }),
             )
             .into_any_element()
     }
@@ -2209,24 +2540,15 @@ impl super::Chamber {
                     .min_w_0()
                     .truncate()
                     .text_color(theme::text_secondary())
-                    .child(format!(
-                        "Filtering chat: {shown} of {total} messages — \u{201c}{}\u{201d}",
-                        self.list_caches.chat_query()
+                    .child(format_chat_filter_summary(
+                        shown,
+                        total,
+                        self.list_caches.chat_query(),
+                        self.list_caches.chat_role(),
                     )),
             )
             .child(
-                div()
-                    .id("chat-filter-clear")
-                    .flex_none()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .bg(theme::bg_surface())
-                    .border_1()
-                    .border_color(theme::glass_highlight())
-                    .text_color(theme::text_muted())
-                    .hover(|s| s.text_color(theme::text()))
+                widgets::chip_button("chat-filter-clear")
                     .child("Clear (Esc)")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.clear_chat_filter(window, cx);
@@ -2431,6 +2753,7 @@ impl super::Chamber {
                 let ent_git = chamber_entity.clone();
                 let mono = mono_font.clone();
                 let sha_click = sha.clone();
+                let commit_tip = format!("Inspect commit {sha} diff in Git rail");
                 row = row.child(
                     h_flex()
                         .id(SharedString::from(format!("turn-commit-{ix}-{sha}")))
@@ -2444,6 +2767,7 @@ impl super::Chamber {
                         .border_color(theme::success().opacity(0.35))
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::success().opacity(0.22)))
+                        .tooltip(move |window, cx| Tooltip::new(commit_tip.clone()).build(window, cx))
                         .on_click(move |_, _window, cx| {
                             let sha_c = sha_click.clone();
                             ent_git.update(cx, |this, cx| {
@@ -2465,6 +2789,11 @@ impl super::Chamber {
                 let mono = mono_font.clone();
                 let file_click = file_name.clone();
                 let commit_hint = primary_commit.clone();
+                let file_tip = if let Some(ref c) = primary_commit {
+                    format!("View {file_name} diff in commit {c}")
+                } else {
+                    format!("View {file_name} in Working Changes")
+                };
                 row = row.child(
                     h_flex()
                         .id(SharedString::from(format!("turn-file-{ix}-{file_name}")))
@@ -2478,6 +2807,7 @@ impl super::Chamber {
                         .border_color(theme::glass_highlight())
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::bg_surface_raised()))
+                        .tooltip(move |window, cx| Tooltip::new(file_tip.clone()).build(window, cx))
                         .on_click(move |_, _window, cx| {
                             let f_c = file_click.clone();
                             let c_h = commit_hint.clone();
@@ -3931,6 +4261,81 @@ mod milestone_3_tests {
         let (empty_slug, empty_desc) = super::promote_lesson_fields("   \nsecond line", 99);
         assert_eq!(empty_slug, "lesson-99");
         assert_eq!(empty_desc, "Lesson learned");
+    }
+
+    #[test]
+    fn is_list_scrolled_up_metrics_detects_scroll_away_from_tail() {
+        // Empty list or non-overflowing viewport never shows the pill.
+        assert!(!super::is_list_scrolled_up_metrics(0, 500.0, 0.0));
+        assert!(!super::is_list_scrolled_up_metrics(10, 0.0, 0.0));
+        assert!(!super::is_list_scrolled_up_metrics(10, -5.0, 0.0));
+
+        // Exactly at the bottom tail or overscrolled past end via scroll_to_end().
+        assert!(!super::is_list_scrolled_up_metrics(20, 800.0, -800.0));
+        assert!(!super::is_list_scrolled_up_metrics(20, 800.0, -1200.0));
+
+        // Within tolerance threshold does not flicker the pill.
+        assert!(!super::is_list_scrolled_up_metrics(20, 800.0, -770.0));
+        assert!(!super::is_list_scrolled_up_metrics(20, 800.0, -768.0));
+
+        // Scrolled away from the bottom tail past the threshold shows the pill.
+        assert!(super::is_list_scrolled_up_metrics(20, 800.0, -767.0));
+        assert!(super::is_list_scrolled_up_metrics(20, 800.0, 0.0));
+
+        // Fresh bottom-aligned ListState (used by both Chat and Event Log) starts at the tail.
+        let state = gpui::ListState::new(15, gpui::ListAlignment::Bottom, gpui::px(1000.0));
+        assert!(!super::is_list_scrolled_up(&state));
+        assert_eq!(super::list_items_below_viewport(&state), None);
+    }
+
+    #[test]
+    fn jump_to_latest_label_and_chat_filter_summary_format_cleanly() {
+        assert_eq!(super::format_jump_to_latest_label(0), "Jump to latest");
+        assert_eq!(
+            super::format_jump_to_latest_label(4),
+            "Jump to latest · 4 below"
+        );
+        assert_eq!(
+            super::format_chat_filter_summary(2, 10, "", crate::model::ChatRoleFilter::Errors),
+            "Filtering chat (Errors): 2 of 10 messages"
+        );
+        assert_eq!(
+            super::format_chat_filter_summary(
+                1,
+                10,
+                "panic",
+                crate::model::ChatRoleFilter::Quarks
+            ),
+            "Filtering chat (Quarks): 1 of 10 messages — \u{201c}panic\u{201d}"
+        );
+        assert_eq!(
+            super::format_chat_filter_summary(3, 10, "todo", crate::model::ChatRoleFilter::All),
+            "Filtering chat: 3 of 10 messages — \u{201c}todo\u{201d}"
+        );
+    }
+
+    #[test]
+    fn chat_empty_filter_message_describes_query_and_role_combinations() {
+        assert_eq!(
+            super::chat_empty_filter_message("panic", crate::model::ChatRoleFilter::All),
+            "No messages match \u{201c}panic\u{201d}."
+        );
+        assert_eq!(
+            super::chat_empty_filter_message("  ", crate::model::ChatRoleFilter::Errors),
+            "No error messages in this session."
+        );
+        assert_eq!(
+            super::chat_empty_filter_message("timeout", crate::model::ChatRoleFilter::Quarks),
+            "No quark messages match \u{201c}timeout\u{201d}."
+        );
+        assert_eq!(
+            super::chat_empty_filter_message("", crate::model::ChatRoleFilter::Human),
+            "No human messages in this session."
+        );
+        assert_eq!(
+            super::chat_empty_filter_message("", crate::model::ChatRoleFilter::All),
+            "No chat messages match your filter."
+        );
     }
 }
 

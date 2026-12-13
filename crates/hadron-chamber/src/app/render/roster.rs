@@ -77,6 +77,7 @@ impl super::Chamber {
             .text_color(theme::text_muted())
             .active(|s| s.opacity(0.6))
             .hover(|s| s.text_color(theme::text()))
+            .tooltip(|window, cx| Tooltip::new("Collapse Quarks rail").build(window, cx))
             .child(Icon::new(IconName::PanelLeftClose).small())
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_rail(Rail::Roster, window, cx)
@@ -85,6 +86,7 @@ impl super::Chamber {
         let mut right_items = h_flex().items_center().gap_1p5();
         if self.nucleus_over_budget {
             let warn_color = theme::quark_state(QuarkState::Waiting);
+            let tip = nucleus_over_budget_tooltip(self.nucleus_budget_kb);
             right_items = right_items.child(
                 h_flex()
                     .id("nucleus-over-budget-warning")
@@ -98,12 +100,7 @@ impl super::Chamber {
                             .text_color(warn_color),
                     )
                     .child("over budget")
-                    .tooltip(|window, cx| {
-                        Tooltip::new(
-                            ".hadron/nucleus/index.md exceeds 32 KiB and is truncated in prompts",
-                        )
-                        .build(window, cx)
-                    }),
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
             );
         }
         right_items = right_items.child(close_btn);
@@ -721,6 +718,9 @@ impl super::Chamber {
             .active(|s| s.opacity(0.7))
             .child(Icon::new(IconName::Cpu).small())
             .when(!icon_only, |this| this.child("Processes"))
+            .when(icon_only, |this| {
+                this.tooltip(|window, cx| Tooltip::new("Processes").build(window, cx))
+            })
             .on_click(cx.listener(|this, _, _, cx| this.toggle_process_manager(cx)))
     }
 }
@@ -795,6 +795,12 @@ fn roster_status_pill(
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .whitespace_nowrap()
         .child(label.into())
+}
+
+/// Tooltip copy for the Roster "over budget" badge using the active configured prompt budget.
+pub(super) fn nucleus_over_budget_tooltip(budget_kb: usize) -> String {
+    let kb = budget_kb.max(1);
+    format!(".hadron/nucleus/index.md exceeds {kb} KiB and is truncated in prompts")
 }
 
 #[cfg(test)]
@@ -1053,6 +1059,22 @@ mod tests {
         assert!(
             !src.contains('\u{21BB}'),
             "roster.rs must use vector IconName::Redo instead of raw refresh glyph"
+        );
+    }
+
+    #[test]
+    fn nucleus_over_budget_tooltip_formats_active_budget_and_clamps_zero() {
+        assert_eq!(
+            nucleus_over_budget_tooltip(64),
+            ".hadron/nucleus/index.md exceeds 64 KiB and is truncated in prompts"
+        );
+        assert_eq!(
+            nucleus_over_budget_tooltip(128),
+            ".hadron/nucleus/index.md exceeds 128 KiB and is truncated in prompts"
+        );
+        assert_eq!(
+            nucleus_over_budget_tooltip(0),
+            ".hadron/nucleus/index.md exceeds 1 KiB and is truncated in prompts"
         );
     }
 }

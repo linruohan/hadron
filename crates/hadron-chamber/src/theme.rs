@@ -467,6 +467,7 @@ pub fn set_active_preset(preset: crate::config::ThemePreset) {
         crate::config::ThemePreset::Nord => 4,
         crate::config::ThemePreset::Catppuccin => 5,
         crate::config::ThemePreset::Gruvbox => 6,
+        crate::config::ThemePreset::Daylight => 7,
     };
     store_active_preset_id(val);
     // Clear custom theme override when selecting a curated preset
@@ -481,7 +482,25 @@ pub fn active_preset() -> crate::config::ThemePreset {
         4 => crate::config::ThemePreset::Nord,
         5 => crate::config::ThemePreset::Catppuccin,
         6 => crate::config::ThemePreset::Gruvbox,
+        7 => crate::config::ThemePreset::Daylight,
         _ => crate::config::ThemePreset::Obsidian,
+    }
+}
+
+fn daylight_resolved() -> &'static ResolvedTheme {
+    static DAYLIGHT_RESOLVED: std::sync::OnceLock<ResolvedTheme> = std::sync::OnceLock::new();
+    DAYLIGHT_RESOLVED.get_or_init(|| {
+        ResolvedTheme::from_definition(&crate::config::ThemeDefinition::preset_daylight())
+    })
+}
+
+fn resolve_color(select: impl FnOnce(&ResolvedTheme) -> Rgba, dark_default: Rgba) -> Rgba {
+    if let Some(custom) = active_custom_theme() {
+        select(&custom)
+    } else if !active_preset().is_dark() {
+        select(daylight_resolved())
+    } else {
+        dark_default
     }
 }
 
@@ -543,6 +562,8 @@ pub fn field_deep() -> Rgba {
 pub fn glow_blue() -> Rgba {
     if let Some(custom) = active_custom_theme() {
         custom.glow_blue
+    } else if !is_dark() {
+        rgba(0x0284c718)
     } else {
         rgba(0xc778dd1c) // working / excited — top-left (muted orchid)
     }
@@ -550,6 +571,8 @@ pub fn glow_blue() -> Rgba {
 pub fn glow_pink() -> Rgba {
     if let Some(custom) = active_custom_theme() {
         custom.glow_pink
+    } else if !is_dark() {
+        rgba(0x7c3aed14)
     } else {
         rgba(0xa87ffb15) // thinking / reasoning — top-right (warm violet)
     }
@@ -557,6 +580,8 @@ pub fn glow_pink() -> Rgba {
 pub fn glow_green() -> Rgba {
     if let Some(custom) = active_custom_theme() {
         custom.glow_green
+    } else if !is_dark() {
+        rgba(0x16a34a18)
     } else {
         rgba(0x62c0731a) // available — bottom-left
     }
@@ -616,9 +641,23 @@ pub fn glass_highlight() -> Hsla {
     rgba(0x60606038).into()
 }
 
-/// Subtle 1px hairline border for dark elevated cards (`rgba(255, 255, 255, 0.07)`).
+/// Whether the active theme (custom or built-in preset) is dark.
+pub fn is_dark() -> bool {
+    if let Some(custom) = active_custom_theme() {
+        custom.is_dark
+    } else {
+        active_preset().is_dark()
+    }
+}
+
+/// Subtle 1px hairline border for elevated cards (`rgba(255, 255, 255, 0.07)` on dark themes,
+/// `rgba(0, 0, 0, 0.10)` on light custom themes).
 pub fn hairline_border() -> Hsla {
-    rgba(0xffffff12).into()
+    if is_dark() {
+        rgba(0xffffff12).into()
+    } else {
+        rgba(0x0000001a).into()
+    }
 }
 
 // --- vector status halo indicators ---
@@ -667,13 +706,9 @@ pub fn term_bg() -> Rgba {
         palette_for_preset(active_preset()).term_bg
     }
 }
-/// Default terminal output foreground — crisp primary text (`#ededed`).
+/// Default terminal output foreground — crisp primary text (`#ededed` on dark, `#1f2328` on light).
 pub fn term_fg() -> Rgba {
-    if let Some(custom) = active_custom_theme() {
-        custom.term_fg
-    } else {
-        rgb(0xededed)
-    }
+    resolve_color(|t| t.term_fg, rgb(0xededed))
 }
 /// Resolve a VTE cell `(r, g, b)` tuple to a concrete theme-aware `Rgba`.
 /// Maps `pty::DEFAULT_FG` to `term_fg()` and `pty::DEFAULT_BG` to `term_bg()` so
@@ -698,13 +733,9 @@ pub fn resolve_term_cell_bg(bg_rgb: (u8, u8, u8)) -> Option<Rgba> {
         Some(resolve_term_color(bg_rgb))
     }
 }
-/// The shell prompt (`user@host: cwd$`) — emerald-mint green (`#62c073`).
+/// The shell prompt (`user@host: cwd$`) — emerald-mint green (`#62c073` on dark, `#1a7f37` on light).
 pub fn term_prompt() -> Rgba {
-    if let Some(custom) = active_custom_theme() {
-        custom.term_prompt
-    } else {
-        rgb(0x62c073)
-    }
+    resolve_color(|t| t.term_prompt, rgb(0x62c073))
 }
 pub fn bg_surface() -> Rgba {
     if let Some(custom) = active_custom_theme() {
@@ -744,86 +775,91 @@ pub fn border() -> Rgba {
 
 // --- text tiers ---
 pub fn text() -> Rgba {
-    if let Some(custom) = active_custom_theme() {
-        custom.text_primary
-    } else {
-        rgb(0xededed)
-    }
+    resolve_color(|t| t.text_primary, rgb(0xededed))
 }
 pub fn text_secondary() -> Rgba {
-    if let Some(custom) = active_custom_theme() {
-        custom.text_secondary
-    } else {
-        rgb(0xb4b4b4)
-    }
+    resolve_color(|t| t.text_secondary, rgb(0xb4b4b4))
 }
 pub fn text_muted() -> Rgba {
-    if let Some(custom) = active_custom_theme() {
-        custom.text_muted
-    } else {
-        rgb(0x7a7a7a)
-    }
+    resolve_color(|t| t.text_muted, rgb(0x7a7a7a))
 }
 
 // --- GitHub Semantic Syntax Tokens ---
-pub fn syntax_attribute() -> Rgba { active_custom_theme().map(|t| t.syntax_attribute).unwrap_or_else(|| rgb(0xb392f0)) }
-pub fn syntax_boolean() -> Rgba { active_custom_theme().map(|t| t.syntax_boolean).unwrap_or_else(|| rgb(0x79b8ff)) }
-pub fn syntax_comment() -> Rgba { active_custom_theme().map(|t| t.syntax_comment).unwrap_or_else(|| rgb(0x7e888c)) }
-pub fn syntax_constant() -> Rgba { active_custom_theme().map(|t| t.syntax_constant).unwrap_or_else(|| rgb(0x79b8ff)) }
-pub fn syntax_constructor() -> Rgba { active_custom_theme().map(|t| t.syntax_function).unwrap_or_else(|| rgb(0xb392f0)) }
-pub fn syntax_embedded() -> Rgba { active_custom_theme().map(|t| t.text_primary).unwrap_or_else(|| rgb(0xededed)) }
-pub fn syntax_emphasis() -> Rgba { active_custom_theme().map(|t| t.syntax_variable).unwrap_or_else(|| rgb(0xe1e4e8)) }
-pub fn syntax_enum() -> Rgba { active_custom_theme().map(|t| t.syntax_type).unwrap_or_else(|| rgb(0x79b8ff)) }
-pub fn syntax_function() -> Rgba { active_custom_theme().map(|t| t.syntax_function).unwrap_or_else(|| rgb(0xb392f0)) }
-pub fn syntax_hint() -> Rgba { active_custom_theme().map(|t| t.syntax_comment).unwrap_or_else(|| rgb(0x7e888c)) }
-pub fn syntax_keyword() -> Rgba { active_custom_theme().map(|t| t.syntax_keyword).unwrap_or_else(|| rgb(0xf97583)) }
-pub fn syntax_label() -> Rgba { active_custom_theme().map(|t| t.syntax_function).unwrap_or_else(|| rgb(0xb392f0)) }
-pub fn syntax_link_text() -> Rgba { active_custom_theme().map(|t| t.primary_accent).unwrap_or_else(|| rgb(0x48a0c7)) }
-pub fn syntax_link_uri() -> Rgba { active_custom_theme().map(|t| t.syntax_string).unwrap_or_else(|| rgb(0x9ecbff)) }
-pub fn syntax_number() -> Rgba { active_custom_theme().map(|t| t.syntax_number).unwrap_or_else(|| rgb(0x79b8ff)) }
-pub fn syntax_operator() -> Rgba { active_custom_theme().map(|t| t.syntax_operator).unwrap_or_else(|| rgb(0xf97583)) }
-pub fn syntax_predictive() -> Rgba { active_custom_theme().map(|t| t.text_muted).unwrap_or_else(|| rgb(0x555555)) }
-pub fn syntax_preproc() -> Rgba { active_custom_theme().map(|t| t.syntax_keyword).unwrap_or_else(|| rgb(0xf97583)) }
-pub fn syntax_primary() -> Rgba { active_custom_theme().map(|t| t.syntax_punctuation).unwrap_or_else(|| rgb(0xbbbebf)) }
-pub fn syntax_property() -> Rgba { active_custom_theme().map(|t| t.syntax_type).unwrap_or_else(|| rgb(0x79b8ff)) }
-pub fn syntax_punctuation() -> Rgba { active_custom_theme().map(|t| t.syntax_punctuation).unwrap_or_else(|| rgb(0xbbbebf)) }
-pub fn syntax_delimiter() -> Rgba { active_custom_theme().map(|t| t.syntax_delimiter).unwrap_or_else(|| rgb(0xf97583)) }
-pub fn syntax_list_marker() -> Rgba { active_custom_theme().map(|t| t.syntax_tag).unwrap_or_else(|| rgb(0x85e89d)) }
-pub fn syntax_special() -> Rgba { active_custom_theme().map(|t| t.syntax_keyword).unwrap_or_else(|| rgb(0xf97583)) }
-pub fn syntax_string() -> Rgba { active_custom_theme().map(|t| t.syntax_string).unwrap_or_else(|| rgb(0x9ecbff)) }
-pub fn syntax_string_escape() -> Rgba { active_custom_theme().map(|t| t.syntax_tag).unwrap_or_else(|| rgb(0x85e89d)) }
-pub fn syntax_tag() -> Rgba { active_custom_theme().map(|t| t.syntax_tag).unwrap_or_else(|| rgb(0x85e89d)) }
-pub fn syntax_literal() -> Rgba { active_custom_theme().map(|t| t.syntax_tag).unwrap_or_else(|| rgb(0x85e89d)) }
-pub fn syntax_title() -> Rgba { active_custom_theme().map(|t| t.syntax_type).unwrap_or_else(|| rgb(0x79b8ff)) }
-pub fn syntax_type() -> Rgba { active_custom_theme().map(|t| t.syntax_type).unwrap_or_else(|| rgb(0x79b8ff)) }
-pub fn syntax_variable() -> Rgba { active_custom_theme().map(|t| t.syntax_variable).unwrap_or_else(|| rgb(0xe1e4e8)) }
-pub fn syntax_variable_special() -> Rgba { active_custom_theme().map(|t| t.primary_accent).unwrap_or_else(|| rgb(0xffab70)) }
-pub fn syntax_variant() -> Rgba { active_custom_theme().map(|t| t.syntax_type).unwrap_or_else(|| rgb(0x79b8ff)) }
+pub fn syntax_attribute() -> Rgba { resolve_color(|t| t.syntax_attribute, rgb(0xb392f0)) }
+pub fn syntax_boolean() -> Rgba { resolve_color(|t| t.syntax_boolean, rgb(0x79b8ff)) }
+pub fn syntax_comment() -> Rgba { resolve_color(|t| t.syntax_comment, rgb(0x7e888c)) }
+pub fn syntax_constant() -> Rgba { resolve_color(|t| t.syntax_constant, rgb(0x79b8ff)) }
+pub fn syntax_constructor() -> Rgba { resolve_color(|t| t.syntax_function, rgb(0xb392f0)) }
+pub fn syntax_embedded() -> Rgba { resolve_color(|t| t.text_primary, rgb(0xededed)) }
+pub fn syntax_emphasis() -> Rgba { resolve_color(|t| t.syntax_variable, rgb(0xe1e4e8)) }
+pub fn syntax_enum() -> Rgba { resolve_color(|t| t.syntax_type, rgb(0x79b8ff)) }
+pub fn syntax_function() -> Rgba { resolve_color(|t| t.syntax_function, rgb(0xb392f0)) }
+pub fn syntax_hint() -> Rgba { resolve_color(|t| t.syntax_comment, rgb(0x7e888c)) }
+pub fn syntax_keyword() -> Rgba { resolve_color(|t| t.syntax_keyword, rgb(0xf97583)) }
+pub fn syntax_label() -> Rgba { resolve_color(|t| t.syntax_function, rgb(0xb392f0)) }
+pub fn syntax_link_text() -> Rgba { resolve_color(|t| t.primary_accent, rgb(0x48a0c7)) }
+pub fn syntax_link_uri() -> Rgba { resolve_color(|t| t.syntax_string, rgb(0x9ecbff)) }
+pub fn syntax_number() -> Rgba { resolve_color(|t| t.syntax_number, rgb(0x79b8ff)) }
+pub fn syntax_operator() -> Rgba { resolve_color(|t| t.syntax_operator, rgb(0xf97583)) }
+pub fn syntax_predictive() -> Rgba { resolve_color(|t| t.text_muted, rgb(0x555555)) }
+pub fn syntax_preproc() -> Rgba { resolve_color(|t| t.syntax_keyword, rgb(0xf97583)) }
+pub fn syntax_primary() -> Rgba { resolve_color(|t| t.syntax_punctuation, rgb(0xbbbebf)) }
+pub fn syntax_property() -> Rgba { resolve_color(|t| t.syntax_type, rgb(0x79b8ff)) }
+pub fn syntax_punctuation() -> Rgba { resolve_color(|t| t.syntax_punctuation, rgb(0xbbbebf)) }
+pub fn syntax_delimiter() -> Rgba { resolve_color(|t| t.syntax_delimiter, rgb(0xf97583)) }
+pub fn syntax_list_marker() -> Rgba { resolve_color(|t| t.syntax_tag, rgb(0x85e89d)) }
+pub fn syntax_special() -> Rgba { resolve_color(|t| t.syntax_keyword, rgb(0xf97583)) }
+pub fn syntax_string() -> Rgba { resolve_color(|t| t.syntax_string, rgb(0x9ecbff)) }
+pub fn syntax_string_escape() -> Rgba { resolve_color(|t| t.syntax_tag, rgb(0x85e89d)) }
+pub fn syntax_tag() -> Rgba { resolve_color(|t| t.syntax_tag, rgb(0x85e89d)) }
+pub fn syntax_literal() -> Rgba { resolve_color(|t| t.syntax_tag, rgb(0x85e89d)) }
+pub fn syntax_title() -> Rgba { resolve_color(|t| t.syntax_type, rgb(0x79b8ff)) }
+pub fn syntax_type() -> Rgba { resolve_color(|t| t.syntax_type, rgb(0x79b8ff)) }
+pub fn syntax_variable() -> Rgba { resolve_color(|t| t.syntax_variable, rgb(0xe1e4e8)) }
+pub fn syntax_variable_special() -> Rgba { resolve_color(|t| t.primary_accent, rgb(0xffab70)) }
+pub fn syntax_variant() -> Rgba { resolve_color(|t| t.syntax_type, rgb(0x79b8ff)) }
 
 /// Semantic color for file category icons in the file tree and workspace viewers.
 pub fn file_icon_color_for_path(path: &str) -> Rgba {
     let p = std::path::Path::new(path);
     let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
     let name = p.file_name().and_then(|f| f.to_str()).unwrap_or("").to_lowercase();
+    let dark = is_dark();
 
     match ext.as_str() {
         // Code / Logic
-        "rs" | "go" | "c" | "cpp" | "cc" | "h" | "hpp" | "zig" => rgb(0xb392f0),
-        "ts" | "tsx" | "js" | "jsx" | "py" | "java" | "kt" | "swift" | "rb" | "php" | "lua" => rgb(0x79b8ff),
-        "sh" | "bash" | "zsh" => rgb(0xf97583),
+        "rs" | "go" | "c" | "cpp" | "cc" | "h" | "hpp" | "zig" => {
+            if dark { rgb(0xb392f0) } else { rgb(0x8250df) }
+        }
+        "ts" | "tsx" | "js" | "jsx" | "py" | "java" | "kt" | "swift" | "rb" | "php" | "lua" => {
+            if dark { rgb(0x79b8ff) } else { rgb(0x0550ae) }
+        }
+        "sh" | "bash" | "zsh" => {
+            if dark { rgb(0xf97583) } else { rgb(0xcf222e) }
+        }
         // Prose / Docs
-        "md" | "markdown" | "txt" | "org" | "adoc" | "rst" => rgb(0x85e89d),
+        "md" | "markdown" | "txt" | "org" | "adoc" | "rst" => {
+            if dark { rgb(0x85e89d) } else { rgb(0x116329) }
+        }
         // Config / Data
-        "json" | "toml" | "yaml" | "yml" | "xml" | "ini" | "env" | "lock" | "csv" | "sql" => rgb(0xffab70),
+        "json" | "toml" | "yaml" | "yml" | "xml" | "ini" | "env" | "lock" | "csv" | "sql" => {
+            if dark { rgb(0xffab70) } else { rgb(0x9a6700) }
+        }
         // Web / Styling
-        "html" | "htm" | "css" | "scss" | "sass" | "less" => rgb(0xf97583),
+        "html" | "htm" | "css" | "scss" | "sass" | "less" => {
+            if dark { rgb(0xf97583) } else { rgb(0xcf222e) }
+        }
         // Media / Assets / Binary
-        "png" | "jpg" | "jpeg" | "gif" | "svg" | "ico" | "webp" | "wasm" | "ttf" | "woff" | "woff2" => rgb(0x48a0c7),
+        "png" | "jpg" | "jpeg" | "gif" | "svg" | "ico" | "webp" | "wasm" | "ttf" | "woff" | "woff2" => {
+            if dark { rgb(0x48a0c7) } else { rgb(0x0969da) }
+        }
         _ => {
             if name == "dockerfile" || name == "makefile" || name == "cargo.lock" {
-                rgb(0xffab70)
-            } else {
+                if dark { rgb(0xffab70) } else { rgb(0x9a6700) }
+            } else if dark {
                 rgb(0xbbbebf)
+            } else {
+                rgb(0x4b5563)
             }
         }
     }
@@ -959,6 +995,24 @@ pub fn palette_for_preset(preset: crate::config::ThemePreset) -> PresetPalette {
             info: rgb(0x83a598),
             accent_secondary: rgb(0xd3869b),
         },
+        crate::config::ThemePreset::Daylight => {
+            let d = daylight_resolved();
+            PresetPalette {
+                canvas_base: d.canvas_base,
+                bg_base: d.bg_base,
+                bg_surface: d.bg_surface,
+                bg_surface_raised: d.bg_surface_raised,
+                bg_elevated: d.bg_elevated,
+                input_bg: d.input_bg,
+                term_bg: d.term_bg,
+                border: d.border,
+                success: d.status_success,
+                warning: d.status_warning,
+                error: d.status_error,
+                info: d.status_info,
+                accent_secondary: d.primary_accent,
+            }
+        }
     }
 }
 
@@ -1070,27 +1124,32 @@ pub fn quark_constellation_colors() -> [Rgba; 4] {
 }
 /// Eight-hue diagram/chart palette led by the active theme's semantic tokens.
 pub fn diagram_palette() -> [Rgba; 8] {
+    let (slot5, slot7) = if is_dark() {
+        (rgb(0x2dd4bf), rgb(0xf472b6))
+    } else {
+        (rgb(0x0f766e), rgb(0xbe185d))
+    };
     [
         info(),
         success(),
         warning(),
         accent_secondary(),
         error(),
-        rgb(0x2dd4bf),
+        slot5,
         text_secondary(),
-        rgb(0xf472b6),
+        slot7,
     ]
 }
 pub fn danger() -> Rgba {
     rgb(0xef4444) // standard red — window close-button hover
 }
-/// Markdown link colour in chat — default palette blue #38bdf8, distinct from primary text.
+/// Markdown link colour in chat — default palette blue #38bdf8 on dark, #0969da on light.
 pub fn link() -> Rgba {
-    active_custom_theme().map(|t| t.link).unwrap_or_else(|| rgb(0x38bdf8))
+    resolve_color(|t| t.link, rgb(0x38bdf8))
 }
-/// File link colour in chat — default warm amber #e5c07b, distinct from web links.
+/// File link colour in chat — default warm amber #e5c07b on dark, #9a6700 on light.
 pub fn file_link() -> Rgba {
-    active_custom_theme().map(|t| t.file_link).unwrap_or_else(|| rgb(0xe5c07b))
+    resolve_color(|t| t.file_link, rgb(0xe5c07b))
 }
 pub fn link_hex() -> String {
     let c = link();
@@ -1115,6 +1174,15 @@ pub fn link_active() -> Rgba {
 
 /// Roster chip color for a quark's lifecycle state (the status ramp).
 pub fn quark_state(state: QuarkState) -> Rgba {
+    if !is_dark() {
+        return match state {
+            QuarkState::Ground => rgb(0x52525b),   // zinc-600 — readable neutral on paper
+            QuarkState::Excited => rgb(0x9333ea),  // deep orchid — active
+            QuarkState::Thinking => rgb(0x6d28d9), // deep violet — reasoning
+            QuarkState::Waiting => rgb(0xb45309),  // deep amber — waiting
+            QuarkState::Blocked | QuarkState::Error => rgb(0xdc2626), // deep crimson — conflict/error
+        };
+    }
     match state {
         QuarkState::Ground => rgb(0x8e8e8e),   // neutral pewter gray
         QuarkState::Excited => rgb(0xc778dd),  // muted orchid — active
@@ -1128,6 +1196,14 @@ pub fn quark_state(state: QuarkState) -> Rgba {
 /// (green available · violet/orchid working · amber waiting · red unavailable), distinct
 /// from the [`quark_state`] accent ramp used elsewhere.
 pub fn presence(state: QuarkState) -> Rgba {
+    if !is_dark() {
+        return match state {
+            QuarkState::Ground => rgb(0x15803d), // deep forest green — available
+            QuarkState::Excited | QuarkState::Thinking => rgb(0x6d28d9), // deep violet — working
+            QuarkState::Waiting => rgb(0xb45309), // deep amber — waiting on a decision
+            QuarkState::Blocked | QuarkState::Error => rgb(0xdc2626), // deep crimson — unavailable
+        };
+    }
     match state {
         QuarkState::Ground => rgb(0x62c073), // emerald-mint — available
         QuarkState::Excited | QuarkState::Thinking => rgb(0xa87ffb), // warm violet — working
@@ -1167,18 +1243,47 @@ pub const AUTO_PALETTE: [u32; 12] = [
     0x9333ea, // muted royal purple
 ];
 
+/// High-contrast light-paper counterpart to [`AUTO_PALETTE`] for actor headers
+/// when `!is_dark()` (all 12 slots meet >= 4.5:1 contrast on `#f6f7f9`/`#ffffff`).
+pub const AUTO_PALETTE_LIGHT: [u32; 12] = [
+    0x9333ea, // deep orchid purple
+    0x15803d, // deep forest green
+    0x6d28d9, // deep royal violet
+    0xb45309, // deep warm amber
+    0xcf222e, // deep crimson red
+    0x52525b, // deep zinc slate
+    0x0f766e, // deep teal
+    0x047857, // deep emerald
+    0xc2410c, // deep burnt orange
+    0xbe185d, // deep rose magenta
+    0x1d4ed8, // deep cobalt blue
+    0x7e22ce, // deep plum purple
+];
+
 /// A stable hue for a chat author's header, so who-said-what scans at a glance.
-/// Human/gluon are fixed; quarks cycle through [`AUTO_PALETTE`] by name. This is the
-/// **fallback** — a quark with a custom colour resolves to that instead (see
-/// `ChamberView`/`Chamber::color_for`).
+/// Human/gluon are fixed; quarks cycle through [`AUTO_PALETTE`] (dark) or
+/// [`AUTO_PALETTE_LIGHT`] (light) by name. This is the **fallback** — a quark with a
+/// custom colour resolves to that instead (see `ChamberView`/`Chamber::color_for`).
 pub fn actor_hue(actor: &str) -> Rgba {
+    let dark = is_dark();
     match actor {
-        "human" => rgb(0xededed), // crisp neutral white — the human
-        "gluon" => rgb(0xc778dd), // muted orchid — the system
+        "human" => text(), // primary theme ink — crisp white on dark, dark ink on light
+        "gluon" => {
+            if dark {
+                rgb(0xc778dd) // muted orchid — the system
+            } else {
+                rgb(0x9333ea) // deep orchid — readable on light paper
+            }
+        }
         other => {
+            let palette = if dark {
+                &AUTO_PALETTE
+            } else {
+                &AUTO_PALETTE_LIGHT
+            };
             let idx = (other.bytes().fold(0u32, |a, b| a.wrapping_add(b as u32)) as usize)
-                % AUTO_PALETTE.len();
-            rgb(AUTO_PALETTE[idx])
+                % palette.len();
+            rgb(palette[idx])
         }
     }
 }
@@ -1472,16 +1577,20 @@ mod tests {
         let nord = palette_for_preset(crate::config::ThemePreset::Nord);
         let catppuccin = palette_for_preset(crate::config::ThemePreset::Catppuccin);
         let gruvbox = palette_for_preset(crate::config::ThemePreset::Gruvbox);
+        let daylight = palette_for_preset(crate::config::ThemePreset::Daylight);
 
         assert_ne!(obsidian.canvas_base, oled.canvas_base);
         assert_ne!(obsidian.bg_base, midnight.bg_base);
         assert_ne!(midnight.bg_surface, tokyo.bg_surface);
         assert_ne!(nord.canvas_base, catppuccin.canvas_base);
         assert_ne!(catppuccin.bg_base, gruvbox.bg_base);
+        assert_ne!(obsidian.bg_surface, daylight.bg_surface);
+        assert_ne!(daylight.canvas_base, daylight.bg_surface);
         assert_eq!(oled.canvas_base, rgb(0x000000));
         assert_eq!(nord.success, rgb(0xa3be8c));
         assert_eq!(catppuccin.success, rgb(0xa6e3a1));
         assert_eq!(gruvbox.success, rgb(0xb8bb26));
+        assert_eq!(daylight.bg_surface, rgb(0xffffff));
     }
 
     #[test]
@@ -1834,6 +1943,160 @@ mod tests {
         });
         t1.join().unwrap();
         t2.join().unwrap();
+    }
+
+    #[test]
+    fn test_light_custom_theme_polarity_tokens_for_hairline_and_human_actor() {
+        let _guard = lock_obsidian_theme();
+
+        // Dark Obsidian defaults remain unchanged.
+        assert!(is_dark());
+        assert_eq!(hairline_border(), rgba(0xffffff12).into());
+        assert_eq!(actor_hue("human"), rgb(0xededed));
+
+        // Light custom theme switches polarity, hairline border, and human actor hue.
+        let mut light_def = crate::config::ThemeDefinition::preset_obsidian();
+        light_def.id = "custom-light-polarity".to_string();
+        light_def.name = "Paper Light".to_string();
+        light_def.is_dark = false;
+        light_def.surfaces.canvas_base = "#f8f9fa".to_string();
+        light_def.surfaces.bg_base = "#ffffff".to_string();
+        light_def.text.primary = "#1f2328".to_string();
+
+        set_active_custom_theme(Some(light_def));
+        assert!(!is_dark());
+        let border = hairline_border();
+        assert_eq!(border, rgba(0x0000001a).into());
+        assert!(border.a > 0.05 && border.a < 0.20);
+        assert_eq!(actor_hue("human"), rgb(0x1f2328));
+    }
+
+    #[test]
+    fn test_daylight_preset_tokens_polarity_and_contrast() {
+        let _guard = lock_obsidian_theme();
+
+        set_active_preset(crate::config::ThemePreset::Daylight);
+        assert_eq!(active_preset(), crate::config::ThemePreset::Daylight);
+        assert!(!is_dark(), "Daylight preset must resolve is_dark() == false");
+
+        // Light surface ladder & visible borders.
+        assert_eq!(canvas_base(), rgb(0xeef0f4).into());
+        assert_eq!(bg_base(), rgb(0xf6f7f9));
+        assert_eq!(bg_surface(), rgb(0xffffff));
+        assert_eq!(border(), rgb(0xd0d7de));
+        assert_eq!(hairline_border(), rgba(0x0000001a).into());
+        assert_ne!(glass_card(), glass_surface());
+
+        // High-contrast ink, actor, terminal, and link tokens.
+        assert_eq!(text(), rgb(0x1f2328));
+        assert_eq!(text_secondary(), rgb(0x4b5563));
+        assert_eq!(text_muted(), rgb(0x656d76));
+        assert_ne!(text(), bg_surface());
+        assert_ne!(text_secondary(), text_muted());
+        assert_eq!(actor_hue("human"), rgb(0x1f2328));
+        assert_eq!(term_fg(), rgb(0x1f2328));
+        assert_eq!(term_bg(), rgb(0xf8fafc));
+        assert_ne!(term_fg(), term_bg());
+        assert_eq!(link(), rgb(0x0969da));
+        assert_eq!(file_link(), rgb(0x9a6700));
+
+        // Light syntax tokens resolve from Daylight instead of dark defaults.
+        assert_eq!(syntax_keyword(), rgb(0xcf222e));
+        assert_eq!(syntax_string(), rgb(0x0a3069));
+        assert_eq!(syntax_variable(), rgb(0x24292f));
+        assert_eq!(syntax_embedded(), rgb(0x1f2328));
+        assert_ne!(file_icon_color_for_path("src/main.rs"), rgb(0xb392f0));
+
+        // A custom dark theme overrides Daylight's polarity back to dark.
+        let custom_dark = crate::config::ThemeDefinition::preset_obsidian();
+        set_active_custom_theme(Some(custom_dark));
+        assert!(is_dark());
+        assert_eq!(hairline_border(), rgba(0xffffff12).into());
+    }
+
+    fn relative_luminance(c: Rgba) -> f32 {
+        fn lin(ch: f32) -> f32 {
+            if ch <= 0.04045 {
+                ch / 12.92
+            } else {
+                ((ch + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+    }
+
+    fn contrast_ratio(fg: Rgba, bg: Rgba) -> f32 {
+        let l1 = relative_luminance(fg);
+        let l2 = relative_luminance(bg);
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn test_semantic_palettes_preserve_dark_parity_and_meet_light_contrast() {
+        let _guard = lock_obsidian_theme();
+
+        // Dark mode stays 100% pixel-identical.
+        assert!(is_dark());
+        assert_eq!(quark_state(QuarkState::Ground), rgb(0x8e8e8e));
+        assert_eq!(quark_state(QuarkState::Excited), rgb(0xc778dd));
+        assert_eq!(quark_state(QuarkState::Thinking), rgb(0xa87ffb));
+        assert_eq!(quark_state(QuarkState::Waiting), rgb(0xe5c07b));
+        assert_eq!(quark_state(QuarkState::Blocked), rgb(0xe06c75));
+        assert_eq!(presence(QuarkState::Ground), rgb(0x62c073));
+        assert_eq!(presence(QuarkState::Excited), rgb(0xa87ffb));
+        assert_eq!(presence(QuarkState::Waiting), rgb(0xe5c07b));
+        assert_eq!(presence(QuarkState::Error), rgb(0xe06c75));
+        assert_eq!(actor_hue("gluon"), rgb(0xc778dd));
+        let dark_diagram = diagram_palette();
+        assert_eq!(dark_diagram[5], rgb(0x2dd4bf));
+        assert_eq!(dark_diagram[7], rgb(0xf472b6));
+
+        // Daylight light mode switches to WCAG-readable deep hues.
+        set_active_preset(crate::config::ThemePreset::Daylight);
+        assert!(!is_dark());
+        let paper = bg_base();
+        let surface = bg_surface();
+
+        for state in [
+            QuarkState::Ground,
+            QuarkState::Excited,
+            QuarkState::Thinking,
+            QuarkState::Waiting,
+            QuarkState::Blocked,
+            QuarkState::Error,
+        ] {
+            let qs = quark_state(state);
+            assert!(
+                contrast_ratio(qs, paper) >= 4.5 && contrast_ratio(qs, surface) >= 4.5,
+                "quark_state({state:?}) failed >=4.5:1 light contrast"
+            );
+            let pr = presence(state);
+            assert!(
+                contrast_ratio(pr, paper) >= 4.5 && contrast_ratio(pr, surface) >= 4.5,
+                "presence({state:?}) failed >=4.5:1 light contrast"
+            );
+        }
+
+        let gluon = actor_hue("gluon");
+        assert_ne!(gluon, rgb(0xc778dd));
+        assert!(contrast_ratio(gluon, paper) >= 4.5);
+        for &hex in &AUTO_PALETTE_LIGHT {
+            let c = rgb(hex);
+            assert!(
+                contrast_ratio(c, paper) >= 4.5 && contrast_ratio(c, surface) >= 4.5,
+                "AUTO_PALETTE_LIGHT {hex:#08x} failed >=4.5:1 light contrast"
+            );
+        }
+        // Exercise quark name hashing path under light mode.
+        let agy_light = actor_hue("acp-agy");
+        assert!(AUTO_PALETTE_LIGHT.iter().any(|&h| rgb(h) == agy_light));
+
+        let light_diagram = diagram_palette();
+        assert_eq!(light_diagram[5], rgb(0x0f766e));
+        assert_eq!(light_diagram[7], rgb(0xbe185d));
+        assert!(contrast_ratio(light_diagram[5], paper) >= 4.5);
+        assert!(contrast_ratio(light_diagram[7], paper) >= 4.5);
     }
 }
 

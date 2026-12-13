@@ -289,6 +289,17 @@ impl Chamber {
         }
     }
 
+    /// Change the Chat tab's role/severity quick-filter pill (`All` / `Human` / `Quarks` / `Errors`).
+    pub(super) fn set_chat_role_filter(
+        &mut self,
+        role: crate::model::ChatRoleFilter,
+        cx: &mut Context<Self>,
+    ) {
+        if self.list_caches.set_chat_role(role, &self.view.messages) {
+            cx.notify();
+        }
+    }
+
     /// Change the Log tab's text query and/or kind pill. In memory only.
     pub(super) fn set_log_filter(
         &mut self,
@@ -308,8 +319,9 @@ impl Chamber {
         self.log_search_input.update(cx, |s, cx| s.set_value("", window, cx));
     }
 
-    /// Ctrl+F: on Chat, focus the composer holding `/find <current query>`; on Log,
-    /// focus the Log search box. Inside the terminal the chord belongs to the shell.
+    /// Ctrl+F: on Chat, toggle/focus the dedicated inline Chat Find bar without
+    /// clobbering any unsent composer draft in `self.input`; on Log, focus the
+    /// Log search box. Inside the terminal the chord belongs to the shell.
     pub(super) fn find_in_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.terminal_focus.is_focused(window) {
             cx.propagate();
@@ -322,23 +334,41 @@ impl Chamber {
             }
             ChatTab::Chat | ChatTab::Stats => {
                 self.chat_tab = ChatTab::Chat;
-                let current = self.input.read(cx).value().to_string();
-                if crate::text::find_query(&current).is_some() {
-                    window.focus(&self.input.focus_handle(cx), cx);
-                    cx.notify();
-                } else {
-                    let prefill = format!("/find {}", self.list_caches.chat_query());
-                    self.prefill_chat_input(&prefill, window, cx);
+                let is_focused = self.chat_search_input.focus_handle(cx).is_focused(window);
+                match chat_search_toggle_action(self.chat_search_open, is_focused) {
+                    ChatSearchToggleAction::OpenAndFocus => {
+                        self.chat_search_open = true;
+                        let existing_query = self.list_caches.chat_query().to_string();
+                        if !existing_query.is_empty()
+                            && self.chat_search_input.read(cx).value().is_empty()
+                        {
+                            self.chat_search_input
+                                .update(cx, |s, cx| s.set_value(existing_query, window, cx));
+                        }
+                        window.focus(&self.chat_search_input.focus_handle(cx), cx);
+                        cx.notify();
+                    }
+                    ChatSearchToggleAction::FocusExisting => {
+                        window.focus(&self.chat_search_input.focus_handle(cx), cx);
+                        cx.notify();
+                    }
+                    ChatSearchToggleAction::CloseAndRestoreComposer => {
+                        self.clear_chat_filter(window, cx);
+                        window.focus(&self.input.focus_handle(cx), cx);
+                        cx.notify();
+                    }
                 }
             }
         }
     }
 
-    /// Whether a chat search is active — either a non-empty query or a `/find`/`/search`
-    /// prefix sitting in the composer (such as right after `Ctrl+F` or backspacing the query).
+    /// Whether a chat search is active — the inline Chat Find bar is open, a non-empty
+    /// chat query or role filter is applied, or a legacy `/find`/`/search` prefix sits in the composer.
     pub(super) fn has_active_chat_find(&self, cx: &App) -> bool {
-        !self.list_caches.chat_query().is_empty()
-            || crate::text::find_query(&self.input.read(cx).value()).is_some()
+        self.chat_search_open
+            || self.list_caches.has_chat_filter()
+            || !self.chat_search_input.read(cx).value().is_empty()
+            || should_clear_composer_on_chat_find_dismiss(&self.input.read(cx).value())
     }
 
     /// Whether the Event Log has an active text query, kind pill, or non-empty search box.
@@ -347,17 +377,88 @@ impl Chamber {
             || !self.log_search_input.read(cx).value().is_empty()
     }
 
-    /// Esc / the pill's Clear: drop the chat filter, and the `/find` line with it.
+    /// Esc / close button: drop the chat filter and close the inline search bar.
+    /// Never clobbers an unsent draft in `self.input` (only clears `self.input`
+    /// if it literally contains a legacy `/find` or `/search` command).
     pub(super) fn clear_chat_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_open = self.chat_search_open;
+        self.chat_search_open = false;
+        let had_search_value = !self.chat_search_input.read(cx).value().is_empty();
+        if had_search_value {
+            self.chat_search_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
         let current = self.input.read(cx).value().to_string();
-        let cleared_prefix = crate::text::find_query(&current).is_some();
+        let cleared_prefix = should_clear_composer_on_chat_find_dismiss(&current);
         if cleared_prefix {
             self.input.update(cx, |s, cx| s.set_value("", window, cx));
         }
         self.set_chat_filter("", cx);
-        if cleared_prefix {
+        self.set_chat_role_filter(crate::model::ChatRoleFilter::All, cx);
+        if was_open || had_search_value || cleared_prefix {
             cx.notify();
         }
+    }
+
+    /// Clear the inline Chat Find query & role filter while keeping the search bar open and focused.
+    pub(super) fn clear_chat_search_query_keep_open(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.chat_search_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.set_chat_filter("", cx);
+        self.set_chat_role_filter(crate::model::ChatRoleFilter::All, cx);
+        window.focus(&self.chat_search_input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// One-click titlebar light/dark toggle: switches from any dark theme into
+    /// `ThemePreset::Daylight` (`Daylight Paper`), or restores `self.last_dark_preset`
+    /// when currently in a light theme.
+    pub(super) fn toggle_theme_polarity(&mut self, cx: &mut Context<Self>) {
+        let currently_dark = theme::is_dark();
+        if currently_dark && self.prefs.custom_theme.is_none() {
+            if let Some(active) = self.prefs.theme_preset.filter(|p| p.is_dark()) {
+                self.last_dark_preset = active;
+            }
+        }
+        let next = next_theme_polarity_preset(currently_dark, self.last_dark_preset);
+        self.prefs.theme_preset = Some(next);
+        self.prefs.custom_theme = None;
+        Self::apply_theme_and_typography(cx, &self.prefs);
+        self.save_prefs_in_background(cx);
+        self.show_toast(
+            toasts::ToastKind::Success,
+            format!("Theme set to {}", next.label()),
+            Some(3),
+            cx,
+        );
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    /// Scroll the Chat list cleanly back to the bottom tail (used by the floating
+    /// "Jump to latest" pill).
+    pub(super) fn scroll_chat_to_latest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.list_caches.chat_state().scroll_to_end();
+        let (chat_state, _last) = self.list_caches.deferred_chat_scroll_end();
+        window.on_next_frame(move |_, _| {
+            chat_state.scroll_to_end();
+        });
+        cx.notify();
+    }
+
+    /// Scroll the Event Log list cleanly back to the bottom tail (used by the
+    /// floating "Jump to latest" pill).
+    pub(super) fn scroll_log_to_latest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.list_caches.log_state().scroll_to_end();
+        let log_state = self.list_caches.log_state().clone();
+        window.on_next_frame(move |_, _| {
+            log_state.scroll_to_end();
+        });
+        cx.notify();
     }
 
     /// Re-project the field and bring `chat_list_state`/`log_list_state`/
@@ -1170,6 +1271,7 @@ impl Chamber {
             }
             "projects" => {
                 self.project_switcher_open = true;
+                self.refresh_wsl_distros_in_background(cx);
                 cx.notify();
                 true
             }
@@ -2493,6 +2595,9 @@ impl Chamber {
                         cx,
                     );
                 } else if let Some(preset) = crate::config::ThemePreset::from_str(trimmed) {
+                    if preset.is_dark() {
+                        self.last_dark_preset = preset;
+                    }
                     self.prefs.theme_preset = Some(preset);
                     self.prefs.custom_theme = None;
                     Self::apply_theme_and_typography(cx, &self.prefs);
@@ -3991,7 +4096,46 @@ impl Chamber {
     /// Toggle the quick project switcher overlay (Ctrl+O / Cmd+O / /projects).
     pub(super) fn toggle_project_switcher(&mut self, cx: &mut Context<Self>) {
         self.project_switcher_open = !self.project_switcher_open;
+        if self.project_switcher_open {
+            self.refresh_wsl_distros_in_background(cx);
+        }
         cx.notify();
+    }
+
+    /// Toggle the Keyboard Shortcuts legend overlay (Ctrl+/ / Cmd+/).
+    pub(super) fn toggle_shortcuts(&mut self, cx: &mut Context<Self>) {
+        self.shortcuts_open = toggle_shortcuts_open(self.shortcuts_open);
+        cx.notify();
+    }
+
+    /// Returns true if any full-window modal/overlay is currently open.
+    pub(super) fn has_open_modal_overlay(&self) -> bool {
+        self.settings_open
+            || self.info_panel.is_some()
+            || self.about_open
+            || self.changelog_open
+            || self.app_menu_open
+            || self.process_manager_open
+            || self.repl_overlay_open
+            || self.project_switcher_open
+            || self.shortcuts_open
+    }
+
+    /// Closes all open full-window modals/overlays, returning `true` if any was open.
+    pub(super) fn close_open_modal_overlays(&mut self) -> bool {
+        if !self.has_open_modal_overlay() {
+            return false;
+        }
+        self.settings_open = false;
+        self.info_panel = None;
+        self.about_open = false;
+        self.changelog_open = false;
+        self.app_menu_open = false;
+        self.process_manager_open = false;
+        self.repl_overlay_open = false;
+        self.project_switcher_open = false;
+        dismiss_shortcuts_overlay(&mut self.shortcuts_open);
+        true
     }
 
     /// Global keyboard dismiss (Escape): drops active completions, closes open modals
@@ -4001,23 +4145,7 @@ impl Chamber {
             cx.notify();
             return;
         }
-        if self.settings_open
-            || self.info_panel.is_some()
-            || self.about_open
-            || self.changelog_open
-            || self.app_menu_open
-            || self.process_manager_open
-            || self.repl_overlay_open
-            || self.project_switcher_open
-        {
-            self.settings_open = false;
-            self.info_panel = None;
-            self.about_open = false;
-            self.changelog_open = false;
-            self.app_menu_open = false;
-            self.process_manager_open = false;
-            self.repl_overlay_open = false;
-            self.project_switcher_open = false;
+        if self.close_open_modal_overlays() {
             cx.notify();
             return;
         }
@@ -5689,6 +5817,22 @@ pub(super) fn toggle_process_manager_open(current: bool) -> bool {
     !current
 }
 
+/// Pure decision half of `toggle_shortcuts`: flips `shortcuts_open`.
+pub(super) fn toggle_shortcuts_open(current: bool) -> bool {
+    !current
+}
+
+/// Pure Escape-dismiss transition for the shortcuts overlay, returning `true` if
+/// the overlay was open and closed.
+pub(super) fn dismiss_shortcuts_overlay(shortcuts_open: &mut bool) -> bool {
+    if *shortcuts_open {
+        *shortcuts_open = false;
+        true
+    } else {
+        false
+    }
+}
+
 /// Pure decision half of [`Chamber::sync_view`]: whether reprojecting into
 /// `new_messages` is a pure append — safe to splice — rather than a wholesale field
 /// swap or a shrink, which must fall back to a full resync.
@@ -5969,6 +6113,23 @@ mod tests {
     fn toggle_process_manager_open_flips_state() {
         assert!(toggle_process_manager_open(false));
         assert!(!toggle_process_manager_open(true));
+    }
+
+    #[test]
+    fn shortcuts_overlay_toggle_and_escape_dismiss_transitions() {
+        let mut open = false;
+        assert!(!dismiss_shortcuts_overlay(&mut open));
+        assert!(!open);
+
+        open = toggle_shortcuts_open(open);
+        assert!(open);
+        assert!(dismiss_shortcuts_overlay(&mut open));
+        assert!(!open);
+
+        open = toggle_shortcuts_open(open);
+        assert!(open);
+        open = toggle_shortcuts_open(open);
+        assert!(!open);
     }
 
     #[test]
@@ -8432,4 +8593,71 @@ pub(super) fn apply_github_refresh_results(
     } else {
         Some(errors.join(" | "))
     };
+}
+
+/// Pure state transition for `Ctrl+F` in the Chat tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ChatSearchToggleAction {
+    /// Inline Chat Find bar is closed: open and focus it without mutating `self.input`.
+    OpenAndFocus,
+    /// Inline Chat Find bar is already open, but focus is elsewhere: focus the search box.
+    FocusExisting,
+    /// Inline Chat Find bar is open and already focused: close, clear filter, and restore focus to composer.
+    CloseAndRestoreComposer,
+}
+
+pub(super) fn chat_search_toggle_action(
+    is_open: bool,
+    is_focused: bool,
+) -> ChatSearchToggleAction {
+    if !is_open {
+        ChatSearchToggleAction::OpenAndFocus
+    } else if is_focused {
+        ChatSearchToggleAction::CloseAndRestoreComposer
+    } else {
+        ChatSearchToggleAction::FocusExisting
+    }
+}
+
+/// Returns `true` only when the composer holds a legacy `/find` or `/search` command,
+/// ensuring dismissing Chat Find never clobbers an unsent user draft in `self.input`.
+pub(super) fn should_clear_composer_on_chat_find_dismiss(composer_text: &str) -> bool {
+    crate::text::find_query(composer_text).is_some()
+}
+
+/// Pure polarity toggle target: dark -> `Daylight`, light -> remembered dark preset
+/// (falling back to `Obsidian` if `last_dark_preset` was somehow non-dark).
+pub(super) fn next_theme_polarity_preset(
+    is_currently_dark: bool,
+    last_dark_preset: crate::config::ThemePreset,
+) -> crate::config::ThemePreset {
+    if is_currently_dark {
+        crate::config::ThemePreset::Daylight
+    } else if last_dark_preset.is_dark() {
+        last_dark_preset
+    } else {
+        crate::config::ThemePreset::Obsidian
+    }
+}
+
+#[cfg(test)]
+mod theme_polarity_tests {
+    use super::*;
+    use crate::config::ThemePreset;
+
+    #[test]
+    fn next_theme_polarity_preset_toggles_between_daylight_and_last_dark() {
+        assert_eq!(
+            next_theme_polarity_preset(true, ThemePreset::Tokyo),
+            ThemePreset::Daylight
+        );
+        assert_eq!(
+            next_theme_polarity_preset(false, ThemePreset::Tokyo),
+            ThemePreset::Tokyo
+        );
+        assert_eq!(
+            next_theme_polarity_preset(false, ThemePreset::Daylight),
+            ThemePreset::Obsidian
+        );
+    }
 }

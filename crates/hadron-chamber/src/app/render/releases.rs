@@ -23,6 +23,51 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.94",
+        date: Some("2026-12-12"),
+        added: &[
+            "Visualiser Evolution — Daylight Paper Parity & Polarity-Aware Palettes (hadron-chamber): Added SwarmCanvasPalette::for_theme() and NucleusCanvasPalette::for_theme() (zero 0xffffff literals or double-alpha strokes), diagram_palette Dependencies layer badges, #swarm-3d-legend, empty-canvas click deselect, contextual Nucleus HUD focus labels, hover tooltips, persistent scrollbars across Nucleus Graph and #crate-inspector-drawer, and consolidated SSOT source guards",
+        ],
+        changed: &[
+            "Visualiser & Interactive Canvas SSOT Widget & Narrow-Pane Unification (hadron-chamber): Unified vis-mode-bar, Nucleus filter pills, HUD/remediation/close chip buttons, empty states (with Show All Notes recovery), canvas.rs glass_card/hairline_border chrome, and vector icons (removing raw glyphs); added 360px narrow-pane wrapping, clamped Dependencies cards, and deterministic alphabetical sorting across crates, dependencies, modules, and Nucleus notes",
+        ],
+        fixed: &[
+            "Processes Modal Scroll Viewport Height Collapse (hadron-chamber): Fixed process_scroll_viewport in overlays.rs so Taffy computes content height up to 400px inside the auto-height modal card instead of collapsing to 0px, backed by a gpui::TestAppContext layout regression test",
+            "Nucleus Graph Preview Collapse Guard, Orbit Reset & HUD Containment (hadron-chamber): Guarded #nucleus-preview-* with min_h(72px) inside a scrollable inspector against stacked orphan/dead-link banners, restored orbit yaw/pitch and cleared selection on Reset, and fixed HUD copy and narrow-pane containment",
+        ],
+    },
+    Release {
+        version: "0.33.93",
+        date: Some("2026-12-12"),
+        added: &[
+            "Processes Modal UI Overhaul (hadron-chamber): Added in-memory ProcessFilter capsule tabs (All, Live OS, Quarks, PTY & Child) with Reset filter empty-state recovery, persistent processes_scroll scrollbar, tokenized Live OS / Standby / Total RSS summary chips, two-line non-overflowing rows with semantic process_status_palette pills, wrapped mono metadata chips, child subprocess indentation, semantic chip_button controls with tooltips, and an Esc footer",
+            "Git 3-Way Diff Quick-Action (hadron-chamber): Added a Browse Branches chip button inside the Git > 3-Way Diff empty state jumping directly to the Branches tab when no branch is selected",
+        ],
+        changed: &[
+            "Settings Sidebar Alignment & Panel Polish (hadron-chamber): Unified General with Providers, Skills, Schedules, Gate Rules, Human, and Quarks on one vertical axis, nested Appearance/Execution/Environment inside a left-rail tree guide beneath General, and added a structured settings_header_meta panel header + footer divider",
+            "3-Line App Menu Ellipsis Cleanup (hadron-chamber): Removed trailing ellipsis dots from Open Workspace, Rename Session, Settings, Check for Updates, and all update status items across app_menu_dropdown and app_menu_overlay",
+        ],
+        fixed: &[
+            "Top-Aligned Git 3-Way Diff & Changes Parity (hadron-chamber): Replaced centered 3-Way Diff empty/loading wrappers and plain-text working-diff loading state with top-aligned widgets::empty_state cards sharing identical px_3().pb_3() inset across all Git subtabs",
+        ],
+    },
+    Release {
+        version: "0.33.92",
+        date: Some("2026-12-12"),
+        added: &[
+            "Daylight Paper Light Theme, Polarity Toggle & Visual Swatch Grid (hadron-chamber): Added built-in Daylight Paper light preset (ThemePreset::ALL = 8), SyntaxPalette::default_light, polarity-aware syntax/ThemeMode/file icons, complete WCAG >=4.5:1 light palettes (hairline_border, quark_state, presence, actor_hue, diagram_palette, Git Graph LANE_COLORS_LIGHT), Settings 3-swatch preset grid, and titlebar + Ctrl+Shift+L light/dark polarity toggle preserving last_dark_preset",
+            "Keyboard Shortcuts Modal (Ctrl+/), Titlebar Quick-Actions & Folded-Rail Discoverability (hadron-chamber): Added SSOT SHORTCUT_GROUPS modal (Ctrl+/ + titlebar button + App Menu + Esc dismissal), clickable in-memory titlebar workspace/branch + active-quark context pill (Ctrl+O), folded Roster avatar status tooltips & click-to-inspect, and chrome hover tooltips",
+            "Inline Chat Find, Role Filter Chips, Empty-Filter Recovery & Jump-to-Latest Counters (hadron-chamber): Added non-clobbering inline Chat Find (Ctrl+F), typed ChatRoleFilter (All/Human/Quarks/Errors) inside FieldListCaches, SSOT empty-state recovery with one-click Clear filters, and floating Chat & Event Log Jump-to-Latest pills with O(visible) below-viewport counts",
+            "Git Diff Gutters, Bulk Expand/Collapse, File Actions & Inspector Live Badges (hadron-chamber): Added old/new diff line-number gutters, Expand/Collapse All, Copy Path & Open File actions, strictly in-memory Inspector tab count badges/tooltips (Terminal, Git, Mission), and dynamic configured nucleus_budget_kb tooltip in Roster",
+        ],
+        changed: &[
+            "Off-Thread WSL Distro Cache & Gatekeeper Precision (hadron-chamber, hadron-gatekeeper): Cached WSL distros off-thread in FieldPoll/reload and promoted list_installed_wsl_distros( into InvariantLinter; scoped RedTeamAuditor font_family comma checks to quoted strings, updated liveness to skip refactored pub symbols while tracking old_cfg_test on - lines, and removed unwired filter_chat_message_indices",
+        ],
+        fixed: &[
+            "Eval Turn-Latency Pairing & Parallel flock Test Race (hadron-gluon, hadron-chamber): Paired eval turn latencies by (quark, turn_id) with reboot-cleared untagged fallback, and unlocked libc::flock(LOCK_UN) before drop in probe_gluon_running test to eliminate parallel fork() races",
+        ],
+    },
+    Release {
         version: "0.33.91",
         date: Some("2026-12-11"),
         added: &[],

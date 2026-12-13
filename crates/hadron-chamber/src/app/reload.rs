@@ -481,6 +481,7 @@ pub(super) struct FieldPoll {
     pub(super) repo_team: Option<Team>,
     pub(super) global_team: Option<Team>,
     pub(super) is_over_budget: bool,
+    pub(super) nucleus_budget_kb: usize,
     pub(super) custom_skill_ids: Option<Vec<String>>,
     pub(super) skill_corpus: Option<Vec<hadron_gluon::skills::ResolvedSkill>>,
     pub(super) custom_themes: Option<Vec<crate::config::ThemeDefinition>>,
@@ -579,6 +580,7 @@ impl FieldPoll {
             root,
             hadron_gluon::nucleus_status::resolve_budget_bytes(budget_team),
         );
+        let nucleus_budget_kb = super::providers::nucleus_budget_kb_for(budget_team);
         let custom_skill_ids =
             gather_custom_skill_ids_for_poll(root, do_workspace_scan, skills_loaded_yet);
         let skill_corpus =
@@ -647,6 +649,7 @@ impl FieldPoll {
             repo_team,
             global_team,
             is_over_budget,
+            nucleus_budget_kb,
             custom_skill_ids,
             skill_corpus,
             custom_themes,
@@ -885,6 +888,26 @@ impl super::Chamber {
         .detach();
     }
 
+    /// Probe installed WSL distributions off the UI thread and cache them on `Chamber`.
+    ///
+    /// Executed strictly inside `cx.background_executor().spawn(...)` so `selector.rs`
+    /// and `overlays.rs` never invoke `wsl.exe` on the GPUI render thread.
+    pub(super) fn refresh_wsl_distros_in_background(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let distros = cx.background_executor().spawn(async move {
+                crate::wsl::list_installed_wsl_distros()
+            })
+            .await;
+            let _ = this.update(cx, |chamber, cx| {
+                if chamber.cached_wsl_distros != distros {
+                    chamber.cached_wsl_distros = distros;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Apply a background-gathered [`ScheduleSnapshot`] into in-memory Chamber state.
     pub(super) fn apply_schedule_snapshot(&mut self, snap: ScheduleSnapshot) -> bool {
         let mut changed = false;
@@ -1032,6 +1055,10 @@ impl super::Chamber {
 
         if poll.is_over_budget != self.nucleus_over_budget {
             self.nucleus_over_budget = poll.is_over_budget;
+            changed = true;
+        }
+        if poll.nucleus_budget_kb != self.nucleus_budget_kb {
+            self.nucleus_budget_kb = poll.nucleus_budget_kb;
             changed = true;
         }
         if let Some(skill_ids) = poll.custom_skill_ids {
@@ -2480,6 +2507,15 @@ mod tests {
             assert!(
                 probe_gluon_running(&field_path),
                 "exclusively flocked gluon.lock must report running"
+            );
+            // Explicitly unlock before closing: parallel tests (e.g. PTY spawns)
+            // fork() in the same process, and a pre-exec child momentarily inherits
+            // a duplicate fd to this open file description, keeping flock held
+            // across close(fd) until execve(). LOCK_UN releases it immediately.
+            assert_eq!(
+                unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN) },
+                0,
+                "test should release exclusive flock on gluon.lock"
             );
             drop(lock_file);
             assert!(

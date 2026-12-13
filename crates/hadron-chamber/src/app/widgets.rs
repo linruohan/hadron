@@ -104,14 +104,34 @@ impl RenderOnce for AppMenuButton {
 }
 
 /// Pure in-memory label for the App Menu's `Rename` item, surfacing the live session's
-/// current name (explicit `/rename` or inferred) with zero disk I/O.
+/// current name (explicit `/rename` or inferred) with zero disk I/O and no trailing ellipsis.
 pub(super) fn rename_menu_label(events: &[hadron_lattice::Event]) -> String {
     match hadron_lattice::resolve_session_name(events) {
         Some(name) => {
             let display = hadron_lattice::truncate_title(&name, 32);
-            format!("Rename \"{display}\"…")
+            format!("Rename \"{display}\"")
         }
-        None => "Rename Session…".to_string(),
+        None => "Rename Session".to_string(),
+    }
+}
+
+/// Pure in-memory label for the App Menu's update item without trailing ellipsis dots.
+pub(super) fn update_menu_label(state: &crate::app::UpdateState) -> String {
+    match state {
+        crate::app::UpdateState::Available { version, .. } => {
+            format!("Update to v{version}")
+        }
+        crate::app::UpdateState::PendingBuild { version } => {
+            format!("Building v{version}")
+        }
+        crate::app::UpdateState::Installing { version } => {
+            format!("Installing v{version}")
+        }
+        crate::app::UpdateState::Installed { version } => {
+            format!("v{version} installed — restarting")
+        }
+        crate::app::UpdateState::Checking => "Checking for Updates".to_string(),
+        _ => "Check for Updates".to_string(),
     }
 }
 
@@ -126,32 +146,18 @@ fn app_menu_dropdown(view: Entity<Chamber>) -> impl IntoElement {
             let rename = view.clone();
             let settings = view.clone();
             let about = view.clone();
+            let shortcuts = view.clone();
             let changelog = view.clone();
             let check_update = view.clone();
             let (changelog_unread, rename_label, update_label) = {
                 let chamber = view.read(cx);
                 let unread = chamber.has_unread_changelog();
                 let rename_label = rename_menu_label(&chamber.events);
-                let update_label = match &chamber.update_state {
-                    crate::app::UpdateState::Available { version, .. } => {
-                        format!("Update to v{}…", version)
-                    }
-                    crate::app::UpdateState::PendingBuild { version } => {
-                        format!("Building v{}…", version)
-                    }
-                    crate::app::UpdateState::Installing { version } => {
-                        format!("Installing v{}…", version)
-                    }
-                    crate::app::UpdateState::Installed { version } => {
-                        format!("v{} installed — restarting…", version)
-                    }
-                    crate::app::UpdateState::Checking => "Checking for Updates…".to_string(),
-                    _ => "Check for Updates…".to_string(),
-                };
+                let update_label = update_menu_label(&chamber.update_state);
                 (unread, rename_label, update_label)
             };
             menu.item(
-                PopupMenuItem::new("Open Workspace…").on_click(move |_, _, cx| {
+                PopupMenuItem::new("Open Workspace").on_click(move |_, _, cx| {
                     open_workspace.update(cx, |this, cx| this.toggle_project_switcher(cx));
                 }),
             )
@@ -238,7 +244,7 @@ fn app_menu_dropdown(view: Entity<Chamber>) -> impl IntoElement {
             })
             .separator()
             .item(
-                PopupMenuItem::new("Settings…").on_click(move |_, window, cx| {
+                PopupMenuItem::new("Settings").on_click(move |_, window, cx| {
                     settings.update(cx, |this, cx| this.open_settings(window, cx));
                 }),
             )
@@ -253,6 +259,11 @@ fn app_menu_dropdown(view: Entity<Chamber>) -> impl IntoElement {
                 })
                 .on_click(move |_, _, cx| {
                     changelog.update(cx, |this, cx| this.open_changelog(cx));
+                }),
+            )
+            .item(
+                PopupMenuItem::new("Keyboard Shortcuts (Ctrl+/)").on_click(move |_, _, cx| {
+                    shortcuts.update(cx, |this, cx| this.toggle_shortcuts(cx));
                 }),
             )
             .item(
@@ -1466,16 +1477,27 @@ fn rgba_hex(c: gpui::Rgba) -> String {
     format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
 }
 
-/// Syntax highlight theme dynamically synchronized with Chamber's active `theme::syntax_*()` tokens.
+/// Syntax highlight theme dynamically synchronized with Chamber's active `theme::syntax_*()` tokens
+/// and `theme::is_dark()` polarity.
 pub(super) fn github_syntax_theme() -> std::sync::Arc<gpui_component::highlighter::HighlightTheme> {
+    let is_dark = theme::is_dark();
+    let theme_name = if is_dark {
+        "GitHub Dark (Custom)"
+    } else {
+        "GitHub Light (Custom)"
+    };
+    let appearance = if is_dark { "dark" } else { "light" };
     let att = rgba_hex(theme::syntax_attribute());
     let boolean = rgba_hex(theme::syntax_boolean());
     let cmt = rgba_hex(theme::syntax_comment());
     let cst = rgba_hex(theme::syntax_constant());
+    let embedded = rgba_hex(theme::text());
     let func = rgba_hex(theme::syntax_function());
     let kw = rgba_hex(theme::syntax_keyword());
+    let link_text = rgba_hex(theme::info());
     let num = rgba_hex(theme::syntax_number());
     let op = rgba_hex(theme::syntax_operator());
+    let predictive = rgba_hex(theme::text_muted());
     let punc = rgba_hex(theme::syntax_punctuation());
     let del = rgba_hex(theme::syntax_delimiter());
     let str_col = rgba_hex(theme::syntax_string());
@@ -1486,8 +1508,8 @@ pub(super) fn github_syntax_theme() -> std::sync::Arc<gpui_component::highlighte
 
     let json = format!(
         r##"{{
-            "name": "GitHub Dark (Custom)",
-            "appearance": "dark",
+            "name": "{theme_name}",
+            "appearance": "{appearance}",
             "style": {{
                 "syntax": {{
                     "attribute": {{ "color": "{att}" }},
@@ -1496,7 +1518,7 @@ pub(super) fn github_syntax_theme() -> std::sync::Arc<gpui_component::highlighte
                     "comment.doc": {{ "color": "{cmt}" }},
                     "constant": {{ "color": "{cst}" }},
                     "constructor": {{ "color": "{func}" }},
-                    "embedded": {{ "color": "#edededff" }},
+                    "embedded": {{ "color": "{embedded}" }},
                     "emphasis": {{ "color": "{var}", "font_style": "italic" }},
                     "emphasis.strong": {{ "color": "{var}", "font_weight": 700 }},
                     "enum": {{ "color": "{ty}" }},
@@ -1504,11 +1526,11 @@ pub(super) fn github_syntax_theme() -> std::sync::Arc<gpui_component::highlighte
                     "hint": {{ "color": "{cmt}" }},
                     "keyword": {{ "color": "{kw}" }},
                     "label": {{ "color": "{func}" }},
-                    "link_text": {{ "color": "#48a0c7ff" }},
+                    "link_text": {{ "color": "{link_text}" }},
                     "link_uri": {{ "color": "{str_col}" }},
                     "number": {{ "color": "{num}" }},
                     "operator": {{ "color": "{op}" }},
-                    "predictive": {{ "color": "#555555ff" }},
+                    "predictive": {{ "color": "{predictive}" }},
                     "preproc": {{ "color": "{kw}" }},
                     "primary": {{ "color": "{punc}" }},
                     "property": {{ "color": "{ty}" }},
@@ -1519,7 +1541,7 @@ pub(super) fn github_syntax_theme() -> std::sync::Arc<gpui_component::highlighte
                     "punctuation.special": {{ "color": "{kw}" }},
                     "string": {{ "color": "{str_col}" }},
                     "string.escape": {{ "color": "{tag}", "font_weight": 700 }},
-                    "string.regex": {{ "color": "#dbedffff" }},
+                    "string.regex": {{ "color": "{str_col}" }},
                     "string.special": {{ "color": "{ty}" }},
                     "string.special.symbol": {{ "color": "{ty}" }},
                     "tag": {{ "color": "{tag}" }},
@@ -1541,7 +1563,11 @@ pub(super) fn github_syntax_theme() -> std::sync::Arc<gpui_component::highlighte
                 hadron_lattice::term::Source::Chamber,
                 &format!("widgets: failed to parse GitHub syntax theme: {err}"),
             );
-            gpui_component::highlighter::HighlightTheme::default_dark()
+            if is_dark {
+                gpui_component::highlighter::HighlightTheme::default_dark()
+            } else {
+                gpui_component::highlighter::HighlightTheme::default_light()
+            }
         }
     }
 }
@@ -1707,8 +1733,10 @@ mod tests {
 
     #[test]
     fn test_github_syntax_theme_loads_correctly() {
+        let _guard = theme::lock_obsidian_theme();
         let theme = github_syntax_theme();
         assert_eq!(theme.name, "GitHub Dark (Custom)");
+        assert_eq!(theme.appearance, gpui_component::ThemeMode::Dark);
         assert!(theme.style.syntax.function.is_some());
         assert!(theme.style.syntax.keyword.is_some());
         assert!(theme.style.syntax.string.is_some());
@@ -1717,6 +1745,7 @@ mod tests {
 
     #[test]
     fn test_rust_syntax_highlighting_with_github_theme() {
+        let _guard = theme::lock_obsidian_theme();
         use gpui_component::highlighter::SyntaxHighlighter;
         use gpui_component::input::Rope;
         let theme = github_syntax_theme();
@@ -1750,6 +1779,50 @@ mod tests {
         let comment_span = styles.iter().find(|(range, _)| range.start >= 18 && range.end <= 37);
         assert!(comment_span.is_some(), "Expected style span for comment");
         assert_eq!(comment_span.unwrap().1.color, comment_style.color);
+    }
+
+    #[test]
+    fn test_github_syntax_theme_adapts_to_daylight_polarity() {
+        let _guard = theme::lock_obsidian_theme();
+
+        // Dark Obsidian defaults.
+        let dark = github_syntax_theme();
+        assert_eq!(dark.appearance, gpui_component::ThemeMode::Dark);
+        assert_eq!(dark.name, "GitHub Dark (Custom)");
+
+        // Switch to Daylight preset: polarity flips to Light and tokens resolve to Daylight ink.
+        theme::set_active_preset(crate::config::ThemePreset::Daylight);
+        let light = github_syntax_theme();
+        assert_eq!(light.appearance, gpui_component::ThemeMode::Light);
+        assert_eq!(light.name, "GitHub Light (Custom)");
+        assert_eq!(
+            light.style("keyword").unwrap().color,
+            Some(gpui::Hsla::from(theme::syntax_keyword()))
+        );
+        assert_eq!(
+            light.style("string").unwrap().color,
+            Some(gpui::Hsla::from(theme::syntax_string()))
+        );
+        assert_eq!(
+            light.style("string.regex").unwrap().color,
+            Some(gpui::Hsla::from(theme::syntax_string()))
+        );
+        assert_eq!(
+            light.style("embedded").unwrap().color,
+            Some(gpui::Hsla::from(theme::text()))
+        );
+        assert_eq!(
+            light.style("link_text").unwrap().color,
+            Some(gpui::Hsla::from(theme::info()))
+        );
+        assert_eq!(
+            light.style("predictive").unwrap().color,
+            Some(gpui::Hsla::from(theme::text_muted()))
+        );
+        assert_ne!(
+            light.style("keyword").unwrap().color,
+            dark.style("keyword").unwrap().color
+        );
     }
 
     #[test]
@@ -2173,7 +2246,7 @@ mod draft_tests {
     fn rename_menu_label_surfaces_live_session_name_or_default() {
         use hadron_lattice::{Actor, Event, Kind};
 
-        assert_eq!(rename_menu_label(&[]), "Rename Session…");
+        assert_eq!(rename_menu_label(&[]), "Rename Session");
 
         let inferred_events = vec![Event::new(
             Actor::Human,
@@ -2184,7 +2257,7 @@ mod draft_tests {
         )];
         assert_eq!(
             rename_menu_label(&inferred_events),
-            "Rename \"Fix session archive naming in…\"…"
+            "Rename \"Fix session archive naming in…\""
         );
 
         let explicit_events = vec![Event::new(
@@ -2196,7 +2269,61 @@ mod draft_tests {
         )];
         assert_eq!(
             rename_menu_label(&explicit_events),
-            "Rename \"Router Fix\"…"
+            "Rename \"Router Fix\""
+        );
+    }
+
+    #[test]
+    fn app_menu_labels_omit_trailing_ellipsis() {
+        use crate::app::UpdateState;
+
+        let states = [
+            UpdateState::Idle,
+            UpdateState::Checking,
+            UpdateState::UpToDate,
+            UpdateState::Available {
+                version: "0.33.93".to_string(),
+                commit: None,
+            },
+            UpdateState::PendingBuild {
+                version: "0.33.93".to_string(),
+            },
+            UpdateState::Installing {
+                version: "0.33.93".to_string(),
+            },
+            UpdateState::Installed {
+                version: "0.33.93".to_string(),
+            },
+            UpdateState::Failed("net".to_string()),
+        ];
+
+        for state in &states {
+            let label = update_menu_label(state);
+            assert!(
+                !label.ends_with('…') && !label.ends_with("..."),
+                "update menu label must not end with ellipsis: {label}"
+            );
+        }
+        assert_eq!(update_menu_label(&UpdateState::Idle), "Check for Updates");
+        assert_eq!(
+            update_menu_label(&UpdateState::Available {
+                version: "0.33.93".to_string(),
+                commit: None,
+            }),
+            "Update to v0.33.93"
+        );
+
+        let src = include_str!("widgets.rs");
+        let start = src.find("fn app_menu_dropdown(").expect("app_menu_dropdown exists");
+        let end = src[start..]
+            .find("pub(super) fn window_control_area_for_id(")
+            .expect("window_control_area_for_id follows app_menu_dropdown");
+        let body = &src[start..start + end];
+        assert!(
+            !body.contains("Settings…")
+                && !body.contains("Open Workspace…")
+                && !body.contains("Check for Updates…"),
+            "app_menu_dropdown must not contain trailing ellipsis dots"
         );
     }
 
@@ -2317,5 +2444,79 @@ mod draft_tests {
                 "{name} must use glass_card() and hairline_border()"
             );
         }
+    }
+
+    #[test]
+    fn visualiser_evolution_ssot_widgets_palettes_scrollbars_and_icons_stay_wired() {
+        let prod_only = |src: &'static str| src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
+
+        let visualizer = prod_only(include_str!("render/visualizer.rs"));
+        let nucleus_graph = prod_only(include_str!("render/nucleus_graph.rs"));
+        let canvas = prod_only(include_str!("render/canvas.rs"));
+
+        // Mode switcher, filter pills, chip buttons, empty states, and scrollbars stay SSOT.
+        assert!(
+            visualizer.contains("widgets::capsule_tab_bar(")
+                && visualizer.contains("widgets::capsule_tab_pill("),
+            "visualizer.rs must route mode tabs through SSOT capsule_tab_bar/pill"
+        );
+        assert!(
+            nucleus_graph.contains("widgets::filter_pill("),
+            "nucleus_graph.rs must route filter tabs through SSOT widgets::filter_pill"
+        );
+        for (name, src) in [
+            ("visualizer", visualizer),
+            ("nucleus_graph", nucleus_graph),
+            ("canvas", canvas),
+        ] {
+            assert!(
+                src.contains("widgets::chip_button("),
+                "{name} must route action/toolbar buttons through SSOT widgets::chip_button"
+            );
+            assert!(
+                src.contains("IconName::Close"),
+                "{name} must use vector IconName::Close for close/clear actions"
+            );
+            assert!(
+                src.contains("theme::glass_card()") && src.contains("theme::hairline_border()"),
+                "{name} must use glass_card() and hairline_border()"
+            );
+            assert!(
+                !src.contains(concat!("0xff", "ffff")),
+                "{name} must not hardcode raw white hex literals"
+            );
+            assert!(
+                !src.contains('\u{26A1}')
+                    && !src.contains('\u{2715}')
+                    && !src.contains('\u{00D7}'),
+                "{name} must not use raw lightning/close glyphs"
+            );
+        }
+        for (name, src) in [("visualizer", visualizer), ("nucleus_graph", nucleus_graph)] {
+            assert!(
+                src.contains("widgets::empty_state("),
+                "{name} must route loading/empty states through SSOT widgets::empty_state"
+            );
+            assert!(
+                src.contains(".vertical_scrollbar("),
+                "{name} must attach persistent vertical scrollbars to scrollable drawers/docks"
+            );
+            assert!(
+                src.contains(".size_full()"),
+                "{name} must keep explicit .size_full() on viewport canvases"
+            );
+            assert!(
+                !src.contains(concat!("theme::tab_bar", "_bg(")),
+                "{name} must use bg_elevated/glass_card/accent_soft instead of tab_bar_bg"
+            );
+        }
+        assert!(
+            visualizer.contains("SwarmCanvasPalette::for_theme()"),
+            "visualizer.rs must paint Swarm 3D / Dependencies via polarity-aware SwarmCanvasPalette"
+        );
+        assert!(
+            nucleus_graph.contains("NucleusCanvasPalette::for_theme()"),
+            "nucleus_graph.rs must paint Nucleus Graph via polarity-aware NucleusCanvasPalette"
+        );
     }
 }

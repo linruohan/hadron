@@ -56,6 +56,66 @@ pub struct CachedStats {
     pub timeline: crate::model::SpendTimeline,
 }
 
+/// Category filter tabs for the Process Manager overlay (`overlays::process_overlay`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProcessFilter {
+    #[default]
+    All,
+    LiveOs,
+    Quarks,
+    PtyAndChild,
+}
+
+impl ProcessFilter {
+    pub(super) const ALL: [Self; 4] = [
+        Self::All,
+        Self::LiveOs,
+        Self::Quarks,
+        Self::PtyAndChild,
+    ];
+
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::LiveOs => "Live OS",
+            Self::Quarks => "Quarks",
+            Self::PtyAndChild => "PTY & Child",
+        }
+    }
+
+    pub(super) fn matches(self, row: &crate::model::ProcessRow) -> bool {
+        use crate::model::{ProcessKind, ProcessSection};
+        match self {
+            Self::All => true,
+            Self::LiveOs => row.section == ProcessSection::LiveProcess,
+            Self::Quarks => row.kind == ProcessKind::Quark,
+            Self::PtyAndChild => matches!(row.kind, ProcessKind::Terminal | ProcessKind::Subprocess),
+        }
+    }
+
+    pub(super) fn count(self, rows: &[crate::model::ProcessRow]) -> usize {
+        rows.iter().filter(|r| self.matches(r)).count()
+    }
+
+    pub(super) const fn empty_copy(self) -> (&'static str, &'static str) {
+        match self {
+            Self::All => ("No Processes", "No active Hadron processes or quark seats found."),
+            Self::LiveOs => (
+                "No Live OS Processes",
+                "No running OS processes match the current snapshot.",
+            ),
+            Self::Quarks => (
+                "No Adopted Quarks",
+                "Adopt a quark seat in Settings to manage it here.",
+            ),
+            Self::PtyAndChild => (
+                "No PTY or Child Subprocesses",
+                "No active terminal shells or child subprocesses are running.",
+            ),
+        }
+    }
+}
+
 /// Scope of the Swarm Eval & Health card in `ChatTab::Stats`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EvalScope {
@@ -217,6 +277,8 @@ actions!(
         OpenGitItem,
         ToggleReplOverlay,
         ToggleProjectSwitcher,
+        ToggleShortcuts,
+        ToggleThemePolarity,
         TerminalCopy,
     ]
 );
@@ -365,6 +427,10 @@ struct Chamber {
     pub(super) nucleus_graph_drag_moved: bool,
     pub(super) nucleus_graph_canvas_center: std::cell::Cell<(f32, f32)>,
     pub(super) nucleus_graph_hovered_note: Option<String>,
+    pub(super) nucleus_notes_scroll: ScrollHandle,
+    pub(super) nucleus_inspector_scroll: ScrollHandle,
+    pub(super) nucleus_preview_scroll: ScrollHandle,
+    pub(super) crate_inspector_scroll: ScrollHandle,
     pub(super) cached_crate_graph:
         std::cell::RefCell<Option<render::visualizer::CachedCrateGraph>>,
     pub(super) cached_crate_graph_loading: std::cell::Cell<bool>,
@@ -479,6 +545,12 @@ struct Chamber {
     list_caches: list_caches::FieldListCaches,
     /// Log rows (by message index) the user has clicked to expand to their full body.
     log_expanded: std::collections::HashSet<usize>,
+    /// The Chat tab's inline search box input entity (opened by `Ctrl+F`, never clobbers `self.input`).
+    chat_search_input: Entity<InputState>,
+    /// Whether the inline Chat Find bar is currently open above the chat list.
+    chat_search_open: bool,
+    /// Last dark built-in preset selected by the user, restored when toggling out of Daylight light mode.
+    pub(super) last_dark_preset: config::ThemePreset,
     /// The Log tab's search box input entity.
     log_search_input: Entity<InputState>,
     /// Scroll position for the Stats tab.
@@ -505,6 +577,8 @@ struct Chamber {
     cached_dream_summary: Option<hadron_lattice::dream::DreamSummary>,
     /// Read-only `.wslconfig` host vCPU cap advisory polled off-thread in `WorkspaceScan::gather`.
     pub(super) cached_wslconfig_advisory: Option<hadron_lattice::wsl::WslConfigAdvisory>,
+    /// Installed WSL distributions cached off-thread via `refresh_wsl_distros_in_background` (`app/reload.rs`).
+    pub(super) cached_wsl_distros: Vec<String>,
     /// Bounded default Auto thread cap (`default_auto_test_max_threads()`) computed off-thread in `WorkspaceScan::gather`
     /// so `settings/providers.rs` never triggers Linux `/proc` & `/sys/fs/cgroup` reads on the render thread.
     pub(super) cached_auto_test_max_threads: Option<usize>,
@@ -514,6 +588,10 @@ struct Chamber {
     /// Whether the Process Manager overlay is showing (pinned Roster rail button,
     /// above Settings).
     process_manager_open: bool,
+    /// Active category filter in the Process Manager overlay.
+    process_filter: ProcessFilter,
+    /// Scroll position for the Process Manager overlay list.
+    processes_scroll: ScrollHandle,
     /// Whether the Settings overlay is showing, and which identity it edits.
     settings_open: bool,
     settings_target: SettingsTarget,
@@ -789,6 +867,8 @@ struct Chamber {
     about_open: bool,
     /// The Changelog dialog overlay.
     pub(super) changelog_open: bool,
+    /// The Keyboard Shortcuts legend overlay (`Ctrl+/` / `Cmd+/`).
+    pub(super) shortcuts_open: bool,
     /// Quick REPL and tool scratchpad overlay state (Capability #16).
     pub(super) repl_overlay_open: bool,
     pub(super) repl_input: Entity<InputState>,
@@ -824,8 +904,10 @@ struct Chamber {
     _rpc_subscription: Option<crate::rpc_client::RpcSubscriptionHandle>,
     /// Whether the "gluon stopped" banner is currently shown. Set on the
     /// running→stopped edge, cleared on stopped→running or manual dismiss.
-    /// Whether `.hadron/nucleus/index.md` exceeds the 32 KiB prompt limit
+    /// Whether `.hadron/nucleus/index.md` exceeds the active configured prompt budget
     pub(super) nucleus_over_budget: bool,
+    /// Active configured `.hadron/nucleus/index.md` prompt budget in KiB.
+    pub(super) nucleus_budget_kb: usize,
     pub(super) gluon_stopped_notice: bool,
     pub(super) audio_manager: audio::AudioTelemetryManager,
     pub(super) workspace_mode: WorkspaceMode,
@@ -1043,6 +1125,10 @@ impl Chamber {
         });
         let _input_sub = cx.subscribe_in(&input, window, Self::on_input_submit);
 
+        let chat_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search chat…  (@actor, text)")
+        });
+
         let log_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search events…  (@actor, to:@target, text)")
         });
@@ -1232,6 +1318,12 @@ impl Chamber {
             cx.subscribe_in(&file_tree_filter_input, window, |_, _, _: &InputEvent, _, cx| {
                 cx.notify()
             }),
+            cx.subscribe_in(&chat_search_input, window, |this, input, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
+                    let query = input.read(cx).value().to_string();
+                    this.set_chat_filter(&query, cx);
+                }
+            }),
             cx.subscribe_in(&log_search_input, window, |this, input, event: &InputEvent, _, cx| {
                 if let InputEvent::Change = event {
                     let query = input.read(cx).value().to_string();
@@ -1358,6 +1450,7 @@ impl Chamber {
                 if let Some(kb_str) = val.strip_suffix(" KiB") {
                     if let Ok(kb) = kb_str.parse::<usize>() {
                         this.team.nucleus_index_budget_kb = Some(kb);
+                        this.nucleus_budget_kb = providers::nucleus_budget_kb_for(&this.team);
                         this.save_repo_team(cx);
                     }
                 }
@@ -1437,6 +1530,9 @@ impl Chamber {
                     .detach();
                     return;
                 } else if let Some(preset) = config::ThemePreset::from_str(val) {
+                    if preset.is_dark() {
+                        this.last_dark_preset = preset;
+                    }
                     this.prefs.theme_preset = Some(preset);
                     this.prefs.custom_theme = None;
                 }
@@ -1967,6 +2063,7 @@ impl Chamber {
         let providers = configured_providers(&resolve_team(&team, &global));
         // Resolved before `team` moves into the struct literal below.
         let nucleus_index_budget_bytes = hadron_gluon::nucleus_status::resolve_budget_bytes(&team);
+        let nucleus_budget_kb = providers::nucleus_budget_kb_for(&team);
 
         // The real secret backend: the OS credential store, via the same
         // `KeyringStore` the daemon uses (`hadron_gluon::secrets`) — same service
@@ -2114,6 +2211,10 @@ impl Chamber {
         });
 
         let sync_startup_ready = workspace_mode != WorkspaceMode::Selector && !is_wsl;
+        let last_dark_preset = prefs
+            .theme_preset
+            .filter(|p| p.is_dark())
+            .unwrap_or_default();
 
         let mut chamber = Chamber {
             view,
@@ -2149,12 +2250,16 @@ impl Chamber {
             visualizer_nucleus_filter: None,
             nucleus_graph_zoom: 1.0,
             nucleus_graph_pan: (0.0, 0.0),
-            nucleus_graph_yaw: 0.4,
-            nucleus_graph_pitch: 0.25,
+            nucleus_graph_yaw: render::nucleus_graph::NUCLEUS_DEFAULT_YAW,
+            nucleus_graph_pitch: render::nucleus_graph::NUCLEUS_DEFAULT_PITCH,
             nucleus_graph_last_mouse: None,
             nucleus_graph_drag_moved: false,
             nucleus_graph_canvas_center: std::cell::Cell::new((0.0, 0.0)),
             nucleus_graph_hovered_note: None,
+            nucleus_notes_scroll: ScrollHandle::new(),
+            nucleus_inspector_scroll: ScrollHandle::new(),
+            nucleus_preview_scroll: ScrollHandle::new(),
+            crate_inspector_scroll: ScrollHandle::new(),
             cached_crate_graph: std::cell::RefCell::new(None),
             cached_crate_graph_loading: std::cell::Cell::new(false),
             cached_nucleus_graph: std::cell::RefCell::new(None),
@@ -2235,6 +2340,9 @@ impl Chamber {
             last_incomplete_task: None,
             list_caches,
             log_expanded: std::collections::HashSet::new(),
+            chat_search_input,
+            chat_search_open: false,
+            last_dark_preset,
             log_search_input,
             stats_scroll,
             parsed_markdown: std::cell::RefCell::new(render::chat::ParsedMarkdownCache::default()),
@@ -2247,6 +2355,8 @@ impl Chamber {
             eval_computing: std::cell::RefCell::new(std::collections::HashSet::new()),
             bounds_save_pending: false,
             process_manager_open: false,
+            process_filter: ProcessFilter::All,
+            processes_scroll: ScrollHandle::new(),
             settings_open: false,
             settings_target: SettingsTarget::Human,
             settings_name,
@@ -2402,6 +2512,7 @@ impl Chamber {
             info_panel: None,
             about_open: false,
             changelog_open: false,
+            shortcuts_open: false,
             repl_overlay_open: false,
             repl_input,
             repl_output: None,
@@ -2428,6 +2539,7 @@ impl Chamber {
                     nucleus_index_budget_bytes,
                 )
             },
+            nucleus_budget_kb,
             gluon_stopped_notice: false,
             update_state: UpdateState::default(),
             update_poll_generation: 0,
@@ -2470,6 +2582,7 @@ impl Chamber {
             artifact_list_scroll: ScrollHandle::new(),
             cached_dream_summary,
             cached_wslconfig_advisory: None,
+            cached_wsl_distros: Vec::new(),
             cached_auto_test_max_threads: None,
             cached_research_titles: std::collections::HashMap::new(),
             pending_research_title_paths: std::collections::HashSet::new(),
@@ -2492,6 +2605,7 @@ impl Chamber {
         if workspace_mode == WorkspaceMode::Selector || is_wsl {
             chamber.refresh_custom_themes_in_background(cx);
         }
+        chamber.refresh_wsl_distros_in_background(cx);
         chamber.check_for_updates(cx);
         chamber
     }
@@ -2615,6 +2729,72 @@ impl Chamber {
     }
 }
 
+/// Single source of truth for an entry in the Keyboard Shortcuts legend (`Ctrl+/`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ShortcutEntry {
+    pub keys: &'static str,
+    pub description: &'static str,
+}
+
+/// Logical category in the Keyboard Shortcuts legend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ShortcutGroup {
+    pub title: &'static str,
+    pub entries: &'static [ShortcutEntry],
+}
+
+/// SSOT catalogue of Chamber keyboard shortcuts matching [`default_key_bindings`].
+pub(super) const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
+    ShortcutGroup {
+        title: "Navigation",
+        entries: &[
+            ShortcutEntry { keys: "F6", description: "Cycle global permission mode" },
+            ShortcutEntry { keys: "F7", description: "Cycle sandbox confinement mode" },
+            ShortcutEntry { keys: "Alt+Left / Alt+Right", description: "Switch Chat / Event Log / Stats tabs" },
+            ShortcutEntry { keys: "Alt+Shift+Left / Right", description: "Switch Roster Active / All or Git subtabs" },
+            ShortcutEntry { keys: "Alt+PageUp / PageDown", description: "Switch Inspector right-rail tabs" },
+            ShortcutEntry { keys: "Alt+Up / Alt+Down", description: "Switch Stats time window" },
+            ShortcutEntry { keys: "Ctrl+J / Ctrl+K", description: "Move Quark roster selection" },
+            ShortcutEntry { keys: "Ctrl+Alt+Enter", description: "Open selected Quark info panel" },
+            ShortcutEntry { keys: "Ctrl+O / Cmd+O", description: "Open Quick Project Switcher" },
+            ShortcutEntry { keys: "F10 / Ctrl+M", description: "Open application menu" },
+            ShortcutEntry { keys: "Ctrl+/ / Cmd+/", description: "Toggle Keyboard Shortcuts legend" },
+            ShortcutEntry { keys: "Ctrl+Shift+L / Cmd+Shift+L", description: "Toggle Light / Dark theme" },
+            ShortcutEntry { keys: "Escape", description: "Dismiss completions, modals, or previews" },
+        ],
+    },
+    ShortcutGroup {
+        title: "Chat & Composer",
+        entries: &[
+            ShortcutEntry { keys: "Ctrl+L / Cmd+L", description: "Focus chat composer input" },
+            ShortcutEntry { keys: "Ctrl+Tab / Ctrl+`", description: "Toggle focus between Chat and Terminal" },
+            ShortcutEntry { keys: "Ctrl+F / Cmd+F", description: "Find in Chat or Event Log" },
+            ShortcutEntry { keys: "Cmd+K / Ctrl+Shift+K", description: "Toggle Quick REPL & Nucleus scratchpad" },
+            ShortcutEntry { keys: "Ctrl+C / Cmd+C", description: "Copy selected text" },
+            ShortcutEntry { keys: "Enter", description: "Send message or accept completion" },
+            ShortcutEntry { keys: "Shift+Enter", description: "Insert newline in composer" },
+        ],
+    },
+    ShortcutGroup {
+        title: "Inspector & Terminals",
+        entries: &[
+            ShortcutEntry { keys: "Ctrl+Shift+T", description: "Open new terminal tab" },
+            ShortcutEntry { keys: "Ctrl+Shift+W", description: "Close active terminal tab" },
+            ShortcutEntry { keys: "Ctrl+PageUp / PageDown", description: "Cycle terminal tabs (also Ctrl+Shift+[ / ])" },
+            ShortcutEntry { keys: "Ctrl+Shift+C", description: "Copy terminal selection or screen" },
+        ],
+    },
+    ShortcutGroup {
+        title: "Git & Diffs",
+        entries: &[
+            ShortcutEntry { keys: "Alt+1 .. Alt+5", description: "Jump to Git subtab (1..5 when Git rail focused)" },
+            ShortcutEntry { keys: "Alt+J / Alt+K", description: "Move Git cursor (J / K / Arrows when focused)" },
+            ShortcutEntry { keys: "Alt+Enter", description: "Open selected Git item (Enter / Space when focused)" },
+            ShortcutEntry { keys: "[ / ]", description: "Cycle Git subtabs (when Git rail focused)" },
+        ],
+    },
+];
+
 /// Every chord the chamber binds at startup. A free function (not an inline
 /// array inside `run`) so a test can assert a chord is actually bound without
 /// opening a window.
@@ -2667,6 +2847,12 @@ fn default_key_bindings() -> Vec<KeyBinding> {
         // Quick Project Switcher (Ctrl+O / Cmd+O)
         KeyBinding::new("ctrl-o", ToggleProjectSwitcher, None),
         KeyBinding::new("cmd-o", ToggleProjectSwitcher, None),
+        // Keyboard Shortcuts legend (Ctrl+/ / Cmd+/)
+        KeyBinding::new("ctrl-/", ToggleShortcuts, None),
+        KeyBinding::new("cmd-/", ToggleShortcuts, None),
+        // Light / Dark theme polarity toggle (Ctrl+Shift+L / Cmd+Shift+L)
+        KeyBinding::new("ctrl-shift-l", ToggleThemePolarity, None),
+        KeyBinding::new("cmd-shift-l", ToggleThemePolarity, None),
         // Global keyboard dismiss (Escape) to drop completions, modals, overlays, or return focus.
         KeyBinding::new("escape", Dismiss, None),
         // Global text copy (Cmd+C / Ctrl+C / Ctrl+Shift+C) to copy selection from terminal or chat
@@ -2909,6 +3095,9 @@ impl Chamber {
             theme::set_active_accent(accent);
         }
 
+        let mode = theme_mode_for_is_dark(theme::is_dark());
+        Theme::change(mode, None, cx);
+
         let bg_surf = theme::bg_surface();
         let bg_surf_raised = theme::bg_surface_raised();
         let canvas = theme::canvas_base();
@@ -2949,12 +3138,21 @@ impl Chamber {
         t.tokens.scrollbar_thumb_hover = gpui::Hsla::from(theme::scrollbar_thumb_hover()).into();
         t.window_border = theme::window_border().into();
         t.tokens.background = gpui::Hsla::from(bg_surf).into();
-        t.mode = gpui_component::ThemeMode::Dark;
+        t.mode = mode;
         t.highlight_theme = widgets::github_syntax_theme();
         t.font_family = ui_font;
         t.mono_font_family = mono_font;
         t.font_size = px(ui_size);
         t.mono_font_size = px(mono_size);
+    }
+}
+
+/// Map resolved theme dark/light polarity (`theme::is_dark()`) to `gpui_component::ThemeMode`.
+pub(super) fn theme_mode_for_is_dark(is_dark: bool) -> gpui_component::ThemeMode {
+    if is_dark {
+        gpui_component::ThemeMode::Dark
+    } else {
+        gpui_component::ThemeMode::Light
     }
 }
 
@@ -3403,8 +3601,53 @@ mod tests {
         assert!(bindings.iter().any(|b| b.contains("TerminalCopy") && b.contains(r#"key: "c""#)));
         // Project Switcher: Ctrl+O / Cmd+O -> ToggleProjectSwitcher
         assert!(bindings.iter().any(|b| b.contains("ToggleProjectSwitcher") && b.contains(r#"key: "o""#)));
+        // Keyboard Shortcuts legend: Ctrl+/ / Cmd+/ -> ToggleShortcuts
+        assert!(bindings.iter().any(|b| b.contains("ToggleShortcuts") && b.contains(r#"key: "/""#)));
+        // Light / Dark theme polarity toggle: Ctrl+Shift+L / Cmd+Shift+L -> ToggleThemePolarity
+        assert!(bindings.iter().any(|b| b.contains("ToggleThemePolarity") && b.contains(r#"key: "l""#)));
         // Find in view: Ctrl+F / Cmd+F -> FindInView
         assert!(bindings.iter().any(|b| b.contains("FindInView") && b.contains(r#"key: "f""#)));
+    }
+
+    #[test]
+    fn shortcut_groups_are_complete_and_unique() {
+        use std::collections::HashSet;
+
+        assert_eq!(
+            SHORTCUT_GROUPS.len(),
+            4,
+            "expected Navigation, Chat & Composer, Inspector & Terminals, Git & Diffs"
+        );
+        let titles: HashSet<&str> = SHORTCUT_GROUPS.iter().map(|g| g.title).collect();
+        assert_eq!(titles.len(), SHORTCUT_GROUPS.len(), "group titles must be unique");
+
+        let mut seen_keys = HashSet::new();
+        let mut seen_descs = HashSet::new();
+        for group in SHORTCUT_GROUPS {
+            assert!(
+                !group.entries.is_empty(),
+                "shortcut group {} must not be empty",
+                group.title
+            );
+            for entry in group.entries {
+                assert!(!entry.keys.trim().is_empty(), "empty keys in {}", group.title);
+                assert!(
+                    !entry.description.trim().is_empty(),
+                    "empty description in {}",
+                    group.title
+                );
+                assert!(
+                    seen_keys.insert(entry.keys),
+                    "duplicate shortcut keys: {}",
+                    entry.keys
+                );
+                assert!(
+                    seen_descs.insert(entry.description),
+                    "duplicate shortcut description: {}",
+                    entry.description
+                );
+            }
+        }
     }
 
     #[test]
@@ -3619,5 +3862,53 @@ mod tests {
         assert!(ready_tip.contains("Session: synced"));
         assert!(ready_tip.contains("Workspace: scanned"));
         assert!(ready_tip.contains("Daemon: connected (RPC)"));
+    }
+
+    #[test]
+    fn theme_mode_for_is_dark_maps_both_polarities() {
+        let _guard = theme::lock_obsidian_theme();
+        assert_eq!(theme_mode_for_is_dark(true), ThemeMode::Dark);
+        assert_eq!(theme_mode_for_is_dark(false), ThemeMode::Light);
+        assert_eq!(theme_mode_for_is_dark(theme::is_dark()), ThemeMode::Dark);
+
+        let mut light = crate::config::ThemeDefinition::preset_obsidian();
+        light.id = "custom-daylight-test".to_string();
+        light.name = "Daylight Test".to_string();
+        light.is_dark = false;
+        theme::set_active_custom_theme(Some(light));
+        assert_eq!(theme_mode_for_is_dark(theme::is_dark()), ThemeMode::Light);
+    }
+
+    #[test]
+    fn chat_search_toggle_and_dismiss_preserve_unsent_composer_draft() {
+        use actions::{
+            chat_search_toggle_action, should_clear_composer_on_chat_find_dismiss,
+            ChatSearchToggleAction,
+        };
+
+        // Ctrl+F state transitions: closed -> open+focus, unfocused -> focus, focused -> close.
+        assert_eq!(
+            chat_search_toggle_action(false, false),
+            ChatSearchToggleAction::OpenAndFocus
+        );
+        assert_eq!(
+            chat_search_toggle_action(true, false),
+            ChatSearchToggleAction::FocusExisting
+        );
+        assert_eq!(
+            chat_search_toggle_action(true, true),
+            ChatSearchToggleAction::CloseAndRestoreComposer
+        );
+
+        // Dismissing Chat Find must NEVER clobber an unsent composer draft.
+        assert!(!should_clear_composer_on_chat_find_dismiss(""));
+        assert!(!should_clear_composer_on_chat_find_dismiss(
+            "@Antigravity please review the diff in chat.rs"
+        ));
+        assert!(!should_clear_composer_on_chat_find_dismiss("/plan refactor parser"));
+
+        // Legacy `/find` or `/search` typed directly into the composer is still cleared cleanly.
+        assert!(should_clear_composer_on_chat_find_dismiss("/find latency"));
+        assert!(should_clear_composer_on_chat_find_dismiss("/search   "));
     }
 }

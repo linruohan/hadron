@@ -5,6 +5,71 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.94] - 2026-12-12
+
+### Added
+- **Visualiser Evolution — `Daylight Paper` Parity, Polarity-Aware Palettes & Interactive Canvas Polish (`hadron-chamber`)**:
+  - Added pure polarity-aware `SwarmCanvasPalette::for_theme()` and `NucleusCanvasPalette::for_theme()` derived strictly from `theme::is_dark()` and `theme::*()` tokens (eliminating hardcoded `0xffffff` literals and double-alpha `glass_highlight().opacity(...)` strokes) so `Swarm 3D`, `Dependencies`, and `Nucleus Graph` render with crisp contrast across both dark presets (`Obsidian`, `Oled`) and `Daylight Paper` (`crates/hadron-chamber/src/app/render/{visualizer,nucleus_graph}.rs`).
+  - Added `Dependencies` layer badges and neutral edges using `theme::diagram_palette()`, a non-obtrusive `#swarm-3d-legend` (`Inner 1.0x Seated · Outer 1.28x Catalogue · Drag orbit / Scroll zoom`), `#close-quark-inspector` / `#close-nucleus-note-inspector` vector close buttons, empty-canvas click deselection, contextual Nucleus HUD focus labels (`nucleus_hud_focus_label`), and informative hover tooltips across HUD controls, truncated quark/note/crate chips, and remediation actions (`crates/hadron-chamber/src/app/render/{visualizer,nucleus_graph}.rs`).
+  - Wired persistent `ScrollHandle` instances (`nucleus_notes_scroll`, `nucleus_inspector_scroll`, `nucleus_preview_scroll`, `crate_inspector_scroll`) with `.vertical_scrollbar(...)` across Nucleus Graph and `#crate-inspector-drawer`, plus consolidated SSOT source-guard tests in `crates/hadron-chamber/src/app/widgets.rs` (`crates/hadron-chamber/src/app/{mod,widgets,render/visualizer,render/nucleus_graph}.rs`).
+
+### Changed
+- **Visualiser & Interactive Canvas SSOT Widget, Vector-Icon & Responsive Narrow-Pane Unification (`hadron-chamber`)**:
+  - Routed `vis-mode-bar` through `widgets::capsule_tab_bar` / `capsule_tab_pill`, Nucleus filter pills through `widgets::filter_pill`, all HUD/zoom/spin/reset/remediation/close actions through `widgets::chip_button` + vector `Icon`s (`IconName::{Close,Info,Minus,Pause,Play,Plus,Redo}`), loading/empty views through `widgets::empty_state` (including `"Show All Notes"` recovery), and `canvas.rs` surface chrome through `glass_card()` + `hairline_border()`, removing raw `⚡`/`●`/`○`/`✕`/`×` glyphs (`crates/hadron-chamber/src/app/render/{visualizer,nucleus_graph,canvas}.rs`).
+  - Fixed narrow-pane (`360px`) wrapping on `Swarm 3D` and `Nucleus Graph` headers, clamped `Dependencies` card widths with `.overflow_hidden()`, removed redundant `hit_bounds_cell`, and sorted `#crates-dock`, `deps`/`dependents`, intra-crate modules, and Nucleus notes/sphere nodes deterministically in alphabetical order (`crates/hadron-chamber/src/app/render/{visualizer,nucleus_graph}.rs`).
+
+### Fixed
+- **Processes Modal Scroll Viewport Height Collapse (`hadron-chamber`)**:
+  - Replaced `flex_1().min_h_0()` + inner `size_full()` in `process_scroll_viewport` with `h_flex().w_full().min_h_0().max_h(px(400.0))` + `v_flex().flex_1().min_w_0().min_h_0().max_h(px(400.0)).overflow_y_scroll()` so Taffy computes content height up to `400px` inside the auto-height modal card instead of collapsing to `0px`, verified with a headless `gpui::TestAppContext` layout regression test (`crates/hadron-chamber/src/app/render/overlays.rs`).
+- **Nucleus Graph Preview Collapse Guard, Orbit Reset & HUD Containment (`hadron-chamber`)**:
+  - Wrapped `selected_note_panel` in a scrollable inspector with `min_h(px(72.0))` on `#nucleus-preview-*` so stacked `Orphan Note` and `Dead Links` remediation banners never squeeze the note preview to `0px` height at `min_size(px(100.0))` (verified via headless `gpui::TestAppContext` layout test), updated `nucleus-zoom-reset` to restore default orbit yaw/pitch and clear selection/hover, and contained `canvas_hud_overlay` (`left_3()` + `max_w(relative(0.92))`) with accurate orbit/zoom copy (`crates/hadron-chamber/src/app/render/nucleus_graph.rs`).
+
+## [0.33.93] - 2026-12-12
+
+### Added
+- **Processes Modal UI Overhaul (`hadron-chamber`)**:
+  - Added in-memory `ProcessFilter` (`All`, `Live OS`, `Quarks`, `PTY & Child`) capsule tabs (`widgets::capsule_tab_bar` / `capsule_tab_pill`) with live counts, SSOT `widgets::empty_state` + `"Reset filter"` recovery, and a persistent `processes_scroll: ScrollHandle` with `.vertical_scrollbar(...)` and `.max_w(gpui::relative(0.92))` responsive card sizing (`crates/hadron-chamber/src/app/{mod,render/overlays}.rs`).
+  - Upgraded the summary strip with tokenized `bg_surface()`/`hairline_border()` metric chips (Daemon status, Live OS, Standby, Active Seats, Subprocesses, Total RSS, Excited), refactored process rows into a two-line non-overflowing hierarchy with semantic `process_status_palette` pills, wrapped `mono_font` metadata chips (`transport`, `model`, `PID · PPID` / backing, `RSS`), child subprocess indentation under visible parent PIDs (`is_child_subprocess_row`), tooltips on truncated commands & actions, semantic `widgets::chip_button` controls (`Start`/`Enable`, `Stop`/`Kill`, `Restart`/`Focus`), and an `Esc` modal footer (`crates/hadron-chamber/src/app/render/overlays.rs`).
+- **Git `3-Way Diff` Quick-Action (`hadron-chamber`)**:
+  - Added a `"Browse Branches"` `widgets::chip_button` quick-action inside the `Git > 3-Way Diff` empty state (`diff3way-browse-branches-btn`) jumping directly to `GitSubtab::Branches` when no branch is selected (`crates/hadron-chamber/src/app/render/diff_inspector.rs`).
+
+### Changed
+- **Settings Sidebar Alignment, Tree Guide & Structured Header/Footer Polish (`hadron-chamber`)**:
+  - Unified `settings-group-general` with `settings_nav_row` horizontal geometry (`border_1()`, `px_2().py_1p5()`, `3px` active accent bar, `24px` icon slot, `cursor_pointer()`, `bg_elevated()`/`surface_hover()`) so `General`, `Providers`, `Skills`, `Schedules`, `Gate Rules`, `Human`, and every Quark align on the exact same vertical axis, while nesting `Appearance`, `Execution`, and `Environment` inside a `border_l_1()` left-rail tree guide beneath `General`'s icon (`crates/hadron-chamber/src/app/settings/overlay.rs`).
+  - Added pure `settings_header_meta` rendering a bordered icon/avatar badge, bold title, concise muted subtitle, bottom `hairline_border()`, and `"Close Settings (Esc)"` tooltip on the Settings right panel, plus a top `hairline_border()` divider on the Human/Quark action footer and consistent `10px` semibold sidebar section eyebrows (`crates/hadron-chamber/src/app/settings/overlay.rs`).
+- **3-Line App Menu Trailing Ellipsis Cleanup (`hadron-chamber`)**:
+  - Removed trailing ellipsis dots (`…`) from all 3-line App Menu items (`Open Workspace`, `Rename Session`, `Rename "<name>"`, `Settings`, `Check for Updates`, `Update to vX`, `Checking for Updates`, `Building vX`, `Installing vX`, `vX installed — restarting` via pure `rename_menu_label` and `update_menu_label`) and `app_menu_overlay` (`crates/hadron-chamber/src/app/{widgets,render/overlays}.rs`).
+
+### Fixed
+- **Top-Aligned `Git > 3-Way Diff` & `Git > Changes` Empty/Loading Parity (`hadron-chamber`)**:
+  - Removed the centered `.size_full().flex().p_4().items_center().justify_center()` wrapper around `widgets::empty_state` and centered `"Loading 3-Way Diff…"` block in `crates/hadron-chamber/src/app/render/diff_inspector.rs`, and replaced the plain-text `"Loading working tree diff…"` state in `crates/hadron-chamber/src/app/render/git.rs` with top-aligned `widgets::empty_state` cards sharing identical `px_3().pb_3()` inset across all `Git` subtabs.
+
+## [0.33.92] - 2026-12-12
+
+### Added
+- **Built-In `Daylight Paper` Light Theme, Polarity Toggle, Visual Swatch Grid & Complete WCAG Light Palettes (`hadron-chamber`)**:
+  - Added `ThemePreset::Daylight` (`"daylight"` / `"Daylight Paper"`, `is_dark: false`, `ThemePreset::ALL` = 8 presets) with `SyntaxPalette::default_light()`, polarity-aware `widgets::github_syntax_theme()` / `gpui_component::ThemeMode` (`apply_theme_and_typography`), light-mode file icon colors, and WCAG `>= 4.5:1` light palettes across `hairline_border`, `quark_state`, `presence`, `actor_hue` (`"human"`, `"gluon"`, `AUTO_PALETTE_LIGHT`), `diagram_palette` slots `[5]`/`[7]`, and Git Graph `LANE_COLORS_LIGHT` (`lane_color_rgb`) while preserving Obsidian dark parity (`crates/hadron-chamber/src/{config,theme,text}.rs`, `crates/hadron-chamber/src/app/{widgets,render/git}.rs`).
+  - Added the interactive 8-preset 3-swatch preview grid (`theme_preset_swatch_grid`) in `Settings > Appearance` synced with `last_dark_preset`, plus a one-click Sun/Moon polarity toggle in the titlebar (`titlebar-theme-toggle`) and `ToggleThemePolarity` hotkey (`Ctrl+Shift+L` / `Cmd+Shift+L`) that remembers the last selected dark preset across `Daylight Paper` switches (`crates/hadron-chamber/src/app/{mod,actions,settings/providers,render/mod,render/titlebar}.rs`).
+- **Keyboard Shortcuts Modal (`Ctrl+/`), Titlebar Quick-Actions & Folded-Rail Discoverability (`hadron-chamber`)**:
+  - Defined SSOT `SHORTCUT_GROUPS` matching live `default_key_bindings()`, bound `ToggleShortcuts` (`Ctrl+/` / `Cmd+/`), mounted the scrollable `shortcuts_overlay` modal with `Escape` dismissal (`close_open_modal_overlays`), and exposed it in the App Menu and a new `26px` titlebar Shortcuts quick-button (`titlebar-shortcuts-btn`) (`crates/hadron-chamber/src/app/{mod,actions,widgets,render/mod,render/overlays,render/titlebar,render/terminal}.rs`).
+  - Added an in-memory titlebar workspace/branch + active-working-quark context pill (`titlebar-workspace-pill`, `titlebar_workspace_pill_parts`, tooltip `"Switch project (Ctrl+O)"`) opening the Project Switcher, hover status tooltips and click-to-inspect (`open_quark_info`) on folded Roster rail avatars, and discoverability tooltips across rail controls, terminal controls, composer pickers, and turn badges (`crates/hadron-chamber/src/app/render/{titlebar,roster,terminal,chat}.rs`).
+- **Inline Chat Find, Role Filter Chips, Empty-Filter Recovery & Jump-to-Latest Counters (`hadron-chamber`)**:
+  - Added a non-clobbering inline Chat Find bar (`Ctrl+F` / `Cmd+F`, `Esc` dismissal, preserving unsent composer drafts) with typed `ChatRoleFilter` (`All`, `Human`, `Quarks`, `Errors`) pills encapsulated inside `FieldListCaches` and an SSOT `widgets::empty_state` filtered empty-chat recovery view (`chat_empty_filter_message`) with a one-click `"Clear filters"` chip (`crates/hadron-chamber/src/{model/mod,app/list_caches,app/actions,app/render/chat}.rs`).
+  - Added pointer-safe floating **Jump to latest** pills (omitting `left_0`) with `O(visible)` below-viewport item counts (`list_items_below_viewport`) and `window.on_next_frame`-deferred scrolling across both Chat and Event Log views (`crates/hadron-chamber/src/app/{actions,render/chat}.rs`).
+- **Git Diff Line-Number Gutters, Bulk Expand/Collapse, File Actions & Inspector Live Badges (`hadron-chamber`)**:
+  - Added aligned old/new diff line-number gutters (`parse_hunk_start_lines`, `compute_hunk_line_numbers`), **Expand All / Collapse All** controls, and pointer-safe **Copy Path** / **Open File** file-header actions across `Changes`, `Branch`, and `Commit` diffs (`crates/hadron-chamber/src/app/render/git.rs`).
+  - Added strictly in-memory Inspector right-rail tab count badges and tooltips (`right_rail_tab_badge`, `right_rail_tab_tooltip` for `Terminal` count `> 1`, `Git` dirty file count, and `Mission` cached `done/total` progress) and replaced the hardcoded `"32 KiB"` Roster over-budget tooltip with dynamic `nucleus_budget_kb` / `nucleus_over_budget_tooltip` synced via SSOT `providers::nucleus_budget_kb_for` (`crates/hadron-chamber/src/app/{mod,reload,render/terminal,render/roster}.rs`).
+
+### Changed
+- **Off-Thread WSL Distro Cache & Gatekeeper Liveness/Red-Team Precision (`hadron-chamber`, `hadron-gatekeeper`)**:
+  - Offloaded `list_installed_wsl_distros()` onto `background_executor` in `crates/hadron-chamber/src/app/reload.rs`, removed render-thread probes from `selector.rs` and `overlays.rs`, and promoted `list_installed_wsl_distros(` into `InvariantLinter::has_ui_subprocess_call` (`crates/hadron-gatekeeper/src/invariant_linter.rs`).
+  - Scoped `RedTeamAuditor`'s GPUI `font_family` comma-stack check to quoted string literals (`crates/hadron-gatekeeper/src/red_team.rs`), refined `liveness::added_candidates` to skip in-file refactored `pub` symbols while tracking `old_cfg_test` on `-`/context lines so `pub` items moved out of `#[cfg(test)]` into production remain audited (`crates/hadron-gatekeeper/src/liveness.rs`), and removed the unwired `filter_chat_message_indices` wrapper (`crates/hadron-chamber/src/model/mod.rs`).
+
+### Fixed
+- **Eval Turn-Latency Pairing & Parallel `flock` Test Race (`hadron-gluon`, `hadron-chamber`)**:
+  - Paired `Status::Excited` to terminal statuses by `(quark, turn_id)` first in `eval::extract_turn_latency_samples` (`crates/hadron-gluon/src/eval.rs`), replacing the FIFO `VecDeque` with a `latest_untagged_excited` slot cleared on `Kind::Reboot` so orphaned `Excited` events never shift later turn latencies.
+  - Explicitly unlocked `libc::flock(..., LOCK_UN)` before `drop(lock_file)` in `app::reload::tests::probe_gluon_running_detects_missing_stale_and_flocked_lock_file` (`crates/hadron-chamber/src/app/reload.rs`) so parallel `fork()`ing tests cannot hold the lock across `close(fd)` prior to `execve()`.
+
 ## [0.33.91] - 2026-12-11
 
 ### Fixed

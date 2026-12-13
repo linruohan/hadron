@@ -19,6 +19,59 @@ impl super::Chamber {
             ))
             .child(control_button("close", IconName::WindowClose, true));
 
+        let is_dark = theme::is_dark();
+        let theme_toggle_icon = if is_dark {
+            IconName::Sun
+        } else {
+            IconName::Moon
+        };
+        let theme_toggle_tip = theme_polarity_toggle_tooltip(is_dark, self.last_dark_preset);
+        let theme_toggle = div()
+            .id("titlebar-theme-toggle")
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(26.0))
+            .rounded_md()
+            .cursor_pointer()
+            .text_color(theme::text_muted())
+            .hover(|s| s.bg(theme::bg_surface()).text_color(theme::text()))
+            .active(|s| s.opacity(0.65))
+            .tooltip(move |window, cx| {
+                Tooltip::new(SharedString::from(theme_toggle_tip.clone())).build(window, cx)
+            })
+            .on_click(cx.listener(|this, _, _window, cx| {
+                this.toggle_theme_polarity(cx);
+            }))
+            .child(Icon::new(theme_toggle_icon).xsmall());
+
+        let shortcuts_btn = div()
+            .id("titlebar-shortcuts-btn")
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(26.0))
+            .rounded_md()
+            .cursor_pointer()
+            .text_xs()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(if self.shortcuts_open {
+                theme::accent()
+            } else {
+                theme::text_muted()
+            })
+            .when(self.shortcuts_open, |s| s.bg(theme::bg_surface()))
+            .hover(|s| s.bg(theme::bg_surface()).text_color(theme::text()))
+            .active(|s| s.opacity(0.65))
+            .tooltip(|window, cx| Tooltip::new("Keyboard shortcuts (Ctrl+/)").build(window, cx))
+            .on_click(cx.listener(|this, _, _window, cx| {
+                this.toggle_shortcuts(cx);
+            }))
+            .child("?");
+
+        let workspace_pill = (self.workspace_mode != WorkspaceMode::Selector)
+            .then(|| self.workspace_context_pill(cx));
+
         h_flex()
             .id("titlebar")
             .h(px(40.0))
@@ -37,6 +90,7 @@ impl super::Chamber {
                     .pl(px(8.0))
                     .gap_2()
                     .child(menu_button(&cx.entity()))
+                    .children(workspace_pill)
                     .children(self.update_pill(cx))
                     .children(self.repo_monitor_pill(cx))
                     .children(self.github_monitor_pill(cx)),
@@ -48,16 +102,109 @@ impl super::Chamber {
                     .h_full()
                     .items_center()
                     .justify_end()
+                    .gap_1()
+                    .child(shortcuts_btn)
+                    .child(theme_toggle)
                     .child(controls),
             )
+    }
+
+    /// Compact in-memory workspace/branch & active-working-quark pill in the titlebar.
+    /// Reads exclusively from cached `Chamber` fields (zero render-thread disk/git I/O).
+    fn workspace_context_pill(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let workspace_name = crate::vcs::repo_root_of(&self.path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("workspace");
+        let current_branch = self
+            .git_branches
+            .as_ref()
+            .and_then(|bs| bs.iter().find(|b| b.is_current).map(|b| b.name.as_str()))
+            .or_else(|| {
+                (!self.git_base_branch.is_empty()).then_some(self.git_base_branch.as_str())
+            });
+        let active_quarks = self
+            .view
+            .roster
+            .iter()
+            .filter(|r| r.adopted && r.enabled)
+            .filter(|r| {
+                let live = self
+                    .last_live_activities
+                    .get(&r.id)
+                    .and_then(|a| a.as_ref())
+                    .is_some();
+                matches!(
+                    effective_presence_state(r.state, r.adopted, r.enabled, live),
+                    QuarkState::Excited | QuarkState::Thinking
+                )
+            })
+            .count();
+
+        let (label, active_badge) =
+            titlebar_workspace_pill_parts(workspace_name, current_branch, active_quarks);
+        let working_color = theme::presence(QuarkState::Excited);
+
+        h_flex()
+            .id("titlebar-workspace-pill")
+            .items_center()
+            .gap_1p5()
+            .px_2()
+            .py_0p5()
+            .max_w(px(260.0))
+            .rounded_full()
+            .cursor_pointer()
+            .bg(theme::bg_surface())
+            .border_1()
+            .border_color(theme::hairline_border())
+            .text_xs()
+            .text_color(theme::text_secondary())
+            .hover(|s| s.bg(theme::surface_hover()).text_color(theme::text()))
+            .active(|s| s.opacity(0.75))
+            .tooltip(|window, cx| Tooltip::new("Switch project (Ctrl+O)").build(window, cx))
+            .on_click(cx.listener(|this, _, _window, cx| {
+                this.toggle_project_switcher(cx);
+            }))
+            .child(
+                Icon::new(IconName::Folder)
+                    .xsmall()
+                    .text_color(theme::text_muted()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(label),
+            )
+            .when_some(active_badge, |el, badge| {
+                el.child(
+                    h_flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .pl_1()
+                        .border_l_1()
+                        .border_color(theme::hairline_border())
+                        .text_color(working_color)
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(div().size(px(6.0)).rounded_full().bg(working_color))
+                        .child(badge),
+                )
+            })
     }
 
     /// A collapsed rail: a fixed vertical strip with just the expand affordance
     /// (and, on the Quarks rail, the pinned Settings button).
     pub(super) fn rail_strip(&self, rail: Rail, cx: &mut Context<Self>) -> impl IntoElement {
-        let (id, icon) = match rail {
-            Rail::Roster => ("roster-strip", IconName::PanelLeftOpen),
-            Rail::Inspector => ("inspector-strip", IconName::PanelRightOpen),
+        let (id, icon, expand_tip) = match rail {
+            Rail::Roster => ("roster-strip", IconName::PanelLeftOpen, "Expand Quarks rail"),
+            Rail::Inspector => (
+                "inspector-strip",
+                IconName::PanelRightOpen,
+                "Expand Inspector rail",
+            ),
         };
         // A folded rail is a rounded smoked-glass pill, matching the expanded panels — a
         // square bar here broke the window's rounded corners at the edge. It fills a p_2
@@ -77,9 +224,12 @@ impl super::Chamber {
             .child(
                 div()
                     .id("expand")
+                    .cursor_pointer()
                     .text_color(theme::text_muted())
+                    .hover(|s| s.text_color(theme::text()))
                     .child(Icon::new(icon).small())
                     .active(|s| s.opacity(0.6))
+                    .tooltip(move |window, cx| Tooltip::new(expand_tip).build(window, cx))
                     .on_click(
                         cx.listener(move |this, _, window, cx| this.toggle_rail(rail, window, cx)),
                     ),
@@ -132,10 +282,26 @@ impl super::Chamber {
                     .bg(dot_color)
                     .border_2()
                     .border_color(theme::bg_elevated());
+                let avatar_tip = folded_rail_avatar_tooltip(
+                    &id.name,
+                    effective_state,
+                    r.adopted,
+                    r.enabled,
+                );
+                let quark_id_click = r.id.clone();
                 avatars = avatars.child(
                     div()
                         .id(SharedString::from(format!("rail-avatar-{}", r.id)))
                         .relative()
+                        .cursor_pointer()
+                        .rounded_full()
+                        .hover(|s| s.opacity(0.85))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(SharedString::from(avatar_tip.clone())).build(window, cx)
+                        })
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.open_quark_info(quark_id_click.clone(), InfoTab::Home, cx);
+                        }))
                         .child(
                             identity_avatar_with_state(&id, 20.0, Some(effective_state), r.enabled),
                         )
@@ -184,6 +350,9 @@ impl super::Chamber {
             .active(|s| s.opacity(0.7))
             .child(Icon::new(IconName::Settings).small())
             .when(!icon_only, |this| this.child("Settings"))
+            .when(icon_only, |this| {
+                this.tooltip(|window, cx| Tooltip::new("Settings").build(window, cx))
+            })
             .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)))
     }
 
@@ -550,6 +719,67 @@ fn update_pill_spec(
     })
 }
 
+/// Tooltip copy for the titlebar one-click light/dark theme polarity toggle.
+pub(super) fn theme_polarity_toggle_tooltip(
+    is_dark: bool,
+    last_dark_preset: config::ThemePreset,
+) -> String {
+    if is_dark {
+        format!(
+            "Switch to {} (light theme · Ctrl+Shift+L)",
+            config::ThemePreset::Daylight.label()
+        )
+    } else {
+        let dark = if last_dark_preset.is_dark() {
+            last_dark_preset
+        } else {
+            config::ThemePreset::Obsidian
+        };
+        format!("Switch to {} (dark theme · Ctrl+Shift+L)", dark.label())
+    }
+}
+
+/// Formats the titlebar workspace/branch label and optional active-working badge.
+pub(super) fn titlebar_workspace_pill_parts(
+    workspace_name: &str,
+    branch: Option<&str>,
+    active_quarks: usize,
+) -> (String, Option<String>) {
+    let name = workspace_name.trim();
+    let ws = if name.is_empty() { "workspace" } else { name };
+    let branch_clean = branch.map(str::trim).filter(|b| !b.is_empty());
+    let label = match branch_clean {
+        Some(b) => format!("{ws} · {b}"),
+        None => ws.to_string(),
+    };
+    let active_badge = (active_quarks > 0).then(|| format!("{active_quarks} active"));
+    (label, active_badge)
+}
+
+/// Tooltip copy for folded Roster rail quark avatars (`<Name> · <Status>`).
+pub(super) fn folded_rail_avatar_tooltip(
+    display_name: &str,
+    state: QuarkState,
+    adopted: bool,
+    enabled: bool,
+) -> String {
+    let status = if !adopted {
+        "Catalogue"
+    } else if !enabled {
+        "Disabled"
+    } else {
+        match state {
+            QuarkState::Ground => "Available",
+            QuarkState::Excited => "Working",
+            QuarkState::Thinking => "Thinking",
+            QuarkState::Waiting => "Waiting",
+            QuarkState::Blocked => "Blocked",
+            QuarkState::Error => "Error",
+        }
+    };
+    format!("{display_name} · {status} (click for details)")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,5 +794,53 @@ mod tests {
         assert!(tip.contains("0.33.59"));
         assert!(tip.contains("building"));
         assert!(update_pill_spec(&UpdateState::Idle).is_none());
+    }
+
+    #[test]
+    fn theme_polarity_toggle_tooltip_names_destination_preset() {
+        let to_light = theme_polarity_toggle_tooltip(true, config::ThemePreset::Nord);
+        assert!(to_light.contains("Daylight Paper"));
+        assert!(to_light.contains("light"));
+        assert!(to_light.contains("Ctrl+Shift+L"));
+
+        let to_dark = theme_polarity_toggle_tooltip(false, config::ThemePreset::Nord);
+        assert!(to_dark.contains("Nord Frost"));
+        assert!(to_dark.contains("dark"));
+        assert!(to_dark.contains("Ctrl+Shift+L"));
+
+        let fallback = theme_polarity_toggle_tooltip(false, config::ThemePreset::Daylight);
+        assert!(fallback.contains("Obsidian Neutral"));
+    }
+
+    #[test]
+    fn folded_rail_avatar_tooltip_surfaces_name_and_state() {
+        assert_eq!(
+            folded_rail_avatar_tooltip("Agy", QuarkState::Excited, true, true),
+            "Agy · Working (click for details)"
+        );
+        assert_eq!(
+            folded_rail_avatar_tooltip("Opus", QuarkState::Ground, true, false),
+            "Opus · Disabled (click for details)"
+        );
+        assert_eq!(
+            folded_rail_avatar_tooltip("Codex", QuarkState::Ground, false, true),
+            "Codex · Catalogue (click for details)"
+        );
+    }
+
+    #[test]
+    fn titlebar_workspace_pill_parts_formats_workspace_branch_and_active_badge() {
+        assert_eq!(
+            titlebar_workspace_pill_parts("hadron", Some("main"), 0),
+            ("hadron · main".to_string(), None)
+        );
+        assert_eq!(
+            titlebar_workspace_pill_parts("hadron", Some("feat/ui"), 2),
+            ("hadron · feat/ui".to_string(), Some("2 active".to_string()))
+        );
+        assert_eq!(
+            titlebar_workspace_pill_parts("  ", Some("   "), 1),
+            ("workspace".to_string(), Some("1 active".to_string()))
+        );
     }
 }
