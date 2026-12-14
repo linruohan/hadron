@@ -116,6 +116,28 @@ const LANE_W: f32 = 16.0;
 /// Cap for a `--decorate` ref chip so it cannot squeeze the subject out.
 const DECO_CHIP_MAX_W: f32 = 190.0;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CommitContextPayloads {
+    pub full_hash: String,
+    pub short_hash: String,
+    pub subject: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BranchContextActions {
+    pub copy_name: String,
+    pub compare_target: String,
+    pub checkout_target: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct WorktreeContextPayloads {
+    pub path: Option<String>,
+    pub branch: Option<String>,
+    pub open_folder_path: Option<String>,
+}
+
 impl super::Chamber {
     /// The Git rail: local branches (with merged-into-`main` status and click-to-diff),
     /// every worktree of this repo, and a coloured commit graph — so "is it merged?",
@@ -159,17 +181,14 @@ impl super::Chamber {
                                 .child("Hadron uses Git worktrees to isolate Quark execution and track swarm progress. This workspace is not yet a Git repository."),
                         )
                         .child(
-                            div()
-                                .id("init-git-btn")
+                            widgets::chip_button("init-git-btn")
+                                .justify_center()
                                 .px_3()
                                 .py_2()
-                                .rounded_md()
                                 .bg(theme::accent())
+                                .border_color(theme::accent())
                                 .text_color(theme::field_base())
                                 .font_weight(gpui::FontWeight::BOLD)
-                                .text_xs()
-                                .text_center()
-                                .cursor_pointer()
                                 .hover(|s| s.opacity(0.85))
                                 .child(if self.git_initializing {
                                     "Initializing Git Workspace…"
@@ -257,22 +276,7 @@ impl super::Chamber {
                     .on_click(cx.listener(move |this, _, _window, cx| {
                         this.git_subtab = GitSubtab::from_index(ix);
                         if this.git_subtab == GitSubtab::Changes {
-                            this.git_working_diff_seq = this.git_working_diff_seq.wrapping_add(1);
-                            let seq = this.git_working_diff_seq;
-                            let root = crate::vcs::repo_root_of(&this.path).to_path_buf();
-                            cx.spawn(async move |this, cx| {
-                                let diff = cx
-                                    .background_executor()
-                                    .spawn(async move { crate::vcs::working_diff(&root) })
-                                    .await;
-                                let _ = this.update(cx, |chamber, cx| {
-                                    if chamber.git_working_diff_seq == seq {
-                                        chamber.working_diff = diff;
-                                        cx.notify();
-                                    }
-                                });
-                            })
-                            .detach();
+                            this.refresh_working_diff(cx);
                         } else if matches!(this.git_subtab, GitSubtab::Worktrees | GitSubtab::Branches) {
                             this.refresh_git_worktrees(cx);
                         }
@@ -313,6 +317,32 @@ impl super::Chamber {
                     .working_diff
                     .as_ref()
                     .is_some_and(|d| !d.is_empty());
+                let changes_summary = Self::changes_header_summary(self.working_diff.as_deref());
+                let changes_toolbar = h_flex()
+                    .id("git-changes-toolbar")
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .pb_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(changes_summary),
+                    )
+                    .child(
+                        widgets::chip_button("git-changes-refresh-btn")
+                            .rounded_full()
+                            .px_2p5()
+                            .child(Icon::new(IconName::Redo).xsmall())
+                            .child("Refresh")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_working_diff(cx);
+                            })),
+                    );
 
                 let diff_content = if has_commit_diff || has_working_diff {
                     let mut col = v_flex().w_full().gap_2();
@@ -350,7 +380,13 @@ impl super::Chamber {
                     .track_scroll(&self.changes_scroll)
                     .px_3()
                     .pb_3()
-                    .child(diff_content)
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_1()
+                            .child(changes_toolbar)
+                            .child(diff_content),
+                    )
                     .into_any_element()
             }
             GitSubtab::Graph => div()
@@ -360,10 +396,7 @@ impl super::Chamber {
                 .child(self.git_graph_section(cx))
                 .into_any_element(),
             GitSubtab::Diff3Way => div()
-                .id("git-scroll")
                 .size_full()
-                .overflow_y_scroll()
-                .track_scroll(&self.git_scroll)
                 .px_3()
                 .pb_3()
                 .child(self.git_diff_inspector_section(cx))
@@ -388,6 +421,7 @@ impl super::Chamber {
 
         let git_pane = match selected {
             GitSubtab::Graph => git_pane.vertical_scrollbar(&self.git_graph_list),
+            GitSubtab::Diff3Way => git_pane.vertical_scrollbar(&self.diff3way_list),
             GitSubtab::Changes => git_pane.vertical_scrollbar(&self.changes_scroll),
             _ => git_pane.vertical_scrollbar(&self.git_scroll),
         };
@@ -450,17 +484,140 @@ impl super::Chamber {
             .child(div().font_family(mono_font.clone()).child(short))
     }
 
+    /// Refresh working-tree diff off the UI thread with sequence guarding.
+    pub(super) fn refresh_working_diff(&mut self, cx: &mut Context<Self>) {
+        self.git_working_diff_seq = self.git_working_diff_seq.wrapping_add(1);
+        let seq = self.git_working_diff_seq;
+        let root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        cx.spawn(async move |this, cx| {
+            let diff = cx
+                .background_executor()
+                .spawn(async move { crate::vcs::working_diff(&root) })
+                .await;
+            let _ = this.update(cx, |chamber, cx| {
+                if chamber.git_working_diff_seq == seq {
+                    chamber.working_diff = diff;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn changes_header_summary(working_diff: Option<&[crate::vcs::FileDiff]>) -> String {
+        match working_diff {
+            None => "Working tree · Scanning…".to_string(),
+            Some(files) => {
+                let count = files.len();
+                let noun = if count == 1 { "file" } else { "files" };
+                format!("{count} changed {noun}")
+            }
+        }
+    }
+
     // ── Branches ───────────────────────────────────────────────────────────────
 
-    /// Return the ordered list of branch entries visible under the active [`BranchScope`]
-    /// so cursor navigation (`j`/`k` and `Enter`) and row rendering share one index space.
+    /// Filter a branch slice by the unmerged-only toggle and case-insensitive substring query
+    /// (SSOT between rendering and cursor navigation).
+    pub(super) fn filter_branch_list<'a>(
+        branches: &'a [crate::vcs::BranchInfo],
+        unmerged_only: bool,
+        query: &str,
+    ) -> Vec<&'a crate::vcs::BranchInfo> {
+        let needle = query.trim().to_lowercase();
+        branches
+            .iter()
+            .filter(|b| {
+                (!unmerged_only || !b.merged)
+                    && (needle.is_empty() || b.name.to_lowercase().contains(&needle))
+            })
+            .collect()
+    }
+
+    /// Build clipboard payloads for a commit row's right-click context menu.
+    pub(super) fn commit_context_payloads(
+        row: &crate::vcs::GraphRow,
+    ) -> Option<CommitContextPayloads> {
+        let hash = row.hash.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+        let full_hash = row
+            .full_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(hash)
+            .to_string();
+        let short_hash: String = if full_hash.chars().count() >= 7 {
+            full_hash.chars().take(7).collect()
+        } else {
+            hash.to_string()
+        };
+        let subject = row.subject.trim().to_string();
+        let summary = if subject.is_empty() {
+            short_hash.clone()
+        } else {
+            format!("{short_hash} {subject}")
+        };
+        Some(CommitContextPayloads {
+            full_hash,
+            short_hash,
+            subject,
+            summary,
+        })
+    }
+
+    /// Build context-menu action payloads for a branch row.
+    /// `Checkout Branch` is offered only for local non-current branches so remote
+    /// refs cannot inadvertently detach `HEAD`.
+    pub(super) fn branch_context_actions(
+        branch: &crate::vcs::BranchInfo,
+        is_remote: bool,
+    ) -> BranchContextActions {
+        BranchContextActions {
+            copy_name: branch.name.clone(),
+            compare_target: branch.name.clone(),
+            checkout_target: (!branch.is_current && !is_remote).then(|| branch.name.clone()),
+        }
+    }
+
+    /// Build context-menu payloads for a worktree row.
+    pub(super) fn worktree_context_payloads(
+        wt: &crate::vcs::WorktreeInfo,
+    ) -> WorktreeContextPayloads {
+        let path = {
+            let trimmed = wt.path.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        let branch = wt
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .map(str::to_string);
+        WorktreeContextPayloads {
+            open_folder_path: path.clone(),
+            path,
+            branch,
+        }
+    }
+
+    /// Return the ordered list of branch entries visible under the active [`BranchScope`],
+    /// unmerged filter, and search query so cursor navigation (`j`/`k` and `Enter`) and row
+    /// rendering share one index space.
     pub(in crate::app) fn visible_branches(&self) -> Vec<&crate::vcs::BranchInfo> {
-        let local = self.git_branches.as_deref().unwrap_or(&[]);
-        let remote = self.git_remote_branches.as_deref().unwrap_or(&[]);
+        let local = Self::filter_branch_list(
+            self.git_branches.as_deref().unwrap_or(&[]),
+            self.git_branch_unmerged_only,
+            &self.git_branch_filter_query,
+        );
+        let remote = Self::filter_branch_list(
+            self.git_remote_branches.as_deref().unwrap_or(&[]),
+            self.git_branch_unmerged_only,
+            &self.git_branch_filter_query,
+        );
         match self.git_branch_scope {
-            BranchScope::All => local.iter().chain(remote.iter()).collect(),
-            BranchScope::Local => local.iter().collect(),
-            BranchScope::Remote => remote.iter().collect(),
+            BranchScope::All => local.into_iter().chain(remote).collect(),
+            BranchScope::Local => local,
+            BranchScope::Remote => remote,
         }
     }
 
@@ -475,7 +632,9 @@ impl super::Chamber {
         let color = Self::branch_status_color(Some(branch.merged));
         let is_selected = self.git_selected_branch.as_deref() == Some(branch.name.as_str());
         let name = branch.name.clone();
+        let actions = Self::branch_context_actions(branch, is_remote);
         let is_cursor = self.git_cursor_branch == Some(cursor_ix);
+        let view = cx.entity().clone();
         let row = h_flex()
             .id(("branch-row", cursor_ix))
             .w_full()
@@ -499,6 +658,46 @@ impl super::Chamber {
                 this.select_branch(name.clone(), cx);
                 cx.notify();
             }))
+            .context_menu(move |mut menu, _, _| {
+                let copy_name = actions.copy_name.clone();
+                let view_copy = view.clone();
+                menu = menu.item(PopupMenuItem::new("Copy Branch Name").on_click(
+                    move |_, window, cx| {
+                        view_copy.update(cx, |this, cx| {
+                            this.handle_context_menu_action(
+                                ContextMenuAction::CopyText(copy_name.clone()),
+                                cx,
+                            );
+                        });
+                        window.refresh();
+                    },
+                ));
+
+                let compare_name = actions.compare_target.clone();
+                let view_compare = view.clone();
+                menu = menu.item(PopupMenuItem::new("Compare in 3-Way Diff").on_click(
+                    move |_, window, cx| {
+                        view_compare.update(cx, |this, cx| {
+                            this.compare_branch_in_3way(compare_name.clone(), cx);
+                        });
+                        window.refresh();
+                    },
+                ));
+
+                if let Some(checkout_name) = actions.checkout_target.clone() {
+                    let view_checkout = view.clone();
+                    menu = menu.item(PopupMenuItem::new("Checkout Branch").on_click(
+                        move |_, window, cx| {
+                            view_checkout.update(cx, |this, cx| {
+                                this.checkout_git_branch(checkout_name.clone(), cx);
+                            });
+                            window.refresh();
+                        },
+                    ));
+                }
+
+                menu
+            })
             .child(Self::commit_token(&branch.head, color, mono_font))
             .child(
                 div()
@@ -551,8 +750,16 @@ impl super::Chamber {
 
     fn git_branches_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mono_font = cx.theme().mono_font_family.clone();
-        let local_count = self.git_branches.as_ref().map(|b| b.len()).unwrap_or(0);
-        let remote_count = self.git_remote_branches.as_ref().map(|b| b.len()).unwrap_or(0);
+        let unmerged_only = self.git_branch_unmerged_only;
+        let query = self.git_branch_filter_query.as_str();
+        let trimmed_query = query.trim();
+        let has_query = !trimmed_query.is_empty();
+        let local_all = self.git_branches.as_deref().unwrap_or(&[]);
+        let remote_all = self.git_remote_branches.as_deref().unwrap_or(&[]);
+        let local = Self::filter_branch_list(local_all, unmerged_only, query);
+        let remote = Self::filter_branch_list(remote_all, unmerged_only, query);
+        let local_count = local_all.len();
+        let remote_count = remote_all.len();
         let total_count = local_count + remote_count;
         let selected_scope = self.git_branch_scope;
         let fetching = self.git_fetching_remotes;
@@ -577,6 +784,14 @@ impl super::Chamber {
                         this.git_cursor_branch = None;
                         cx.notify();
                     }))
+            }));
+
+        let unmerged_pill = widgets::filter_pill("git-branches-unmerged-pill", unmerged_only)
+            .child("Unmerged")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.git_branch_unmerged_only = !this.git_branch_unmerged_only;
+                this.git_cursor_branch = None;
+                cx.notify();
             }));
 
         let fetch_btn = widgets::chip_button("git-branches-fetch-btn")
@@ -643,23 +858,82 @@ impl super::Chamber {
 
         let toolbar = h_flex()
             .w_full()
+            .flex_wrap()
             .justify_between()
             .items_center()
             .gap_2()
-            .pb_2()
-            .child(scope_pills)
+            .pb_1p5()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
+                    .child(scope_pills)
+                    .child(unmerged_pill),
+            )
             .child(fetch_btn);
+
+        let search_bar = h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_1p5()
+            .pb_2()
+            // Prevent clicks inside the filter input from bubbling up to `git-tab-panel`
+            // and stealing focus back to `this.git_focus`.
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                Icon::new(IconName::Search)
+                    .xsmall()
+                    .text_color(theme::text_muted()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&self.git_branch_filter_input).xsmall().w_full()),
+            )
+            .when(has_query, |row| {
+                row.child(
+                    widgets::chip_button("git-branch-filter-clear")
+                        .px_1p5()
+                        .py_0p5()
+                        .tooltip(|window, cx| Tooltip::new("Clear branch filter").build(window, cx))
+                        .child(Icon::new(IconName::Close).xsmall())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.git_branch_filter_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            this.git_branch_filter_query.clear();
+                            this.git_cursor_branch = None;
+                            cx.notify();
+                        })),
+                )
+            });
 
         let rows: gpui::AnyElement = if self.git_branches.is_none() && self.git_remote_branches.is_none() {
             Self::muted("Loading branches...").into_any_element()
         } else {
-            let local = self.git_branches.as_deref().unwrap_or(&[]);
-            let remote = self.git_remote_branches.as_deref().unwrap_or(&[]);
+            let base_name = self.git_base_branch.as_str();
             match selected_scope {
                 BranchScope::Local => {
                     if local.is_empty() {
-                        widgets::empty_state(None, "No Local Branches", "No local branches found.")
-                            .into_any_element()
+                        let (title, detail) = if has_query {
+                            (
+                                "No Matching Local Branches",
+                                format!("No local branches match \"{trimmed_query}\"."),
+                            )
+                        } else if unmerged_only {
+                            (
+                                "No Unmerged Local Branches",
+                                format!("All local branches are merged into `{base_name}`."),
+                            )
+                        } else {
+                            (
+                                "No Local Branches",
+                                "No local branches found.".to_string(),
+                            )
+                        };
+                        widgets::empty_state(None, title, detail).into_any_element()
                     } else {
                         let mut list = v_flex().w_full();
                         for (ix, branch) in local.iter().enumerate() {
@@ -676,12 +950,23 @@ impl super::Chamber {
                 }
                 BranchScope::Remote => {
                     if remote.is_empty() {
-                        widgets::empty_state(
-                            None,
-                            "No Remote Branches",
-                            "No remote-tracking branches found.",
-                        )
-                        .into_any_element()
+                        let (title, detail) = if has_query {
+                            (
+                                "No Matching Remote Branches",
+                                format!("No remote branches match \"{trimmed_query}\"."),
+                            )
+                        } else if unmerged_only {
+                            (
+                                "No Unmerged Remote Branches",
+                                format!("All remote branches are merged into `{base_name}`."),
+                            )
+                        } else {
+                            (
+                                "No Remote Branches",
+                                "No remote-tracking branches found.".to_string(),
+                            )
+                        };
+                        widgets::empty_state(None, title, detail).into_any_element()
                     } else {
                         let mut list = v_flex().w_full();
                         for (ix, branch) in remote.iter().enumerate() {
@@ -698,12 +983,23 @@ impl super::Chamber {
                 }
                 BranchScope::All => {
                     if local.is_empty() && remote.is_empty() {
-                        widgets::empty_state(
-                            None,
-                            "No Branches",
-                            "No local or remote branches found.",
-                        )
-                        .into_any_element()
+                        let (title, detail) = if has_query {
+                            (
+                                "No Matching Branches",
+                                format!("No branches match \"{trimmed_query}\"."),
+                            )
+                        } else if unmerged_only {
+                            (
+                                "No Unmerged Branches",
+                                format!("All local and remote branches are merged into `{base_name}`."),
+                            )
+                        } else {
+                            (
+                                "No Branches",
+                                "No local or remote branches found.".to_string(),
+                            )
+                        };
+                        widgets::empty_state(None, title, detail).into_any_element()
                     } else {
                         let mut list = v_flex().w_full().gap_2();
                         let mut local_sec = v_flex().w_full();
@@ -717,9 +1013,15 @@ impl super::Chamber {
                                 .child(format!("LOCAL BRANCHES ({})", local.len())),
                         );
                         if local.is_empty() {
-                            local_sec = local_sec.child(
-                                div().px_2().py_1().child(Self::muted("No local branches.")),
-                            );
+                            local_sec = local_sec.child(div().px_2().py_1().child(Self::muted(
+                                if has_query {
+                                    "No matching local branches."
+                                } else if unmerged_only {
+                                    "No unmerged local branches."
+                                } else {
+                                    "No local branches."
+                                },
+                            )));
                         } else {
                             for (ix, branch) in local.iter().enumerate() {
                                 local_sec = local_sec.child(self.render_branch_row(
@@ -744,12 +1046,15 @@ impl super::Chamber {
                                 .child(format!("REMOTE BRANCHES ({})", remote.len())),
                         );
                         if remote.is_empty() {
-                            remote_sec = remote_sec.child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .child(Self::muted("No remote-tracking branches.")),
-                            );
+                            remote_sec = remote_sec.child(div().px_2().py_1().child(Self::muted(
+                                if has_query {
+                                    "No matching remote-tracking branches."
+                                } else if unmerged_only {
+                                    "No unmerged remote-tracking branches."
+                                } else {
+                                    "No remote-tracking branches."
+                                },
+                            )));
                         } else {
                             let offset = local.len();
                             for (ix, branch) in remote.iter().enumerate() {
@@ -773,6 +1078,7 @@ impl super::Chamber {
             .w_full()
             .gap_1()
             .child(toolbar)
+            .child(search_bar)
             .child(rows)
     }
 
@@ -812,6 +1118,40 @@ impl super::Chamber {
                     chamber.git_branch_diff_loading = false;
                     cx.notify();
                 }
+            });
+        })
+        .detach();
+    }
+
+    /// Select `branch` (without toggling off if already selected) and switch to `Git > 3-Way Diff`.
+    pub(crate) fn compare_branch_in_3way(&mut self, branch: String, cx: &mut Context<Self>) {
+        if self.git_selected_branch.as_deref() != Some(branch.as_str()) {
+            self.select_branch(branch, cx);
+        }
+        self.select_git_subtab(GitSubtab::Diff3Way, cx);
+    }
+
+    /// Check out an existing local branch asynchronously off the UI thread.
+    pub(crate) fn checkout_git_branch(&mut self, branch: String, cx: &mut Context<Self>) {
+        let root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        let branch_bg = branch.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { crate::vcs::checkout_branch(&root, &branch_bg) })
+                .await;
+            let _ = this.update(cx, |chamber, cx| {
+                match res {
+                    Ok(msg) => {
+                        chamber.show_toast(ToastKind::Success, msg, Some(3), cx);
+                        chamber.refresh_git_worktrees(cx);
+                        chamber.refresh_working_diff(cx);
+                    }
+                    Err(err) => {
+                        chamber.show_toast(ToastKind::Error, err, Some(5), cx);
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -896,11 +1236,20 @@ impl super::Chamber {
                             .child(format!("Changes in {title}")),
                     )
                     .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .child("close ×"),
+                        widgets::chip_button("branch-diff-close-btn")
+                            .px_1p5()
+                            .py_0()
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.git_branch_diff_seq = this.git_branch_diff_seq.wrapping_add(1);
+                                this.git_selected_branch = None;
+                                this.git_branch_diff = None;
+                                this.git_branch_diff_loading = false;
+                                cx.notify();
+                            }))
+                            .child(Icon::new(IconName::Close).xsmall())
+                            .child("Close"),
                     ),
             )
             .child(body)
@@ -1147,11 +1496,21 @@ impl super::Chamber {
                             .child(format!("Changes in commit {short_hash}")),
                     )
                     .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .child("close ×"),
+                        widgets::chip_button("commit-diff-close-btn")
+                            .px_1p5()
+                            .py_0()
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.git_commit_diff_seq = this.git_commit_diff_seq.wrapping_add(1);
+                                this.git_selected_commit = None;
+                                this.git_commit_diff = None;
+                                this.git_commit_message = None;
+                                this.git_commit_diff_loading = false;
+                                cx.notify();
+                            }))
+                            .child(Icon::new(IconName::Close).xsmall())
+                            .child("Close"),
                     ),
             )
             .when_some(self.git_commit_message.as_ref(), |this, msg| {
@@ -1405,6 +1764,9 @@ impl super::Chamber {
                         selects.is_some() && self.git_selected_branch == selects;
                     let is_cursor = self.git_cursor_worktree == Some(ix);
                     let collision_badge = Self::format_worktree_collision_badge(&wt.colliding_files);
+                    let wt_payloads = Self::worktree_context_payloads(wt);
+                    let has_wt_menu = wt_payloads.path.is_some() || wt_payloads.branch.is_some();
+                    let wt_view = cx.entity().clone();
                     let mut card = v_flex()
                         .id(("worktree-row", ix))
                         .w_full()
@@ -1412,8 +1774,9 @@ impl super::Chamber {
                         .gap_1()
                         .py_1()
                         .px_2()
-                        .border_b_1()
-                        .border_color(theme::glass_highlight())
+                        .rounded_md()
+                        .border_1()
+                        .border_color(gpui::transparent_black())
                         .when_some(selects, |d, name| {
                             d.cursor_pointer()
                                 .hover(|s| s.bg(theme::bg_surface_raised()))
@@ -1426,7 +1789,6 @@ impl super::Chamber {
                         })
                         .when(is_cursor, |d| {
                             d.bg(theme::bg_surface_raised())
-                                .border_1()
                                 .border_color(theme::accent())
                         })
                         .when(is_selected && !is_cursor, |d| d.bg(theme::bg_surface_raised()))
@@ -1515,10 +1877,62 @@ impl super::Chamber {
                         }
                         card = card.child(detail_box);
                     }
+                    let card_el: gpui::AnyElement = if has_wt_menu {
+                        let payloads = wt_payloads.clone();
+                        let view = wt_view.clone();
+                        card.context_menu(move |mut menu, _, _| {
+                            if let Some(path) = payloads.path.clone() {
+                                let view_p = view.clone();
+                                menu = menu.item(PopupMenuItem::new("Copy Worktree Path").on_click(
+                                    move |_, window, cx| {
+                                        view_p.update(cx, |this, cx| {
+                                            this.handle_context_menu_action(
+                                                ContextMenuAction::CopyText(path.clone()),
+                                                cx,
+                                            );
+                                        });
+                                        window.refresh();
+                                    },
+                                ));
+                            }
+                            if let Some(branch) = payloads.branch.clone() {
+                                let view_b = view.clone();
+                                menu = menu.item(PopupMenuItem::new("Copy Branch Name").on_click(
+                                    move |_, window, cx| {
+                                        view_b.update(cx, |this, cx| {
+                                            this.handle_context_menu_action(
+                                                ContextMenuAction::CopyText(branch.clone()),
+                                                cx,
+                                            );
+                                        });
+                                        window.refresh();
+                                    },
+                                ));
+                            }
+                            if let Some(folder) = payloads.open_folder_path.clone() {
+                                let view_o = view.clone();
+                                menu = menu.item(PopupMenuItem::new("Open in File Manager").on_click(
+                                    move |_, window, cx| {
+                                        view_o.update(cx, |this, cx| {
+                                            this.handle_context_menu_action(
+                                                ContextMenuAction::OpenInFolder(folder.clone()),
+                                                cx,
+                                            );
+                                        });
+                                        window.refresh();
+                                    },
+                                ));
+                            }
+                            menu
+                        })
+                        .into_any_element()
+                    } else {
+                        card.into_any_element()
+                    };
                     // The diff panel goes UNDER the row that was clicked, not after the
                     // whole list — the same accordion the branch rows use, and the same
                     // reason (a panel below 100 rows reads as a dead click).
-                    let mut entry = v_flex().w_full().child(card);
+                    let mut entry = v_flex().w_full().child(card_el);
                     if let (true, Some(name)) = (is_selected, wt.branch.as_deref()) {
                         entry = entry.child(self.branch_diff_panel(name, cx));
                     }
@@ -1546,25 +1960,74 @@ impl super::Chamber {
 
     // ── Graph ────────────────────────────────────────────────────────────────────
 
+    /// Match a commit `GraphRow` against a trimmed case-insensitive query across
+    /// `hash`, `full_hash`, `subject`, `author`, and `decorations`. Connector-only
+    /// rows (`hash.is_none()`) return `false`.
+    pub(super) fn graph_row_matches_query(row: &crate::vcs::GraphRow, query: &str) -> bool {
+        if row.hash.is_none() {
+            return false;
+        }
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return true;
+        }
+        row.hash
+            .as_deref()
+            .is_some_and(|h| h.to_lowercase().contains(&needle))
+            || row
+                .full_hash
+                .as_deref()
+                .is_some_and(|h| h.to_lowercase().contains(&needle))
+            || row.subject.to_lowercase().contains(&needle)
+            || row
+                .author
+                .as_deref()
+                .is_some_and(|a| a.to_lowercase().contains(&needle))
+            || row
+                .decorations
+                .iter()
+                .any(|d| d.name.to_lowercase().contains(&needle))
+    }
+
+    /// Parse and filter raw `git log --graph` output into rendered rows.
+    /// When `query` is empty, connector runs are collapsed cleanly; when `query`
+    /// is non-empty, connector-only rows are dropped so orphaned connectors never
+    /// clutter search results.
+    pub(super) fn build_graph_rows(
+        graph: &str,
+        show_snapshots: bool,
+        query: &str,
+    ) -> Vec<crate::vcs::GraphRow> {
+        if graph.trim().is_empty() {
+            return Vec::new();
+        }
+        let has_query = !query.trim().is_empty();
+        let kept: Vec<crate::vcs::GraphRow> = crate::vcs::parse_graph(graph)
+            .into_iter()
+            .filter(|r| show_snapshots || !Self::is_swarm_snapshot(r))
+            .filter(|r| !has_query || Self::graph_row_matches_query(r, query))
+            .collect();
+        if has_query {
+            kept
+        } else {
+            Self::collapse_connectors(kept)
+        }
+    }
+
     /// Recompute the Graph subtab's rows from the raw `git log --graph` string: parse,
-    /// drop swarm snapshots unless the toggle is on, collapse orphaned connector runs,
-    /// and size the rail gutter from the widest lane.
+    /// drop swarm snapshots unless the toggle is on, filter by the active search query,
+    /// collapse orphaned connector runs when unfiltered, and size the rail gutter.
     ///
     /// Derived state on purpose. GPUI re-renders the whole window on every hover
     /// transition, and doing this work *in* the render was what made the tab lag: an
     /// uncapped `git log` re-parsed per mouse-move. Call this wherever an input changes
-    /// — the graph string or the snapshot toggle — and never from a render path.
+    /// — the graph string, snapshot toggle, or search query — and never from a render path.
     pub(in crate::app) fn rebuild_graph_rows(&mut self) {
         let show_snapshots = self.git_show_snapshots;
+        let query = self.git_graph_filter_query.as_str();
         let rows = match self.git_log_graph.as_deref() {
-            Some(graph) if !graph.trim().is_empty() => {
-                let kept: Vec<crate::vcs::GraphRow> = crate::vcs::parse_graph(graph)
-                    .into_iter()
-                    .filter(|r| show_snapshots || !Self::is_swarm_snapshot(r))
-                    .collect();
-                Self::collapse_connectors(kept)
-            }
-            _ => Vec::new(),
+            Some(graph) => Self::build_graph_rows(graph, show_snapshots, query),
+            None => Vec::new(),
         };
         self.git_graph_max_lanes = rows
             .iter()
@@ -1572,6 +2035,12 @@ impl super::Chamber {
             .max()
             .map_or(1, |m| m + 1);
         self.git_graph_rows = rows;
+        if self
+            .git_cursor_graph
+            .is_some_and(|ix| ix >= self.git_graph_rows.len())
+        {
+            self.git_cursor_graph = None;
+        }
         // Every cached item height belongs to the old row set.
         self.git_graph_list.reset(self.git_graph_rows.len());
     }
@@ -1584,35 +2053,105 @@ impl super::Chamber {
 
     fn git_graph_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let show_snapshots = self.git_show_snapshots;
+        let trimmed_query = self.git_graph_filter_query.trim().to_string();
+        let has_query = !trimmed_query.is_empty();
+        let commit_count = self
+            .git_graph_rows
+            .iter()
+            .filter(|r| r.hash.is_some())
+            .count();
+
         let header = h_flex()
             .w_full()
-            .justify_end()
+            .min_w_0()
+            .flex_wrap()
+            .justify_between()
             .items_center()
+            .gap_2()
             .child(
-                h_flex()
-                    .id("snapshot-toggle")
-                    .gap_1p5()
-                    .items_center()
-                    .cursor_pointer()
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child(if has_query {
+                        let noun = if commit_count == 1 { "commit" } else { "commits" };
+                        format!("{commit_count} matching {noun}")
+                    } else {
+                        let noun = if commit_count == 1 { "commit" } else { "commits" };
+                        format!("{commit_count} {noun}")
+                    }),
+            )
+            .child(
+                widgets::filter_pill("snapshot-toggle", show_snapshots)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.git_show_snapshots = !this.git_show_snapshots;
+                        this.git_cursor_graph = None;
                         this.rebuild_graph_rows();
                         cx.notify();
                     }))
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(if show_snapshots { theme::accent() } else { theme::text_muted() })
-                            .child(if show_snapshots { "✓ Swarm snapshots" } else { "Swarm snapshots" }),
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .when(show_snapshots, |d| d.child(Icon::new(IconName::Check).xsmall()))
+                            .child("Swarm snapshots"),
                     ),
             );
 
-        // Rows come from `git_graph_rows` (rebuilt on load and on the snapshot toggle),
+        let search_bar = h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_1p5()
+            .pb_1()
+            // Prevent clicks inside the filter input from bubbling up to `git-tab-panel`
+            // and stealing focus back to `this.git_focus`.
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                Icon::new(IconName::Search)
+                    .xsmall()
+                    .text_color(theme::text_muted()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&self.git_graph_filter_input).xsmall().w_full()),
+            )
+            .when(has_query, |row| {
+                row.child(
+                    widgets::chip_button("git-graph-filter-clear")
+                        .px_1p5()
+                        .py_0p5()
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Clear commit filter").build(window, cx)
+                        })
+                        .child(Icon::new(IconName::Close).xsmall())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.git_graph_filter_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            this.git_graph_filter_query.clear();
+                            this.git_cursor_graph = None;
+                            this.rebuild_graph_rows();
+                            cx.notify();
+                        })),
+                )
+            });
+
+        // Rows come from `git_graph_rows` (rebuilt on load, snapshot toggle, and search),
         // never re-parsed here: this function runs on every hover transition.
         let body: gpui::AnyElement = if self.git_log_graph.is_none() {
             Self::muted("Failed to load commit graph.").into_any_element()
         } else if self.git_graph_rows.is_empty() {
-            Self::muted("No commits.").into_any_element()
+            if has_query {
+                widgets::empty_state(
+                    Some(IconName::Search),
+                    "No matching commits.",
+                    format!("No commits match \"{trimmed_query}\"."),
+                )
+                .into_any_element()
+            } else {
+                Self::muted("No commits.").into_any_element()
+            }
         } else {
             let weak_view = cx.entity().downgrade();
             div()
@@ -1635,6 +2174,7 @@ impl super::Chamber {
             .gap_1()
             .text_sm()
             .child(header.flex_none())
+            .child(search_bar.flex_none())
             .child(body)
     }
 
@@ -1744,6 +2284,8 @@ impl super::Chamber {
 
         let is_cursor = self.git_cursor_graph == Some(ix);
         let click_hash = full_hash.clone();
+        let payloads = Self::commit_context_payloads(row);
+        let view = cx.entity().clone();
         line = line
             .cursor_pointer()
             .hover(|s| s.bg(theme::border()))
@@ -1759,7 +2301,89 @@ impl super::Chamber {
                 cx.notify();
             }));
 
-        let mut entry = v_flex().w_full().child(line);
+        let line_el: gpui::AnyElement = if let Some(p) = payloads {
+            line.context_menu(move |mut menu, _, _| {
+                let full = p.full_hash.clone();
+                let view_full = view.clone();
+                menu = menu.item(PopupMenuItem::new("Copy Hash").on_click(
+                    move |_, window, cx| {
+                        view_full.update(cx, |this, cx| {
+                            this.handle_context_menu_action(
+                                ContextMenuAction::CopyText(full.clone()),
+                                cx,
+                            );
+                        });
+                        window.refresh();
+                    },
+                ));
+
+                let short = p.short_hash.clone();
+                let view_short = view.clone();
+                menu = menu.item(PopupMenuItem::new("Copy Short Hash").on_click(
+                    move |_, window, cx| {
+                        view_short.update(cx, |this, cx| {
+                            this.handle_context_menu_action(
+                                ContextMenuAction::CopyText(short.clone()),
+                                cx,
+                            );
+                        });
+                        window.refresh();
+                    },
+                ));
+
+                if !p.subject.is_empty() {
+                    let subj = p.subject.clone();
+                    let view_subj = view.clone();
+                    menu = menu.item(PopupMenuItem::new("Copy Commit Subject").on_click(
+                        move |_, window, cx| {
+                            view_subj.update(cx, |this, cx| {
+                                this.handle_context_menu_action(
+                                    ContextMenuAction::CopyText(subj.clone()),
+                                    cx,
+                                );
+                            });
+                            window.refresh();
+                        },
+                    ));
+                }
+
+                let summary = p.summary.clone();
+                let view_sum = view.clone();
+                menu = menu.item(PopupMenuItem::new("Copy Commit Summary").on_click(
+                    move |_, window, cx| {
+                        view_sum.update(cx, |this, cx| {
+                            this.handle_context_menu_action(
+                                ContextMenuAction::CopyText(summary.clone()),
+                                cx,
+                            );
+                        });
+                        window.refresh();
+                    },
+                ));
+
+                let inspect_hash = p.full_hash.clone();
+                let view_inspect = view.clone();
+                menu.item(PopupMenuItem::new("Inspect Commit").on_click(
+                    move |_, window, cx| {
+                        view_inspect.update(cx, |this, cx| {
+                            this.git_cursor_graph = Some(ix);
+                            if this.git_selected_commit.as_deref()
+                                != Some(inspect_hash.as_str())
+                            {
+                                this.select_commit(inspect_hash.clone(), cx);
+                            }
+                            cx.notify();
+                        });
+                        window.refresh();
+                    },
+                ))
+            })
+            .into_any_element()
+        } else {
+            line.into_any_element()
+        };
+
+        let mut entry = v_flex().w_full().child(line_el);
         if is_selected {
             let continuation_rail = Self::render_rail_continuation_canvas(row, max_lanes);
             let expanded_panel = h_flex()
@@ -2040,6 +2664,56 @@ impl super::Chamber {
         cx.notify();
     }
 
+    /// Format an in-memory `FileDiff` into a unified diff patch (`git apply`-compatible).
+    pub(super) fn format_file_diff_patch(file: &crate::vcs::FileDiff) -> String {
+        let path = file.path.trim();
+        let display_path = if path.is_empty() { "unknown" } else { path };
+        let mut out = String::new();
+        out.push_str(&format!("diff --git a/{display_path} b/{display_path}\n"));
+        out.push_str(&format!("--- a/{display_path}\n"));
+        out.push_str(&format!("+++ b/{display_path}\n"));
+        for hunk in &file.hunks {
+            out.push_str(&hunk.header);
+            out.push('\n');
+            for line in &hunk.lines {
+                match line {
+                    crate::vcs::DiffLine::Context(text) => {
+                        out.push(' ');
+                        out.push_str(text);
+                        out.push('\n');
+                    }
+                    crate::vcs::DiffLine::Added(text) => {
+                        out.push('+');
+                        out.push_str(text);
+                        out.push('\n');
+                    }
+                    crate::vcs::DiffLine::Removed(text) => {
+                        out.push('-');
+                        out.push_str(text);
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns original `diffs` indices whose file path matches `query` (trimmed,
+    /// case-insensitive). Preserving original indices keeps per-panel open-row sets
+    /// (`changes_open_ixs`, `git_branch_open_ixs`, `git_commit_open_ixs`) aligned.
+    pub(super) fn filter_diff_indices(diffs: &[crate::vcs::FileDiff], query: &str) -> Vec<usize> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return (0..diffs.len()).collect();
+        }
+        diffs
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| file.path.to_lowercase().contains(&q))
+            .map(|(ix, _)| ix)
+            .collect()
+    }
+
     /// One collapsible row per changed file: `path  +A −R`, expanding to its hunks.
     /// Shared by the Changes rail and the per-branch diff so both render identically;
     /// `panel` only selects which open-row set a toggle click mutates.
@@ -2051,12 +2725,61 @@ impl super::Chamber {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let mut list = v_flex().w_full();
+        let trimmed_query = self.git_diff_filter_query.trim().to_string();
+        let has_query = diffs.len() > 1 && !trimmed_query.is_empty();
+        let visible_indices = if diffs.len() > 1 {
+            Self::filter_diff_indices(diffs, &trimmed_query)
+        } else {
+            (0..diffs.len()).collect()
+        };
+
         if diffs.len() > 1 {
             let total = diffs.len();
             let open_count = (0..total).filter(|i| open.contains(i)).count();
             let all_open = open_count == total;
             let all_closed = open_count == 0;
             let prefix = panel.id_prefix();
+
+            let filter_bar = h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .gap_1p5()
+                .pb_1p5()
+                // Prevent clicks inside the filter input from bubbling up to `git-tab-panel`
+                // and stealing focus back to `this.git_focus`.
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    Icon::new(IconName::Search)
+                        .xsmall()
+                        .text_color(theme::text_muted()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&self.git_diff_filter_input).xsmall().w_full()),
+                )
+                .when(has_query, |row| {
+                    row.child(
+                        widgets::chip_button(SharedString::from(format!(
+                            "{prefix}-diff-filter-clear"
+                        )))
+                        .px_1p5()
+                        .py_0p5()
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Clear file filter").build(window, cx)
+                        })
+                        .child(Icon::new(IconName::Close).xsmall())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.git_diff_filter_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            this.git_diff_filter_query.clear();
+                            cx.notify();
+                        })),
+                    )
+                });
+            list = list.child(filter_bar);
 
             let expand_btn =
                 widgets::chip_button(SharedString::from(format!("{prefix}-diff-expand-all")))
@@ -2082,6 +2805,12 @@ impl super::Chamber {
                     .child(Icon::new(IconName::ChevronUp).xsmall())
                     .child("Collapse All");
 
+            let status_label = if has_query {
+                format!("{}/{total} files · {open_count} expanded", visible_indices.len())
+            } else {
+                format!("{open_count}/{total} expanded")
+            };
+
             list = list.child(
                 h_flex()
                     .w_full()
@@ -2093,7 +2822,7 @@ impl super::Chamber {
                         div()
                             .text_xs()
                             .text_color(theme::text_muted())
-                            .child(format!("{open_count}/{total} expanded")),
+                            .child(status_label),
                     )
                     .child(
                         h_flex()
@@ -2104,9 +2833,34 @@ impl super::Chamber {
                             .child(collapse_btn),
                     ),
             );
+
+            if visible_indices.is_empty() {
+                list = list.child(
+                    widgets::empty_state(
+                        Some(IconName::Search),
+                        "No matching files.",
+                        format!("No changed files match \"{trimmed_query}\"."),
+                    )
+                    .child(
+                        widgets::chip_button(SharedString::from(format!(
+                            "{prefix}-diff-filter-reset"
+                        )))
+                        .mt_1()
+                        .child("Show All Files")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.git_diff_filter_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            this.git_diff_filter_query.clear();
+                            cx.notify();
+                        })),
+                    ),
+                );
+                return list.into_any_element();
+            }
         }
 
-        for (ix, file) in diffs.iter().enumerate() {
+        for ix in visible_indices {
+            let file = &diffs[ix];
             let title = h_flex()
                 .flex_1()
                 .gap_2()
@@ -2156,6 +2910,8 @@ impl super::Chamber {
             let mut right_actions = h_flex().flex_none().items_center().gap_1();
             if has_path {
                 let copy_path = clean_path.to_string();
+                let patch_path = clean_path.to_string();
+                let patch_file = file.clone();
                 let open_path = clean_path.to_string();
 
                 let copy_chip = widgets::chip_button(SharedString::from(format!(
@@ -2179,6 +2935,28 @@ impl super::Chamber {
                 .child(Icon::new(IconName::Copy).xsmall())
                 .child("Copy Path");
 
+                let copy_patch_chip = widgets::chip_button(SharedString::from(format!(
+                    "{prefix}-diff-copy-patch-{ix}"
+                )))
+                .px_1p5()
+                .py_0p5()
+                .tooltip(|window, cx| Tooltip::new("Copy unified diff patch").build(window, cx))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    let patch = Self::format_file_diff_patch(&patch_file);
+                    crate::sys::copy_to_system_clipboard(&patch);
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(patch));
+                    this.show_toast(
+                        ToastKind::Success,
+                        format!("Copied patch for {patch_path}"),
+                        Some(2),
+                        cx,
+                    );
+                }))
+                .child(Icon::new(IconName::Copy).xsmall())
+                .child("Copy Patch");
+
                 let open_chip = widgets::chip_button(SharedString::from(format!(
                     "{prefix}-diff-open-file-{ix}"
                 )))
@@ -2194,7 +2972,10 @@ impl super::Chamber {
                 .child(Icon::new(IconName::File).xsmall())
                 .child("Open File");
 
-                right_actions = right_actions.child(copy_chip).child(open_chip);
+                right_actions = right_actions
+                    .child(copy_chip)
+                    .child(copy_patch_chip)
+                    .child(open_chip);
             }
             right_actions = right_actions.child(
                 Icon::new(if is_open {
@@ -3727,5 +4508,286 @@ index 111..222 100644
             );
             assert_ne!(lane_color_rgb(idx, true), lane_color_rgb(idx, false));
         }
+    }
+
+    #[test]
+    fn filter_branch_list_filters_unmerged_and_query_and_git_context_menu_payloads() {
+        let branches = vec![
+            crate::vcs::BranchInfo {
+                name: "main".into(),
+                head: "1111111".into(),
+                is_current: true,
+                merged: true,
+            },
+            crate::vcs::BranchInfo {
+                name: "feat/ui".into(),
+                head: "2222222".into(),
+                is_current: false,
+                merged: false,
+            },
+            crate::vcs::BranchInfo {
+                name: "quark/Acp-Agy/01ABC".into(),
+                head: "3333333".into(),
+                is_current: false,
+                merged: false,
+            },
+            crate::vcs::BranchInfo {
+                name: "quark/cli-agy/01XYZ".into(),
+                head: "4444444".into(),
+                is_current: false,
+                merged: true,
+            },
+        ];
+        assert_eq!(Chamber::filter_branch_list(&branches, false, "").len(), 4);
+        assert_eq!(Chamber::filter_branch_list(&branches, false, "   ").len(), 4);
+        let unmerged = Chamber::filter_branch_list(&branches, true, "");
+        assert_eq!(unmerged.len(), 2);
+        assert_eq!(unmerged[0].name, "feat/ui");
+        assert_eq!(unmerged[1].name, "quark/Acp-Agy/01ABC");
+
+        // Case-insensitive trimmed search combined with unmerged toggle
+        let agy_all = Chamber::filter_branch_list(&branches, false, "  AGY ");
+        assert_eq!(agy_all.len(), 2);
+        let agy_unmerged = Chamber::filter_branch_list(&branches, true, "  AGY ");
+        assert_eq!(agy_unmerged.len(), 1);
+        assert_eq!(agy_unmerged[0].name, "quark/Acp-Agy/01ABC");
+
+        // Branch context actions: current local cannot checkout; non-current local can; remote cannot.
+        let main_actions = Chamber::branch_context_actions(&branches[0], false);
+        assert_eq!(main_actions.copy_name, "main");
+        assert_eq!(main_actions.compare_target, "main");
+        assert_eq!(main_actions.checkout_target, None);
+
+        let feat_actions = Chamber::branch_context_actions(&branches[1], false);
+        assert_eq!(feat_actions.copy_name, "feat/ui");
+        assert_eq!(feat_actions.compare_target, "feat/ui");
+        assert_eq!(feat_actions.checkout_target.as_deref(), Some("feat/ui"));
+
+        let remote_branch = crate::vcs::BranchInfo {
+            name: "origin/feat/ui".into(),
+            head: "2222222".into(),
+            is_current: false,
+            merged: false,
+        };
+        let remote_actions = Chamber::branch_context_actions(&remote_branch, true);
+        assert_eq!(remote_actions.copy_name, "origin/feat/ui");
+        assert_eq!(remote_actions.checkout_target, None);
+
+        // Worktree context payloads (path, branch, open_folder_path)
+        let wt_full = crate::vcs::WorktreeInfo {
+            path: " /repo/.hadron/trees/acp-agy ".into(),
+            head: "abc1234".into(),
+            branch: Some(" quark/acp-agy/01ABC ".into()),
+            colliding_files: Vec::new(),
+        };
+        let payloads_full = Chamber::worktree_context_payloads(&wt_full);
+        assert_eq!(
+            payloads_full.path.as_deref(),
+            Some("/repo/.hadron/trees/acp-agy")
+        );
+        assert_eq!(
+            payloads_full.branch.as_deref(),
+            Some("quark/acp-agy/01ABC")
+        );
+        assert_eq!(
+            payloads_full.open_folder_path.as_deref(),
+            Some("/repo/.hadron/trees/acp-agy")
+        );
+
+        let wt_detached = crate::vcs::WorktreeInfo {
+            path: "/repo/.hadron/trees/detached".into(),
+            head: "def5678".into(),
+            branch: None,
+            colliding_files: Vec::new(),
+        };
+        let payloads_detached = Chamber::worktree_context_payloads(&wt_detached);
+        assert_eq!(
+            payloads_detached.path.as_deref(),
+            Some("/repo/.hadron/trees/detached")
+        );
+        assert_eq!(payloads_detached.branch, None);
+
+        let wt_empty = crate::vcs::WorktreeInfo {
+            path: String::new(),
+            head: "0000000".into(),
+            branch: None,
+            colliding_files: Vec::new(),
+        };
+        let payloads_empty = Chamber::worktree_context_payloads(&wt_empty);
+        assert_eq!(payloads_empty.path, None);
+        assert_eq!(payloads_empty.branch, None);
+        assert_eq!(payloads_empty.open_folder_path, None);
+
+        // Commit context menu payload formatter
+        let commit = crate::vcs::GraphRow {
+            rail: "* ".into(),
+            hash: Some("abc12345".into()),
+            full_hash: Some("abc1234567890fedcba".into()),
+            subject: "  feat(git): context menus  ".into(),
+            ..Default::default()
+        };
+        let commit_p = Chamber::commit_context_payloads(&commit).expect("commit row has payloads");
+        assert_eq!(commit_p.full_hash, "abc1234567890fedcba");
+        assert_eq!(commit_p.short_hash, "abc1234");
+        assert_eq!(commit_p.subject, "feat(git): context menus");
+        assert_eq!(commit_p.summary, "abc1234 feat(git): context menus");
+
+        let connector = crate::vcs::GraphRow {
+            rail: "|/".into(),
+            ..Default::default()
+        };
+        assert!(Chamber::commit_context_payloads(&connector).is_none());
+
+        assert_eq!(Chamber::changes_header_summary(None), "Working tree · Scanning…");
+        assert_eq!(Chamber::changes_header_summary(Some(&[])), "0 changed files");
+        let one = crate::vcs::FileDiff {
+            path: "src/lib.rs".into(),
+            added: 1,
+            removed: 0,
+            hunks: Vec::new(),
+        };
+        assert_eq!(
+            Chamber::changes_header_summary(Some(std::slice::from_ref(&one))),
+            "1 changed file"
+        );
+    }
+
+    #[test]
+    fn graph_row_matches_query_and_build_graph_rows_drops_connectors() {
+        use crate::vcs::{GraphRow, LaneSeg, RefDecoration, RefKind};
+
+        let commit = GraphRow {
+            rail: "* ".into(),
+            hash: Some("abc1234".into()),
+            full_hash: Some("abc1234567890fedcba".into()),
+            parents: vec!["0000001".into()],
+            author: Some("Alice Dev".into()),
+            relative_date: Some("2h ago".into()),
+            subject: "feat(chamber): add graph search".into(),
+            decorations: vec![RefDecoration {
+                name: "quark/acp-agy/01TEST".into(),
+                kind: RefKind::LocalBranch,
+            }],
+            lanes: vec![LaneSeg { from_col: 0, to_col: 0 }],
+            node_col: Some(0),
+        };
+        let connector = GraphRow {
+            rail: "|/".into(),
+            lanes: vec![LaneSeg { from_col: 1, to_col: 0 }],
+            ..Default::default()
+        };
+
+        assert!(Chamber::graph_row_matches_query(&commit, ""));
+        assert!(Chamber::graph_row_matches_query(&commit, "  ABC1234  "));
+        assert!(Chamber::graph_row_matches_query(&commit, "890fed"));
+        assert!(Chamber::graph_row_matches_query(&commit, "Graph Search"));
+        assert!(Chamber::graph_row_matches_query(&commit, "alice"));
+        assert!(Chamber::graph_row_matches_query(&commit, "acp-agy"));
+        assert!(!Chamber::graph_row_matches_query(&commit, "nonexistent"));
+
+        // Connector rows never match queries.
+        assert!(!Chamber::graph_row_matches_query(&connector, ""));
+        assert!(!Chamber::graph_row_matches_query(&connector, "feat"));
+
+        let raw_graph = "\
+* 1111111|1111111111111111||Alice|1h ago|HEAD -> main|feat(ui): graph search
+| * 2222222|2222222222222222|1111111|hadron|2h ago||before acp-agy
+|/
+* 3333333|3333333333333333||Bob|3h ago|tag: v1.0|fix(gate): race guard
+";
+        // Unfiltered without snapshots keeps commits + collapses connector row.
+        let unfiltered = Chamber::build_graph_rows(raw_graph, false, "");
+        assert_eq!(unfiltered.len(), 3);
+        assert!(unfiltered.iter().any(|r| r.hash.is_none()));
+
+        // Active query drops connector-only rows and respects snapshot toggle.
+        let filtered_bob = Chamber::build_graph_rows(raw_graph, false, "  BOB ");
+        assert_eq!(filtered_bob.len(), 1);
+        assert_eq!(filtered_bob[0].hash.as_deref(), Some("3333333"));
+        assert!(filtered_bob.iter().all(|r| r.hash.is_some()));
+
+        let filtered_tag = Chamber::build_graph_rows(raw_graph, false, "v1.0");
+        assert_eq!(filtered_tag.len(), 1);
+        assert_eq!(filtered_tag[0].hash.as_deref(), Some("3333333"));
+
+        let snapshot_hidden = Chamber::build_graph_rows(raw_graph, false, "before acp");
+        assert!(snapshot_hidden.is_empty());
+
+        let snapshot_shown = Chamber::build_graph_rows(raw_graph, true, "before acp");
+        assert_eq!(snapshot_shown.len(), 1);
+        assert_eq!(snapshot_shown[0].hash.as_deref(), Some("2222222"));
+    }
+
+    #[test]
+    fn format_file_diff_patch_produces_parseable_unified_diff() {
+        use crate::vcs::{DiffLine, FileDiff, Hunk};
+
+        let file = FileDiff {
+            path: "crates/hadron-chamber/src/app/render/git.rs".into(),
+            added: 2,
+            removed: 1,
+            hunks: vec![Hunk {
+                header: "@@ -10,3 +10,4 @@ fn demo()".into(),
+                lines: vec![
+                    DiffLine::Context("let a = 1;".into()),
+                    DiffLine::Removed("let b = 2;".into()),
+                    DiffLine::Added("let b = 3;".into()),
+                    DiffLine::Added("let c = 4;".into()),
+                ],
+            }],
+        };
+
+        let patch = Chamber::format_file_diff_patch(&file);
+        assert!(patch.starts_with("diff --git a/crates/hadron-chamber/src/app/render/git.rs b/crates/hadron-chamber/src/app/render/git.rs\n"));
+        assert!(patch.contains("--- a/crates/hadron-chamber/src/app/render/git.rs\n"));
+        assert!(patch.contains("+++ b/crates/hadron-chamber/src/app/render/git.rs\n"));
+        assert!(patch.contains("@@ -10,3 +10,4 @@ fn demo()\n"));
+        assert!(patch.contains(" let a = 1;\n-let b = 2;\n+let b = 3;\n+let c = 4;\n"));
+
+        // Round-trips cleanly through `vcs::parse_diff`.
+        let reparsed = crate::vcs::parse_diff(&patch);
+        assert_eq!(reparsed, vec![file]);
+
+        // Blank path falls back safely without panicking.
+        let empty_path = FileDiff {
+            path: "   ".into(),
+            added: 0,
+            removed: 0,
+            hunks: Vec::new(),
+        };
+        assert!(Chamber::format_file_diff_patch(&empty_path).contains("diff --git a/unknown b/unknown"));
+    }
+
+    #[test]
+    fn filter_diff_indices_preserves_original_indices() {
+        use crate::vcs::FileDiff;
+
+        let diffs = vec![
+            FileDiff {
+                path: "crates/hadron-chamber/src/app/mod.rs".into(),
+                added: 5,
+                removed: 1,
+                hunks: Vec::new(),
+            },
+            FileDiff {
+                path: "crates/hadron-gluon/src/engine/run.rs".into(),
+                added: 2,
+                removed: 0,
+                hunks: Vec::new(),
+            },
+            FileDiff {
+                path: "crates/hadron-chamber/src/app/render/git.rs".into(),
+                added: 10,
+                removed: 3,
+                hunks: Vec::new(),
+            },
+        ];
+
+        assert_eq!(Chamber::filter_diff_indices(&diffs, ""), vec![0, 1, 2]);
+        assert_eq!(Chamber::filter_diff_indices(&diffs, "   "), vec![0, 1, 2]);
+        assert_eq!(Chamber::filter_diff_indices(&diffs, "CHAMBER"), vec![0, 2]);
+        assert_eq!(Chamber::filter_diff_indices(&diffs, "git.rs"), vec![2]);
+        assert_eq!(Chamber::filter_diff_indices(&diffs, "engine"), vec![1]);
+        assert!(Chamber::filter_diff_indices(&diffs, "nonexistent").is_empty());
     }
 }

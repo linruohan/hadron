@@ -5,13 +5,19 @@
 //! neural constellation wireframe lattices, glowing singularity core,
 //! traveling orbital photon belt, animated excitation halos, and dynamic delegation links.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 use super::*;
-use gpui::{canvas, fill, point, px, size, Bounds, Hsla, MouseButton, PathBuilder};
+use gpui::{
+    canvas, fill, point, px, quad, size, BorderStyle, Bounds, Hsla, MouseButton, PathBuilder,
+    TextAlign, TextRun,
+};
 use crate::model::tasks::TaskState;
+
+const SWARM_3D_HIT_RADIUS_PX: f32 = 24.0;
+const MAX_SWARM_3D_LABELS: usize = 14;
 
 static SWARM_3D_DRAG_MOVED: AtomicBool = AtomicBool::new(false);
 
@@ -244,6 +250,46 @@ pub fn focus_angles_for_spherical(theta: f32, phi: f32) -> (f32, f32) {
     (yaw, pitch)
 }
 
+/// Quick camera orbit presets for `Swarm 3D`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SwarmCameraPreset {
+    Iso,
+    Top,
+    FocusOrch,
+}
+
+/// Compute `(yaw, pitch)` angles for a `Swarm 3D` camera orbit preset.
+pub(crate) fn swarm_camera_preset_angles(
+    preset: SwarmCameraPreset,
+    orch_spherical: Option<(f32, f32)>,
+) -> (f32, f32) {
+    match preset {
+        SwarmCameraPreset::Iso => (0.62, 0.42),
+        SwarmCameraPreset::Top => focus_angles_for_spherical(1.45, PI * 0.5),
+        SwarmCameraPreset::FocusOrch => {
+            let (th, ph) = orch_spherical.unwrap_or((1.12, 0.0));
+            focus_angles_for_spherical(th, ph)
+        }
+    }
+}
+
+/// Partition roster quarks into inner-shell seated nodes and optional outer-shell catalogue nodes.
+pub(crate) fn partition_swarm_roster<'a>(
+    roster: &'a [RosterRow],
+    show_catalogue: bool,
+) -> (Vec<&'a RosterRow>, Vec<&'a RosterRow>) {
+    let mut seated = Vec::new();
+    let mut catalogue = Vec::new();
+    for row in roster {
+        if row.enabled && row.adopted {
+            seated.push(row);
+        } else if show_catalogue {
+            catalogue.push(row);
+        }
+    }
+    (seated, catalogue)
+}
+
 /// Theme-polarity-aware palette for the `Swarm 3D` canvas and `Dependencies` graph.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SwarmCanvasPalette {
@@ -270,6 +316,13 @@ pub(crate) struct SwarmCanvasPalette {
     pub node_rim: Hsla,
     pub node_specular: Hsla,
     pub selection_reticle: Hsla,
+    pub selection_reticle_ring: Hsla,
+    pub hover_reticle: Hsla,
+    pub label_bg: Hsla,
+    pub label_bg_active: Hsla,
+    pub label_border: Hsla,
+    pub label_border_active: Hsla,
+    pub label_text: Hsla,
     pub dep_edge_neutral: Hsla,
     pub dep_edge_selected: Hsla,
     pub dep_edge_modified: Hsla,
@@ -307,6 +360,13 @@ impl SwarmCanvasPalette {
                 node_rim: theme::canvas_base(),
                 node_specular: theme::text().opacity(0.68).into(),
                 selection_reticle: theme::info().opacity(0.24).into(),
+                selection_reticle_ring: theme::accent().opacity(0.92).into(),
+                hover_reticle: theme::info().opacity(0.84).into(),
+                label_bg: theme::bg_elevated().opacity(0.90).into(),
+                label_bg_active: theme::accent_soft().opacity(0.96).into(),
+                label_border: theme::hairline_border(),
+                label_border_active: theme::accent().opacity(0.85).into(),
+                label_text: theme::text().into(),
                 dep_edge_neutral: diagram[6].opacity(0.42).into(),
                 dep_edge_selected: theme::accent().opacity(0.92).into(),
                 dep_edge_modified: theme::warning().opacity(0.85).into(),
@@ -338,6 +398,13 @@ impl SwarmCanvasPalette {
                 node_rim: theme::canvas_base(),
                 node_specular: theme::bg_surface().opacity(0.88).into(),
                 selection_reticle: theme::accent().opacity(0.26).into(),
+                selection_reticle_ring: theme::accent().opacity(0.95).into(),
+                hover_reticle: theme::info().opacity(0.88).into(),
+                label_bg: theme::bg_surface().opacity(0.94).into(),
+                label_bg_active: theme::accent_soft().opacity(0.98).into(),
+                label_border: theme::hairline_border(),
+                label_border_active: theme::accent().opacity(0.90).into(),
+                label_text: theme::text().into(),
                 dep_edge_neutral: diagram[6].opacity(0.55).into(),
                 dep_edge_selected: theme::accent().opacity(0.94).into(),
                 dep_edge_modified: theme::warning().opacity(0.88).into(),
@@ -352,11 +419,519 @@ impl SwarmCanvasPalette {
     }
 }
 
+pub(crate) fn find_closest_hit_node(
+    hit_nodes: &[(String, f32, f32)],
+    x: f32,
+    y: f32,
+    max_radius_px: f32,
+) -> Option<String> {
+    let mut best: Option<String> = None;
+    let mut min_dist_sq = max_radius_px * max_radius_px;
+    // Iterate front-to-back (`hit_nodes` is depth-sorted back-to-front) so front nodes win ties.
+    for (id, sx, sy) in hit_nodes.iter().rev() {
+        let dx = *sx - x;
+        let dy = *sy - y;
+        let d_sq = dx * dx + dy * dy;
+        if d_sq < min_dist_sq {
+            min_dist_sq = d_sq;
+            best = Some(id.clone());
+        }
+    }
+    best
+}
+
+pub(crate) fn format_swarm_label_tag(name: &str, max_chars: usize) -> String {
+    let clean = name.trim().trim_start_matches('@');
+    let mut out = String::from("@");
+    let mut count = 0usize;
+    for ch in clean.chars() {
+        if count >= max_chars {
+            out.push('…');
+            return out;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    out
+}
+
+pub(crate) fn bezier_delegation_arrowhead(
+    from: (f32, f32),
+    ctrl: (f32, f32),
+    to: (f32, f32),
+    target_radius: f32,
+    scale: f32,
+) -> Option<((f32, f32), (f32, f32), (f32, f32))> {
+    let span_x = to.0 - from.0;
+    let span_y = to.1 - from.1;
+    if span_x * span_x + span_y * span_y < 64.0 {
+        return None;
+    }
+
+    // Cubic bezier with P1 = P2 = ctrl:
+    // B(t) = (1-t)^3 P0 + 3 t (1-t) ctrl + t^3 P3
+    // B'(t) = 3 (1-t)^2 (ctrl - P0) + 3 t^2 (P3 - ctrl)
+    let eval_pos = |t: f32| -> (f32, f32) {
+        let inv = 1.0 - t;
+        let a = inv * inv * inv;
+        let b = 3.0 * t * inv;
+        let c = t * t * t;
+        (
+            a * from.0 + b * ctrl.0 + c * to.0,
+            a * from.1 + b * ctrl.1 + c * to.1,
+        )
+    };
+    let eval_tangent = |t: f32| -> (f32, f32) {
+        let inv = 1.0 - t;
+        let a = 3.0 * inv * inv;
+        let c = 3.0 * t * t;
+        (
+            a * (ctrl.0 - from.0) + c * (to.0 - ctrl.0),
+            a * (ctrl.1 - from.1) + c * (to.1 - ctrl.1),
+        )
+    };
+
+    let desired_clearance = target_radius + 4.5;
+    let mut t_tip = 0.90f32;
+    let mut step = 0.96f32;
+    while step >= 0.52 {
+        let p = eval_pos(step);
+        let dx = to.0 - p.0;
+        let dy = to.1 - p.1;
+        if (dx * dx + dy * dy).sqrt() >= desired_clearance {
+            t_tip = step;
+            break;
+        }
+        step -= 0.03;
+    }
+
+    let tip = eval_pos(t_tip);
+    let mut tan = eval_tangent(t_tip);
+    let mut mag = (tan.0 * tan.0 + tan.1 * tan.1).sqrt();
+    if mag < 1e-3 {
+        tan = (to.0 - from.0, to.1 - from.1);
+        mag = (tan.0 * tan.0 + tan.1 * tan.1).sqrt();
+        if mag < 1e-3 {
+            return None;
+        }
+    }
+
+    let ux = tan.0 / mag;
+    let uy = tan.1 / mag;
+    let head_len = (7.5 * scale).clamp(5.5, 10.0);
+    let wing_w = head_len * 0.55;
+    let base_x = tip.0 - ux * head_len;
+    let base_y = tip.1 - uy * head_len;
+    let perp_x = -uy * wing_w;
+    let perp_y = ux * wing_w;
+
+    Some((
+        (base_x + perp_x, base_y + perp_y),
+        tip,
+        (base_x - perp_x, base_y - perp_y),
+    ))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SwarmLabelBox {
+    pub z_depth: f32,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub priority: bool,
+}
+
+impl SwarmLabelBox {
+    fn overlaps_with_margin(&self, other: &Self, margin: f32) -> bool {
+        !(self.x + self.w + margin <= other.x
+            || other.x + other.w + margin <= self.x
+            || self.y + self.h + margin <= other.y
+            || other.y + other.h + margin <= self.y)
+    }
+}
+
+pub(crate) fn select_non_overlapping_swarm_labels(
+    candidates: &[SwarmLabelBox],
+    max_labels: usize,
+) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..candidates.len()).collect();
+    order.sort_by(|&a, &b| {
+        candidates[b]
+            .priority
+            .cmp(&candidates[a].priority)
+            .then_with(|| {
+                candidates[b]
+                    .z_depth
+                    .partial_cmp(&candidates[a].z_depth)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+
+    let mut accepted: Vec<usize> = Vec::with_capacity(max_labels.min(candidates.len()));
+    for idx in order {
+        let cand = &candidates[idx];
+        if accepted.len() >= max_labels && !cand.priority {
+            continue;
+        }
+        let collides = accepted
+            .iter()
+            .any(|&acc_idx| cand.overlaps_with_margin(&candidates[acc_idx], 4.0));
+        if collides && !cand.priority {
+            continue;
+        }
+        // Keep priority labels even if they overlap another lower-priority item (priority items are processed first),
+        // only drop if two priority items collide so they don't stack unreadably.
+        if collides && accepted.iter().any(|&acc_idx| candidates[acc_idx].priority && cand.overlaps_with_margin(&candidates[acc_idx], 2.0)) {
+            continue;
+        }
+        accepted.push(idx);
+    }
+
+    // Paint back-to-front so front labels render above deeper ones.
+    accepted.sort_by(|&a, &b| {
+        candidates[a]
+            .z_depth
+            .partial_cmp(&candidates[b].z_depth)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    accepted
+}
+
+fn paint_swarm_reticle(
+    window: &mut gpui::Window,
+    center: gpui::Point<gpui::Pixels>,
+    radius: gpui::Pixels,
+    is_selected: bool,
+    is_hovered: bool,
+    depth_alpha: f32,
+    palette: &SwarmCanvasPalette,
+) {
+    if !is_selected && !is_hovered {
+        return;
+    }
+
+    let r_f = f32::from(radius);
+    let cx_f = f32::from(center.x);
+    let cy_f = f32::from(center.y);
+
+    let ring_r = r_f + if is_selected { 6.0 } else { 5.0 };
+    let ring_color = if is_selected {
+        palette.selection_reticle_ring.opacity(depth_alpha)
+    } else {
+        palette.hover_reticle.opacity(depth_alpha)
+    };
+    let mut ring = PathBuilder::stroke(px(if is_selected { 1.5 } else { 1.25 }));
+    let steps = 24usize;
+    for k in 0..=steps {
+        let theta = (k as f32 / steps as f32) * (2.0 * PI);
+        let pt = point(px(cx_f + ring_r * theta.cos()), px(cy_f + ring_r * theta.sin()));
+        if k == 0 {
+            ring.move_to(pt);
+        } else {
+            ring.line_to(pt);
+        }
+    }
+    if let Ok(path) = ring.build() {
+        window.paint_path(path, ring_color);
+    }
+
+    // Crisp vector corner brackets
+    let b_r = r_f + if is_selected { 9.5 } else { 8.0 };
+    let arm = if is_selected {
+        (b_r * 0.42).clamp(4.5, 8.0)
+    } else {
+        (b_r * 0.30).clamp(3.0, 5.0)
+    };
+    let mut brackets = PathBuilder::stroke(px(if is_selected { 1.75 } else { 1.25 }));
+    for &(sx, sy) in &[(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        let corner_x = cx_f + sx * b_r;
+        let corner_y = cy_f + sy * b_r;
+        brackets.move_to(point(px(corner_x - sx * arm), px(corner_y)));
+        brackets.line_to(point(px(corner_x), px(corner_y)));
+        brackets.line_to(point(px(corner_x), px(corner_y - sy * arm)));
+    }
+    if let Ok(path) = brackets.build() {
+        window.paint_path(path, ring_color);
+    }
+}
+
+pub(crate) fn swarm_3d_hover_hud_tag(node: &ProjectedQuarkNode) -> String {
+    format_swarm_label_tag(&node.name, 18)
+}
+
+fn swarm_3d_hover_hud_chip(node: &ProjectedQuarkNode) -> gpui::Stateful<gpui::Div> {
+    let (_, state_label) =
+        phase_status_icon_and_label(node.is_excited, node.is_enabled, node.live_phase);
+    let phase_color = phase_halo_color(node.live_phase);
+    let label_tag = swarm_3d_hover_hud_tag(node);
+
+    h_flex()
+        .id("swarm-3d-hover-hud")
+        .absolute()
+        .top_3()
+        .right_3()
+        .max_w(gpui::relative(0.88))
+        .min_w_0()
+        .items_center()
+        .gap_1p5()
+        .px_2p5()
+        .py_1()
+        .rounded_md()
+        .bg(theme::glass_card().opacity(0.94))
+        .border_1()
+        .border_color(if node.is_excited {
+            phase_color.opacity(0.55)
+        } else {
+            theme::hairline_border()
+        })
+        .text_xs()
+        .child(div().flex_shrink_0().size_2().rounded_full().bg(node.color))
+        .child(
+            div()
+                .flex_shrink_0()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(theme::text())
+                .child(label_tag),
+        )
+        .child(div().flex_shrink_0().text_color(theme::text_muted()).child("·"))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_color(if node.is_excited {
+                    phase_color
+                } else {
+                    theme::text_secondary().into()
+                })
+                .child(state_label),
+        )
+        .when_some(
+            node.live_detail
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .map(str::to_string),
+            |row, detail| {
+                row.child(div().flex_shrink_0().text_color(theme::text_muted()).child("·"))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .max_w(px(180.0))
+                            .text_color(theme::text_muted())
+                            .child(detail),
+                    )
+            },
+        )
+}
+
+pub(crate) const CRATES_DOCK_DEFAULT_HEIGHT: f32 = 84.0;
+pub(crate) const CRATES_DOCK_MIN_HEIGHT: f32 = 48.0;
+pub(crate) const CRATES_DOCK_MAX_HEIGHT: f32 = 260.0;
+
+pub(crate) const CRATES_INSPECTOR_DEFAULT_HEIGHT: f32 = 180.0;
+pub(crate) const CRATES_INSPECTOR_MIN_HEIGHT: f32 = 88.0;
+pub(crate) const CRATES_INSPECTOR_MAX_HEIGHT: f32 = 340.0;
+
+pub(crate) const FEATURES_DOCK_DEFAULT_HEIGHT: f32 = 84.0;
+pub(crate) const FEATURES_DOCK_MIN_HEIGHT: f32 = 48.0;
+pub(crate) const FEATURES_DOCK_MAX_HEIGHT: f32 = 260.0;
+
+pub(crate) const FEATURES_INSPECTOR_DEFAULT_HEIGHT: f32 = 190.0;
+pub(crate) const FEATURES_INSPECTOR_MIN_HEIGHT: f32 = 96.0;
+pub(crate) const FEATURES_INSPECTOR_MAX_HEIGHT: f32 = 380.0;
+
+pub(crate) const NUCLEUS_DOCK_DEFAULT_HEIGHT: f32 = 130.0;
+pub(crate) const NUCLEUS_DOCK_MIN_HEIGHT: f32 = 70.0;
+pub(crate) const NUCLEUS_DOCK_MAX_HEIGHT: f32 = 320.0;
+
+pub(crate) const NUCLEUS_PREVIEW_DEFAULT_HEIGHT: f32 = 220.0;
+pub(crate) const NUCLEUS_PREVIEW_MIN_HEIGHT: f32 = 100.0;
+pub(crate) const NUCLEUS_PREVIEW_MAX_HEIGHT: f32 = 420.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VisualizerSplitSlot {
+    CratesDock,
+    CratesInspector,
+    FeaturesDock,
+    FeaturesInspector,
+    NucleusDock,
+    NucleusPreview,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VisualizerSplitBounds {
+    pub default_h: f32,
+    pub min_h: f32,
+    pub max_h: f32,
+    /// `true` when the pane sits above the flex center (dragging down grows it);
+    /// `false` when the pane sits below the flex center (dragging up grows it).
+    pub grow_down: bool,
+}
+
+impl VisualizerSplitSlot {
+    pub(crate) const fn bounds(self) -> VisualizerSplitBounds {
+        match self {
+            Self::CratesDock => VisualizerSplitBounds {
+                default_h: CRATES_DOCK_DEFAULT_HEIGHT,
+                min_h: CRATES_DOCK_MIN_HEIGHT,
+                max_h: CRATES_DOCK_MAX_HEIGHT,
+                grow_down: true,
+            },
+            Self::CratesInspector => VisualizerSplitBounds {
+                default_h: CRATES_INSPECTOR_DEFAULT_HEIGHT,
+                min_h: CRATES_INSPECTOR_MIN_HEIGHT,
+                max_h: CRATES_INSPECTOR_MAX_HEIGHT,
+                grow_down: false,
+            },
+            Self::FeaturesDock => VisualizerSplitBounds {
+                default_h: FEATURES_DOCK_DEFAULT_HEIGHT,
+                min_h: FEATURES_DOCK_MIN_HEIGHT,
+                max_h: FEATURES_DOCK_MAX_HEIGHT,
+                grow_down: true,
+            },
+            Self::FeaturesInspector => VisualizerSplitBounds {
+                default_h: FEATURES_INSPECTOR_DEFAULT_HEIGHT,
+                min_h: FEATURES_INSPECTOR_MIN_HEIGHT,
+                max_h: FEATURES_INSPECTOR_MAX_HEIGHT,
+                grow_down: false,
+            },
+            Self::NucleusDock => VisualizerSplitBounds {
+                default_h: NUCLEUS_DOCK_DEFAULT_HEIGHT,
+                min_h: NUCLEUS_DOCK_MIN_HEIGHT,
+                max_h: NUCLEUS_DOCK_MAX_HEIGHT,
+                grow_down: false,
+            },
+            Self::NucleusPreview => VisualizerSplitBounds {
+                default_h: NUCLEUS_PREVIEW_DEFAULT_HEIGHT,
+                min_h: NUCLEUS_PREVIEW_MIN_HEIGHT,
+                max_h: NUCLEUS_PREVIEW_MAX_HEIGHT,
+                grow_down: false,
+            },
+        }
+    }
+}
+
+pub(crate) fn clamp_visualizer_split_height(slot: VisualizerSplitSlot, raw_height: f32) -> f32 {
+    let b = slot.bounds();
+    if !raw_height.is_finite() {
+        return b.default_h;
+    }
+    raw_height.clamp(b.min_h, b.max_h)
+}
+
+pub(crate) fn compute_visualizer_split_drag_height(
+    slot: VisualizerSplitSlot,
+    start_h: f32,
+    delta_y: f32,
+) -> f32 {
+    let b = slot.bounds();
+    let target = if b.grow_down {
+        start_h + delta_y
+    } else {
+        start_h - delta_y
+    };
+    clamp_visualizer_split_height(slot, target)
+}
+
+pub(crate) struct VisualizerVSplitPane {
+    pub height: f32,
+    pub element: gpui::AnyElement,
+    pub splitter: Option<gpui::AnyElement>,
+}
+
+pub(crate) fn visualizer_v_split_layout(
+    id: impl Into<gpui::ElementId>,
+    top: Option<VisualizerVSplitPane>,
+    center_min_h: f32,
+    center: gpui::AnyElement,
+    bottom: Vec<VisualizerVSplitPane>,
+) -> gpui::Stateful<gpui::Div> {
+    let mut col = v_flex().id(id).size_full().min_h_0().overflow_hidden();
+    if let Some(pane) = top {
+        col = col
+            .child(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .h(px(pane.height))
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(pane.element),
+            )
+            .children(pane.splitter);
+    }
+    col = col.child(
+        div()
+            .flex_1()
+            .w_full()
+            .min_h(px(center_min_h))
+            .overflow_hidden()
+            .child(center),
+    );
+    for pane in bottom {
+        col = col.children(pane.splitter).child(
+            div()
+                .flex_none()
+                .w_full()
+                .h(px(pane.height))
+                .min_h_0()
+                .overflow_hidden()
+                .child(pane.element),
+        );
+    }
+    col
+}
+
+#[cfg(test)]
+pub(crate) fn crates_deps_resizable_body(
+    dock: impl IntoElement,
+    dock_height: f32,
+    canvas_area: impl IntoElement,
+    inspector: Option<(gpui::AnyElement, f32)>,
+) -> gpui::Stateful<gpui::Div> {
+    let static_splitter = || {
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_none()
+            .w_full()
+            .h(px(5.0))
+            .child(div().w_full().h(px(1.0)).bg(theme::hairline_border()))
+            .into_any_element()
+    };
+    let top = VisualizerVSplitPane {
+        height: clamp_visualizer_split_height(VisualizerSplitSlot::CratesDock, dock_height),
+        element: dock.into_any_element(),
+        splitter: Some(static_splitter()),
+    };
+    let bottom = inspector
+        .into_iter()
+        .map(|(el, h)| VisualizerVSplitPane {
+            height: clamp_visualizer_split_height(VisualizerSplitSlot::CratesInspector, h),
+            element: el,
+            splitter: Some(static_splitter()),
+        })
+        .collect();
+    visualizer_v_split_layout(
+        "crates-deps-v-split",
+        Some(top),
+        140.0,
+        canvas_area.into_any_element(),
+        bottom,
+    )
+}
+
 pub(crate) fn visualizer_mode_tooltip(mode: VisualizerMode) -> &'static str {
     match mode {
         VisualizerMode::Swarm3D => "Interactive 3D topology of seated and catalogue quarks",
         VisualizerMode::CratesAndModules => {
             "Workspace crate dependency layers and intra-crate module drill-down"
+        }
+        VisualizerMode::Features => {
+            "Workspace feature architecture map, shared crates, entrypoints, and blast radius"
         }
         VisualizerMode::NucleusGraph => "Knowledge graph of Nucleus lessons, orphans, and links",
     }
@@ -414,6 +989,37 @@ pub(crate) fn sorted_crate_names(crate_positions: &HashMap<String, (f32, f32)>) 
     let mut names: Vec<String> = crate_positions.keys().cloned().collect();
     names.sort();
     names
+}
+
+pub(crate) fn filter_crate_names(
+    all_crates: &[String],
+    query: &str,
+    only_modified: bool,
+    direct: &HashSet<String>,
+    impacted: &HashSet<String>,
+) -> Vec<String> {
+    let needle = query.trim().to_lowercase();
+    all_crates
+        .iter()
+        .filter(|name| {
+            let matches_query = needle.is_empty() || name.to_lowercase().contains(&needle);
+            let matches_mod =
+                !only_modified || direct.contains(*name) || impacted.contains(*name);
+            matches_query && matches_mod
+        })
+        .cloned()
+        .collect()
+}
+
+pub(crate) fn crate_copy_path_payload(crate_name: &str, rel_dir: &str) -> Option<(String, String)> {
+    let trimmed = rel_dir.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some((
+        trimmed.to_string(),
+        format!("Copied path for {crate_name}: {trimmed}"),
+    ))
 }
 
 pub(crate) fn sorted_crate_edges(
@@ -596,7 +1202,164 @@ pub struct ProjectedQuarkNode {
     pub radius: f32,
 }
 
+pub(crate) fn should_pump_visualizer(
+    workspace_mode: WorkspaceMode,
+    inspector_collapsed: bool,
+    right_rail_tab: RightRailTab,
+    visualizer_mode: VisualizerMode,
+) -> bool {
+    workspace_mode != WorkspaceMode::Selector
+        && !inspector_collapsed
+        && right_rail_tab == RightRailTab::Visualizer
+        && visualizer_mode == VisualizerMode::Swarm3D
+}
+
+pub(crate) fn step_visualizer_animation(
+    yaw: &mut f32,
+    anim_secs: &mut f32,
+    auto_spin: bool,
+    has_excited_nodes: bool,
+    dt: f32,
+) -> bool {
+    if auto_spin {
+        *yaw = (*yaw + dt * 0.28) % (2.0 * PI);
+        *anim_secs = (*anim_secs + dt) % 1000.0;
+        true
+    } else if has_excited_nodes {
+        *anim_secs = (*anim_secs + dt) % 1000.0;
+        true
+    } else {
+        false
+    }
+}
+
 impl super::Chamber {
+    pub(super) fn visualizer_split_height(&self, slot: VisualizerSplitSlot) -> f32 {
+        let raw = match slot {
+            VisualizerSplitSlot::CratesDock => self.visualizer_crates_dock_height,
+            VisualizerSplitSlot::CratesInspector => self.visualizer_crates_inspector_height,
+            VisualizerSplitSlot::FeaturesDock => self.visualizer_features_dock_height,
+            VisualizerSplitSlot::FeaturesInspector => self.visualizer_features_inspector_height,
+            VisualizerSplitSlot::NucleusDock => self.visualizer_nucleus_dock_height,
+            VisualizerSplitSlot::NucleusPreview => self.visualizer_nucleus_preview_height,
+        };
+        clamp_visualizer_split_height(slot, raw)
+    }
+
+    pub(super) fn set_visualizer_split_height(&mut self, slot: VisualizerSplitSlot, height: f32) {
+        let clamped = clamp_visualizer_split_height(slot, height);
+        match slot {
+            VisualizerSplitSlot::CratesDock => self.visualizer_crates_dock_height = clamped,
+            VisualizerSplitSlot::CratesInspector => {
+                self.visualizer_crates_inspector_height = clamped;
+            }
+            VisualizerSplitSlot::FeaturesDock => self.visualizer_features_dock_height = clamped,
+            VisualizerSplitSlot::FeaturesInspector => {
+                self.visualizer_features_inspector_height = clamped;
+            }
+            VisualizerSplitSlot::NucleusDock => self.visualizer_nucleus_dock_height = clamped,
+            VisualizerSplitSlot::NucleusPreview => self.visualizer_nucleus_preview_height = clamped,
+        }
+    }
+
+    fn visualizer_v_splitter(
+        &self,
+        id: &'static str,
+        slot: VisualizerSplitSlot,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let current_h = self.visualizer_split_height(slot);
+        let is_dragging = self
+            .visualizer_split_drag
+            .is_some_and(|(active_slot, _, _)| active_slot == slot);
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_none()
+            .w_full()
+            .h(px(5.0))
+            .cursor_row_resize()
+            .bg(gpui::transparent_black())
+            .hover(|s| s.bg(theme::accent().opacity(0.14)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
+                    this.visualizer_split_drag = Some((slot, f32::from(ev.position.y), current_h));
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(1.0))
+                    .bg(if is_dragging {
+                        theme::accent().opacity(0.75).into()
+                    } else {
+                        theme::hairline_border()
+                    }),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn visualizer_v_split(
+        &self,
+        id: &'static str,
+        top: Option<(&'static str, VisualizerSplitSlot, gpui::AnyElement)>,
+        center_min_h: f32,
+        center: gpui::AnyElement,
+        bottom: Vec<(&'static str, VisualizerSplitSlot, gpui::AnyElement)>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let top_pane = top.map(|(splitter_id, slot, element)| VisualizerVSplitPane {
+            height: self.visualizer_split_height(slot),
+            element,
+            splitter: Some(self.visualizer_v_splitter(splitter_id, slot, cx)),
+        });
+        let bottom_panes = bottom
+            .into_iter()
+            .map(|(splitter_id, slot, element)| VisualizerVSplitPane {
+                height: self.visualizer_split_height(slot),
+                element,
+                splitter: Some(self.visualizer_v_splitter(splitter_id, slot, cx)),
+            })
+            .collect();
+
+        visualizer_v_split_layout(id, top_pane, center_min_h, center, bottom_panes)
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _window, cx| {
+                let Some((slot, start_y, start_h)) = this.visualizer_split_drag else {
+                    return;
+                };
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    let dy = f32::from(ev.position.y) - start_y;
+                    let next_h = compute_visualizer_split_drag_height(slot, start_h, dy);
+                    this.set_visualizer_split_height(slot, next_h);
+                    cx.notify();
+                } else {
+                    this.visualizer_split_drag = None;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &gpui::MouseUpEvent, _window, cx| {
+                    if this.visualizer_split_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &gpui::MouseUpEvent, _window, cx| {
+                    if this.visualizer_split_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+    }
+
     pub(crate) fn has_excited_visualizer_nodes(&self) -> bool {
         self.view.roster.iter().any(|row| {
             let activity = self
@@ -611,24 +1374,30 @@ impl super::Chamber {
     }
 
     pub(crate) fn pump_visualizer(&mut self, cx: &mut Context<Self>) {
-        if self.workspace_mode == WorkspaceMode::Selector
-            || self.prefs.inspector_collapsed
-            || self.right_rail_tab != RightRailTab::Visualizer
-        {
+        if !should_pump_visualizer(
+            self.workspace_mode,
+            self.prefs.inspector_collapsed,
+            self.right_rail_tab,
+            self.visualizer_mode,
+        ) {
             self.visualizer_last_tick = None;
             return;
         }
         let now = std::time::Instant::now();
         let dt = self
             .visualizer_last_tick
-            .map(|prev| now.saturating_duration_since(prev).as_secs_f32().min(0.1))
-            .unwrap_or(0.033);
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32().min(0.25))
+            .unwrap_or(0.1);
         self.visualizer_last_tick = Some(now);
 
-        if self.visualizer_auto_spin {
-            self.visualizer_yaw = (self.visualizer_yaw + dt * 0.28) % (2.0 * PI);
-            cx.notify();
-        } else if self.has_excited_visualizer_nodes() {
+        let excited = self.has_excited_visualizer_nodes();
+        if step_visualizer_animation(
+            &mut self.visualizer_yaw,
+            &mut self.visualizer_anim_secs,
+            self.visualizer_auto_spin,
+            excited,
+            dt,
+        ) {
             cx.notify();
         }
     }
@@ -636,7 +1405,7 @@ impl super::Chamber {
     /// Render the interactive 3D Cosmic Sphere Topology visualizer view.
     pub(super) fn swarm_3d_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let now = chrono::Utc::now();
-        let time_secs = (now.timestamp_millis() % 1_000_000) as f32 / 1000.0;
+        let time_secs = self.visualizer_anim_secs;
 
         let yaw = self.visualizer_yaw;
         let pitch = self.visualizer_pitch;
@@ -645,7 +1414,6 @@ impl super::Chamber {
         let rot = Rotation3D::new(yaw, pitch);
 
         let roster = &self.view.roster;
-        let total_quarks = roster.len();
 
         // Calculate active and excited counts accurately:
         // A quark is excited ONLY if it currently has fresh activity (thinking/working/planning/speaking)
@@ -693,22 +1461,16 @@ impl super::Chamber {
 
         // Dual-shell spherical distribution:
         // Inner shell (1.0 * base_radius): seated, active swarm quarks
-        // Outer shell (1.28 * base_radius): catalogue / unadopted quarks
-        let mut seated_quarks: Vec<&RosterRow> = Vec::new();
-        let mut catalogue_quarks: Vec<&RosterRow> = Vec::new();
-        for row in roster.iter() {
-            if row.enabled && row.adopted {
-                seated_quarks.push(row);
-            } else {
-                catalogue_quarks.push(row);
-            }
-        }
+        // Outer shell (1.28 * base_radius): catalogue / unadopted quarks (when enabled)
+        let show_catalogue = self.visualizer_show_catalogue;
+        let (seated_quarks, catalogue_quarks) = partition_swarm_roster(roster, show_catalogue);
 
         let seated_has_orch = seated_quarks.iter().any(|r| matches!(r.flavor, Some(hadron_lattice::Flavor::Orchestrator)));
         let non_orch_seated_count = seated_quarks.len().saturating_sub(if seated_has_orch { 1 } else { 0 }).max(1);
         let cat_count = catalogue_quarks.len().max(1);
 
-        let mut nodes: Vec<ProjectedQuarkNode> = Vec::with_capacity(total_quarks);
+        let mut nodes: Vec<ProjectedQuarkNode> =
+            Vec::with_capacity(seated_quarks.len() + catalogue_quarks.len());
         let mut seated_worker_idx = 0;
 
         for row in seated_quarks.iter() {
@@ -804,9 +1566,11 @@ impl super::Chamber {
         }
 
         let selected_quark = self.visualizer_selected_quark.clone();
+        let hovered_quark = self.visualizer_hovered_quark.clone();
         let auto_spin = self.visualizer_auto_spin;
-        let active_count = roster.iter().filter(|r| r.enabled && r.adopted).count();
+        let active_count = seated_quarks.len();
         let excited_count = excited_quark_ids.len();
+        let orch_spherical = nodes.iter().find(|n| n.is_orchestrator).map(|n| (n.theta, n.phi));
         let palette = SwarmCanvasPalette::for_theme();
 
         // Top Status HUD with unambiguous stats and state chips
@@ -886,13 +1650,88 @@ impl super::Chamber {
                 },
             );
 
-        // HUD Controls (Auto-Spin, Reset, Zoom In/Out)
+        // HUD Controls (Catalogue Filter, Camera Presets, Auto-Spin, Reset, Zoom In/Out)
+        let (iso_yaw, iso_pitch) = swarm_camera_preset_angles(SwarmCameraPreset::Iso, orch_spherical);
+        let (top_yaw, top_pitch) = swarm_camera_preset_angles(SwarmCameraPreset::Top, orch_spherical);
+        let (orch_yaw, orch_pitch) =
+            swarm_camera_preset_angles(SwarmCameraPreset::FocusOrch, orch_spherical);
+
         let hud_controls = h_flex()
             .flex_wrap()
             .min_w_0()
             .max_w_full()
             .gap_1p5()
             .items_center()
+            .child(
+                widgets::filter_pill("vis-toggle-catalogue", show_catalogue)
+                    .tooltip(move |window, cx| {
+                        let tip = if show_catalogue {
+                            "Hide unadopted catalogue quarks on outer 1.28x shell"
+                        } else {
+                            "Show unadopted catalogue quarks on outer 1.28x shell"
+                        };
+                        Tooltip::new(tip).build(window, cx)
+                    })
+                    .child("Catalogue")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.visualizer_show_catalogue = !this.visualizer_show_catalogue;
+                        this.visualizer_hovered_quark = None;
+                        if !this.visualizer_show_catalogue {
+                            if let Some(sel) = this.visualizer_selected_quark.as_deref() {
+                                let is_seated = this
+                                    .view
+                                    .roster
+                                    .iter()
+                                    .any(|r| r.id == sel && r.enabled && r.adopted);
+                                if !is_seated {
+                                    this.visualizer_selected_quark = None;
+                                }
+                            }
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                widgets::chip_button("vis-preset-iso")
+                    .tooltip(|window, cx| Tooltip::new("Isometric 3/4 orbit angle").build(window, cx))
+                    .child("Iso")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.visualizer_yaw = iso_yaw;
+                        this.visualizer_pitch = iso_pitch;
+                        this.visualizer_auto_spin = false;
+                        this.visualizer_last_mouse = None;
+                        SWARM_3D_DRAG_MOVED.store(false, Ordering::Relaxed);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                widgets::chip_button("vis-preset-top")
+                    .tooltip(|window, cx| Tooltip::new("Top-down polar orbit angle").build(window, cx))
+                    .child("Top")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.visualizer_yaw = top_yaw;
+                        this.visualizer_pitch = top_pitch;
+                        this.visualizer_auto_spin = false;
+                        this.visualizer_last_mouse = None;
+                        SWARM_3D_DRAG_MOVED.store(false, Ordering::Relaxed);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                widgets::chip_button("vis-preset-orch")
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Focus camera on the orchestrator node").build(window, cx)
+                    })
+                    .child("Focus Orch")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.visualizer_yaw = orch_yaw;
+                        this.visualizer_pitch = orch_pitch;
+                        this.visualizer_auto_spin = false;
+                        this.visualizer_last_mouse = None;
+                        SWARM_3D_DRAG_MOVED.store(false, Ordering::Relaxed);
+                        cx.notify();
+                    })),
+            )
             .child(
                 widgets::chip_button("vis-zoom-out")
                     .tooltip(|window, cx| Tooltip::new("Zoom out (scroll down)").build(window, cx))
@@ -962,6 +1801,7 @@ impl super::Chamber {
                         this.visualizer_zoom = 1.0;
                         this.visualizer_auto_spin = true;
                         this.visualizer_selected_quark = None;
+                        this.visualizer_hovered_quark = None;
                         cx.notify();
                     })),
             );
@@ -1299,14 +2139,20 @@ impl super::Chamber {
                 )
         });
 
+        let hover_hud = hovered_quark
+            .as_ref()
+            .and_then(|qid| nodes.iter().find(|n| &n.id == qid))
+            .map(swarm_3d_hover_hud_chip);
+
         let sphere_radius = base_radius;
         let nodes_for_canvas = nodes.clone();
         let hit_nodes_for_canvas = self.visualizer_hit_nodes.clone();
+        let hovered_quark_for_canvas = hovered_quark.clone();
 
         // 3D Canvas Rendering
         let canvas_elem = canvas(
             move |bounds, _, _| bounds,
-            move |bounds, _, window, _cx| {
+            move |bounds, _, window, cx| {
                 let w = bounds.size.width;
                 let h = bounds.size.height;
                 let cx_pt = bounds.origin.x + w / 2.0;
@@ -1602,6 +2448,22 @@ impl super::Chamber {
                             window.paint_path(path, palette.delegation_stream);
                         }
 
+                        if let Some((wing_l, tip, wing_r)) = bezier_delegation_arrowhead(
+                            (from_node.screen_x, from_node.screen_y),
+                            (mid_x, mid_y),
+                            (to_node.screen_x, to_node.screen_y),
+                            to_node.radius * to_node.scale,
+                            to_node.scale,
+                        ) {
+                            let mut arrow_builder = PathBuilder::stroke(px(1.8));
+                            arrow_builder.move_to(point(px(wing_l.0), px(wing_l.1)));
+                            arrow_builder.line_to(point(px(tip.0), px(tip.1)));
+                            arrow_builder.line_to(point(px(wing_r.0), px(wing_r.1)));
+                            if let Ok(arrow_path) = arrow_builder.build() {
+                                window.paint_path(arrow_path, palette.delegation_stream);
+                            }
+                        }
+
                         // Traveling energy packet along bezier stream
                         let t_stream = (time_secs * 1.5) % 1.0;
                         let inv_t = 1.0 - t_stream;
@@ -1629,19 +2491,19 @@ impl super::Chamber {
 
                     let max_dist = sphere_radius * if node.is_seated { 1.0 } else { 1.28 };
                     let depth_alpha = ((node.z_depth + max_dist) / (2.0 * max_dist)).clamp(0.20, 1.0);
-                    let is_selected = selected_quark.as_ref().map_or(false, |q| q == &node.id);
+                    let is_selected = selected_quark.as_deref() == Some(node.id.as_str());
+                    let is_hovered = hovered_quark_for_canvas.as_deref() == Some(node.id.as_str());
 
-                    // Selected Reticle Target Brackets
-                    if is_selected {
-                        let reticle_r = radius + px(7.0);
-                        let reticle_bounds = Bounds {
-                            origin: point(center.x - reticle_r, center.y - reticle_r),
-                            size: size(reticle_r * 2.0, reticle_r * 2.0),
-                        };
-                        window.paint_quad(
-                            fill(reticle_bounds, palette.selection_reticle.opacity(depth_alpha)).corner_radii(px(3.0)),
-                        );
-                    }
+                    // Crisp Vector Reticle (Selection & Hover)
+                    paint_swarm_reticle(
+                        window,
+                        center,
+                        radius,
+                        is_selected,
+                        is_hovered,
+                        depth_alpha,
+                        &palette,
+                    );
 
                     // Active Excitation Wave Halos & Phase Special Effects
                     if node.is_excited {
@@ -1760,6 +2622,135 @@ impl super::Chamber {
                         );
                     }
                 }
+
+                // -------------------------------------------------------------
+                // 9. Bounded Depth-Ordered @name Pill Tags (Seated / Hovered / Selected)
+                // -------------------------------------------------------------
+                let bounds_left = f32::from(bounds.origin.x);
+                let bounds_top = f32::from(bounds.origin.y);
+                let bounds_right = bounds_left + f32::from(bounds.size.width);
+                let bounds_bottom = bounds_top + f32::from(bounds.size.height);
+
+                if bounds_right - bounds_left > 80.0 && bounds_bottom - bounds_top > 60.0 {
+                    let label_font = window.text_style().font();
+                    let label_font_size = px(10.5);
+                    let label_line_h = px(14.0);
+                    let pill_h = 17.0f32;
+
+                    struct PreparedSwarmLabel {
+                        box_spec: SwarmLabelBox,
+                        shaped: gpui::ShapedLine,
+                        bg: Hsla,
+                        border: Hsla,
+                    }
+
+                    let mut prepared: Vec<PreparedSwarmLabel> = Vec::new();
+                    let mut label_boxes: Vec<SwarmLabelBox> = Vec::new();
+
+                    for node in projected_nodes.iter() {
+                        let is_selected = selected_quark.as_deref() == Some(node.id.as_str());
+                        let is_hovered =
+                            hovered_quark_for_canvas.as_deref() == Some(node.id.as_str());
+                        if !node.is_seated && !is_selected && !is_hovered {
+                            continue;
+                        }
+
+                        let max_dist = sphere_radius * if node.is_seated { 1.0 } else { 1.28 };
+                        let raw_depth =
+                            ((node.z_depth + max_dist) / (2.0 * max_dist)).clamp(0.0, 1.0);
+                        let label_alpha = if is_selected || is_hovered {
+                            1.0
+                        } else {
+                            0.55 + 0.45 * raw_depth
+                        };
+
+                        let tag = format_swarm_label_tag(&node.name, 14);
+                        let text_color = palette.label_text.opacity(label_alpha);
+                        let run = TextRun {
+                            len: tag.len(),
+                            font: label_font.clone(),
+                            color: text_color,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let shaped = window.text_system().shape_line(
+                            SharedString::from(tag),
+                            label_font_size,
+                            &[run],
+                            None,
+                        );
+                        let pill_w = (f32::from(shaped.width()) + 12.0).max(28.0);
+                        let r_px = node.radius * node.scale;
+
+                        let x = (node.screen_x - pill_w * 0.5)
+                            .clamp(bounds_left + 6.0, (bounds_right - pill_w - 6.0).max(bounds_left + 6.0));
+                        let below_y = node.screen_y + r_px + 7.0;
+                        let above_y = node.screen_y - r_px - 7.0 - pill_h;
+                        let raw_y = if below_y + pill_h > bounds_bottom - 38.0 && above_y >= bounds_top + 6.0 {
+                            above_y
+                        } else {
+                            below_y
+                        };
+                        let y = raw_y.clamp(
+                            bounds_top + 6.0,
+                            (bounds_bottom - pill_h - 6.0).max(bounds_top + 6.0),
+                        );
+
+                        let is_active = is_selected || is_hovered;
+                        let bg = if is_active {
+                            palette.label_bg_active.opacity(label_alpha)
+                        } else {
+                            palette.label_bg.opacity(label_alpha)
+                        };
+                        let border = if is_active {
+                            palette.label_border_active.opacity(label_alpha)
+                        } else {
+                            palette.label_border.opacity(label_alpha)
+                        };
+
+                        let box_spec = SwarmLabelBox {
+                            z_depth: node.z_depth,
+                            x,
+                            y,
+                            w: pill_w,
+                            h: pill_h,
+                            priority: is_active,
+                        };
+                        label_boxes.push(box_spec);
+                        prepared.push(PreparedSwarmLabel {
+                            box_spec,
+                            shaped,
+                            bg,
+                            border,
+                        });
+                    }
+
+                    for idx in select_non_overlapping_swarm_labels(&label_boxes, MAX_SWARM_3D_LABELS) {
+                        let item = &prepared[idx];
+                        let b = item.box_spec;
+                        let pill_bounds = Bounds {
+                            origin: point(px(b.x), px(b.y)),
+                            size: size(px(b.w), px(b.h)),
+                        };
+                        window.paint_quad(quad(
+                            pill_bounds,
+                            px(5.0),
+                            item.bg,
+                            px(1.0),
+                            item.border,
+                            BorderStyle::Solid,
+                        ));
+                        let _ = item.shaped.paint(
+                            point(px(b.x + 6.0), px(b.y + 1.5)),
+                            label_line_h,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
+                }
             },
         )
         .size_full();
@@ -1770,13 +2761,19 @@ impl super::Chamber {
             .map(|n| (n.id.clone(), (n.theta, n.phi)))
             .collect();
 
-        // Canvas container with mouse drag rotation, scroll zoom, and click-to-select / clear
+        // Canvas container with mouse drag rotation, scroll zoom, hover radar, and click-to-select / clear
         let canvas_container = div()
+            .id("swarm-3d-canvas-viewport")
             .relative()
             .flex_1()
             .min_h_0()
             .overflow_hidden()
             .cursor_grab()
+            .on_hover(cx.listener(|this, is_hovered: &bool, _window, cx| {
+                if !*is_hovered && this.visualizer_hovered_quark.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, _cx| {
@@ -1790,21 +2787,12 @@ impl super::Chamber {
                     this.visualizer_last_mouse = None;
                     let moved = SWARM_3D_DRAG_MOVED.swap(false, Ordering::Relaxed);
                     if !moved {
-                        let click_x = f32::from(ev.position.x);
-                        let click_y = f32::from(ev.position.y);
-
-                        let mut clicked_quark: Option<String> = None;
-                        let mut min_dist_sq = 24.0 * 24.0; // 24px hit threshold
-
-                        for (id, sx, sy) in this.visualizer_hit_nodes.borrow().iter() {
-                            let dx = *sx - click_x;
-                            let dy = *sy - click_y;
-                            let d_sq = dx * dx + dy * dy;
-                            if d_sq < min_dist_sq {
-                                min_dist_sq = d_sq;
-                                clicked_quark = Some(id.clone());
-                            }
-                        }
+                        let clicked_quark = find_closest_hit_node(
+                            &this.visualizer_hit_nodes.borrow(),
+                            f32::from(ev.position.x),
+                            f32::from(ev.position.y),
+                            SWARM_3D_HIT_RADIUS_PX,
+                        );
 
                         if let Some(qid) = clicked_quark {
                             this.visualizer_selected_quark = Some(qid.clone());
@@ -1821,6 +2809,13 @@ impl super::Chamber {
                     }
                 }),
             )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |this, _ev: &gpui::MouseUpEvent, _window, _cx| {
+                    this.visualizer_last_mouse = None;
+                    SWARM_3D_DRAG_MOVED.store(false, Ordering::Relaxed);
+                }),
+            )
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _window, cx| {
                 if ev.pressed_button == Some(MouseButton::Left) {
                     if let Some(last_pos) = this.visualizer_last_mouse {
@@ -1835,11 +2830,19 @@ impl super::Chamber {
                             this.visualizer_last_mouse = Some(ev.position);
                             cx.notify();
                         }
-                    } else {
-                        this.visualizer_last_mouse = Some(ev.position);
                     }
                 } else {
                     this.visualizer_last_mouse = None;
+                    let hovered = find_closest_hit_node(
+                        &this.visualizer_hit_nodes.borrow(),
+                        f32::from(ev.position.x),
+                        f32::from(ev.position.y),
+                        SWARM_3D_HIT_RADIUS_PX,
+                    );
+                    if this.visualizer_hovered_quark != hovered {
+                        this.visualizer_hovered_quark = hovered;
+                        cx.notify();
+                    }
                 }
             }))
             .on_scroll_wheel(cx.listener(|this, ev: &gpui::ScrollWheelEvent, _window, cx| {
@@ -1851,6 +2854,7 @@ impl super::Chamber {
                 cx.notify();
             }))
             .child(canvas_elem)
+            .children(hover_hud)
             .child(swarm_3d_legend_pill());
 
         v_flex()
@@ -1932,22 +2936,28 @@ impl super::Chamber {
         }))
     }
 
-    /// Hydrates `cached_crate_graph` and `cached_nucleus_graph` immediately from
-    /// `.hadron/cache/visualizer_graphs.json` if not yet in memory, then verifies
-    /// workspace metadata fingerprints in the background and rebuilds only stale graphs.
+    /// Hydrates `cached_crate_graph`, `cached_nucleus_graph`, and `cached_feature_graph`
+    /// immediately off the UI thread, then verifies workspace metadata fingerprints in the
+    /// background and rebuilds only stale graphs.
     pub(crate) fn warm_visualizer_graphs(&self, cx: &mut Context<Self>) {
-        if self.cached_crate_graph_loading.get() || self.cached_nucleus_graph_loading.get() {
+        if self.cached_crate_graph_loading.get()
+            || self.cached_nucleus_graph_loading.get()
+            || self.cached_feature_graph_loading.get()
+        {
             return;
         }
         self.cached_crate_graph_loading.set(true);
         self.cached_nucleus_graph_loading.set(true);
+        self.cached_feature_graph_loading.set(true);
 
         let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
         let need_hydration = self.cached_crate_graph.borrow().is_none()
             || self.cached_nucleus_graph.borrow().is_none();
+        let had_feature_in_mem = self.cached_feature_graph.borrow().is_some();
+        let prev_features_fp = self.cached_features_fingerprint;
 
         cx.spawn(async move |this, cx| {
-            // Phase 1: Fast disk cache load so both tabs render immediately at startup
+            // Phase 1: Fast disk cache load so tabs render immediately at startup
             let repo_for_load = repo_root.clone();
             let mut disk_cache = cx
                 .background_executor()
@@ -1988,7 +2998,7 @@ impl super::Chamber {
 
             // Phase 2: Check metadata fingerprints in background and rebuild only stale graphs
             let repo_for_revalidate = repo_root.clone();
-            let (rebuilt_crate, rebuilt_nucleus, nucleus_fp) = cx
+            let (rebuilt_crate, rebuilt_nucleus, nucleus_fp, rebuilt_features, features_fp) = cx
                 .background_executor()
                 .spawn(async move {
                     let (cg, ng) = disk_cache.revalidate(
@@ -1997,7 +3007,15 @@ impl super::Chamber {
                         !had_nucleus_in_mem,
                     );
                     let fp = compute_nucleus_graph_fingerprint(&repo_for_revalidate);
-                    (cg, ng, fp)
+                    let f_fp = crate::workspace_io::compute_features_fingerprint(&repo_for_revalidate);
+                    let fg = if !had_feature_in_mem || f_fp != prev_features_fp {
+                        Some(crate::workspace_io::CachedFeatureGraph::build(
+                            &repo_for_revalidate,
+                        ))
+                    } else {
+                        None
+                    };
+                    (cg, ng, fp, fg, f_fp)
                 })
                 .await;
 
@@ -2008,9 +3026,43 @@ impl super::Chamber {
                 if let Some(ng) = rebuilt_nucleus {
                     *chamber.cached_nucleus_graph.borrow_mut() = Some(ng);
                 }
+                if let Some(fg) = rebuilt_features {
+                    *chamber.cached_feature_graph.borrow_mut() = Some(fg);
+                }
                 chamber.cached_nucleus_fingerprint = nucleus_fp;
+                chamber.cached_features_fingerprint = features_fp;
                 chamber.cached_crate_graph_loading.set(false);
                 chamber.cached_nucleus_graph_loading.set(false);
+                chamber.cached_feature_graph_loading.set(false);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Forces an asynchronous background rebuild of `CachedFeatureGraph` from
+    /// `.hadron/nucleus/features.md` without blocking the UI thread.
+    pub(crate) fn refresh_feature_graph(&self, cx: &mut Context<Self>) {
+        if self.cached_feature_graph_loading.get() {
+            return;
+        }
+        self.cached_feature_graph_loading.set(true);
+        let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        cx.spawn(async move |this, cx| {
+            let repo_for_build = repo_root.clone();
+            let (rebuilt, fp) = cx
+                .background_executor()
+                .spawn(async move {
+                    let built = crate::workspace_io::CachedFeatureGraph::build(&repo_for_build);
+                    let fp = crate::workspace_io::compute_features_fingerprint(&repo_for_build);
+                    (built, fp)
+                })
+                .await;
+
+            let _ = this.update(cx, |chamber, cx| {
+                *chamber.cached_feature_graph.borrow_mut() = Some(rebuilt);
+                chamber.cached_features_fingerprint = fp;
+                chamber.cached_feature_graph_loading.set(false);
                 cx.notify();
             });
         })
@@ -2216,6 +3268,108 @@ impl super::Chamber {
                 .into_any_element();
         }
 
+        // Filter state for crate chips dock + canvas node dimming
+        let sorted_crates = sorted_crate_names(&cached.crate_positions);
+        let crate_query = self.visualizer_crate_filter_query.as_str();
+        let trimmed_crate_query = crate_query.trim().to_string();
+        let has_crate_query = !trimmed_crate_query.is_empty();
+        let only_modified = self.visualizer_crates_only_modified;
+        let has_crate_filter = has_crate_query || only_modified;
+        let visible_crates = filter_crate_names(
+            &sorted_crates,
+            crate_query,
+            only_modified,
+            &cached.direct_modified_crates,
+            &cached.downstream_impacted_crates,
+        );
+        let visible_set: HashSet<String> = visible_crates.iter().cloned().collect();
+
+        let crate_filter_bar = h_flex()
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_4()
+            .py_1p5()
+            .border_b_1()
+            .border_color(theme::hairline_border())
+            .bg(theme::glass_card().opacity(0.35))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w(px(140.0))
+                    .items_center()
+                    .gap_1p5()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        Icon::new(IconName::Search)
+                            .xsmall()
+                            .text_color(theme::text_muted()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.visualizer_crate_filter_input).xsmall().w_full()),
+                    )
+                    .when(has_crate_query, |row| {
+                        row.child(
+                            widgets::chip_button("vis-crate-filter-clear")
+                                .px_1p5()
+                                .py_0p5()
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Clear crate filter").build(window, cx)
+                                })
+                                .child(Icon::new(IconName::Close).xsmall())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.visualizer_crate_filter_input
+                                        .update(cx, |s, cx| s.set_value("", window, cx));
+                                    this.visualizer_crate_filter_query.clear();
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        widgets::filter_pill("vis-crates-only-modified", only_modified)
+                            .tooltip(|window, cx| {
+                                Tooltip::new(
+                                    "Show only direct modified or downstream impacted crates",
+                                )
+                                .build(window, cx)
+                            })
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .when(only_modified, |d| {
+                                        d.child(Icon::new(IconName::Check).xsmall())
+                                    })
+                                    .child("Modified / Impacted"),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.visualizer_crates_only_modified =
+                                    !this.visualizer_crates_only_modified;
+                                cx.notify();
+                            })),
+                    )
+                    .when(has_crate_filter, |row| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child(format!("{}/{}", visible_crates.len(), sorted_crates.len())),
+                        )
+                    }),
+            );
+
         // Canvas element with Bezier dependency curves and dynamically scaled layers
         let edges_list = cached.topology.edges.clone();
         let norm_coords = compute_normalized_crate_coords(&cached.crate_positions);
@@ -2223,6 +3377,7 @@ impl super::Chamber {
         let sel_crate = selected_crate.clone();
         let direct_mod = cached.direct_modified_crates.clone();
         let downstream_imp = cached.downstream_impacted_crates.clone();
+        let visible_set_for_paint = visible_set.clone();
 
         let canvas_elem = canvas(
             move |bounds, _, _| bounds,
@@ -2258,7 +3413,10 @@ impl super::Chamber {
                             if let Ok(path) = builder.build() {
                                 let is_sel_edge = sel_crate.as_deref() == Some(edge.source_id.as_str())
                                     || sel_crate.as_deref() == Some(edge.target_id.as_str());
-                                let edge_color = if is_sel_edge {
+                                let edge_matches = !has_crate_filter
+                                    || visible_set_for_paint.contains(&edge.source_id)
+                                    || visible_set_for_paint.contains(&edge.target_id);
+                                let base_edge_color = if is_sel_edge {
                                     palette.dep_edge_selected
                                 } else if direct_mod.contains(&edge.target_id) {
                                     palette.dep_edge_modified
@@ -2266,6 +3424,11 @@ impl super::Chamber {
                                     palette.dep_edge_impacted
                                 } else {
                                     palette.dep_edge_neutral
+                                };
+                                let edge_color = if edge_matches {
+                                    base_edge_color
+                                } else {
+                                    base_edge_color.opacity(0.22)
                                 };
                                 window.paint_path(path, edge_color);
                             }
@@ -2277,7 +3440,6 @@ impl super::Chamber {
         .size_full();
 
         // Positioned interactive crate node cards with package name, layer badge, and dependency count
-        let sorted_crates = sorted_crate_names(&cached.crate_positions);
         let node_cards = sorted_crates.iter().filter_map(|c_name| {
             let (u, v) = norm_coords.get(c_name).copied()?;
             let layer_ix = cached.crate_layers.get(c_name).copied().unwrap_or(0);
@@ -2297,6 +3459,7 @@ impl super::Chamber {
             let is_sel = selected_crate.as_deref() == Some(c_name.as_str());
             let is_direct = cached.direct_modified_crates.contains(c_name);
             let is_impacted = cached.downstream_impacted_crates.contains(c_name);
+            let is_match = !has_crate_filter || visible_set.contains(c_name);
 
             let card_bg: Hsla = if is_sel {
                 theme::bg_elevated().into()
@@ -2345,6 +3508,7 @@ impl super::Chamber {
                     .bg(card_bg)
                     .border_1()
                     .border_color(border_col)
+                    .when(!is_match, |card| card.opacity(0.28))
                     .hover(|s| s.border_color(theme::accent()))
                     .tooltip(move |window, cx| {
                         Tooltip::new(SharedString::from(card_tip.clone())).build(window, cx)
@@ -2427,7 +3591,7 @@ impl super::Chamber {
         let canvas_container = div()
             .id("crates-canvas-container")
             .relative()
-            .flex_1()
+            .size_full()
             .min_h_0()
             .overflow_hidden()
             .cursor_pointer()
@@ -2442,20 +3606,40 @@ impl super::Chamber {
             .child(canvas_elem)
             .children(node_cards);
 
-        // Crate Chips Dock (top-anchored below header, alphabetically sorted)
-        let crate_chips_dock = h_flex()
-            .id("crates-dock")
-            .w_full()
+        // Crate Chips Dock (top-anchored below filter bar, alphabetically sorted, flush edge-to-edge)
+        let dock_is_empty = visible_crates.is_empty();
+        let crate_chips_dock = div()
+            .relative()
+            .size_full()
+            .min_h_0()
             .min_w_0()
             .overflow_hidden()
-            .flex_wrap()
-            .px_3()
-            .py_2()
-            .gap_1p5()
-            .border_b_1()
-            .border_color(theme::hairline_border())
-            .bg(theme::glass_card().opacity(0.40))
-            .children(sorted_crates.into_iter().map(|name| {
+            .bg(theme::glass_card().opacity(0.35))
+            .child(
+                div()
+                    .id("crates-dock-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.crates_dock_scroll)
+                    .pr_2()
+                    .child(
+                        h_flex()
+                            .id("crates-dock")
+                            .w_full()
+                            .min_w_0()
+                            .flex_wrap()
+                            .px_3()
+                            .py_2()
+                            .gap_1p5()
+                            .when(dock_is_empty, |dock| {
+                                dock.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child("No matching crates."),
+                                )
+                            })
+                            .children(visible_crates.into_iter().map(|name| {
                 let is_sel = selected_crate.as_deref() == Some(&name);
                 let is_direct = cached.direct_modified_crates.contains(&name);
                 let is_impacted = cached.downstream_impacted_crates.contains(&name);
@@ -2542,7 +3726,10 @@ impl super::Chamber {
                         this.visualizer_selected_crate = Some(name.clone());
                         cx.notify();
                     }))
-            }));
+            }))
+                    ),
+            )
+            .vertical_scrollbar(&self.crates_dock_scroll);
 
         // Selected Crate & Intra-Crate Module Drill-Down Inspector Dock (full-width bottom dock)
         let crate_inspector = selected_crate.as_ref().map(|c_name| {
@@ -2604,17 +3791,18 @@ impl super::Chamber {
 
             div()
                 .relative()
-                .w_full()
+                .size_full()
+                .min_h_0()
                 .min_w_0()
+                .overflow_hidden()
                 .bg(theme::glass_card())
                 .border_t_1()
                 .border_color(theme::hairline_border())
                 .child(
                     v_flex()
                         .id("crate-inspector-drawer")
-                        .w_full()
+                        .size_full()
                         .min_w_0()
-                        .max_h(px(164.0))
                         .overflow_y_scroll()
                         .track_scroll(&self.crate_inspector_scroll)
                         .p_3()
@@ -2657,10 +3845,12 @@ impl super::Chamber {
                                                 .child(format!("Layer L{}", layer_ix)),
                                         ),
                                 )
-                                .child(
+                                .child({
+                                    let copy_payload =
+                                        crate_copy_path_payload(c_name, &crate_rel_dir);
                                     h_flex()
                                         .min_w_0()
-                                        .gap_2()
+                                        .gap_1p5()
                                         .items_center()
                                         .child(
                                             div()
@@ -2670,6 +3860,37 @@ impl super::Chamber {
                                                 .text_color(theme::text_muted())
                                                 .child(crate_rel_dir),
                                         )
+                                        .when_some(copy_payload, |row, (copy_path, toast_msg)| {
+                                            row.child(
+                                                widgets::chip_button("copy-crate-path")
+                                                    .tooltip(|window, cx| {
+                                                        Tooltip::new("Copy relative crate path")
+                                                            .build(window, cx)
+                                                    })
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation()
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        crate::sys::copy_to_system_clipboard(
+                                                            &copy_path,
+                                                        );
+                                                        cx.write_to_clipboard(
+                                                            gpui::ClipboardItem::new_string(
+                                                                copy_path.clone(),
+                                                            ),
+                                                        );
+                                                        this.show_toast(
+                                                            ToastKind::Success,
+                                                            toast_msg.clone(),
+                                                            Some(2),
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(Icon::new(IconName::Copy).xsmall())
+                                                    .child("Copy Path"),
+                                            )
+                                        })
                                         .child(
                                             widgets::chip_button("close-crate-inspector")
                                                 .tooltip(|window, cx| {
@@ -2680,8 +3901,8 @@ impl super::Chamber {
                                                     this.visualizer_selected_crate = None;
                                                     cx.notify();
                                                 })),
-                                        ),
-                                ),
+                                        )
+                                }),
                         )
                         .child(crate_inspector_links_row(deps_chips, dependents_chips))
                         .when(!modules.is_empty(), |this| {
@@ -2718,24 +3939,48 @@ impl super::Chamber {
                         }),
                 )
                 .vertical_scrollbar(&self.crate_inspector_scroll)
+                .into_any_element()
         });
+
+        let resizable_body = self.visualizer_v_split(
+            "crates-deps-v-split",
+            Some((
+                "crates-dock-splitter",
+                VisualizerSplitSlot::CratesDock,
+                crate_chips_dock.into_any_element(),
+            )),
+            140.0,
+            canvas_container.into_any_element(),
+            crate_inspector
+                .into_iter()
+                .map(|el| ("crates-inspector-splitter", VisualizerSplitSlot::CratesInspector, el))
+                .collect(),
+            cx,
+        );
 
         v_flex()
             .id("crates-modules-container")
             .size_full()
             .bg(theme::canvas_base())
             .child(header)
-            .child(crate_chips_dock)
-            .child(canvas_container)
-            .children(crate_inspector)
+            .child(crate_filter_bar)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(resizable_body),
+            )
             .into_any_element()
     }
 
-    /// Primary visualizer entrypoint dispatching across the 3 visualizer modes.
+    /// Primary visualizer entrypoint dispatching across the 4 visualizer modes.
     pub(super) fn visualizer_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         match self.visualizer_mode {
             VisualizerMode::Swarm3D => self.swarm_3d_view(cx).into_any_element(),
             VisualizerMode::CratesAndModules => self.crates_and_modules_view(cx).into_any_element(),
+            VisualizerMode::Features => self.features_graph_view(cx).into_any_element(),
             VisualizerMode::NucleusGraph => self.nucleus_graph_view(cx).into_any_element(),
         }
     }
@@ -3075,6 +4320,12 @@ mod tests {
         assert!(light.latitude_ring.a >= 0.20);
         assert!(light.dep_edge_neutral.a >= 0.50);
         assert_eq!(light.layer_color(0), theme::diagram_palette()[0].into());
+        assert_ne!(light.label_bg, light.label_text);
+        assert_ne!(dark.label_bg, dark.label_text);
+        assert!(light.selection_reticle_ring.a > 0.85);
+        assert!(light.hover_reticle.a > 0.80);
+        assert!(dark.selection_reticle_ring.a > 0.85);
+        assert!(dark.hover_reticle.a > 0.80);
 
         // Source-level SSOT & glyph guards for visualizer.rs.
         let src = include_str!("visualizer.rs");
@@ -3159,6 +4410,7 @@ mod tests {
 
         assert!(!visualizer_mode_tooltip(VisualizerMode::Swarm3D).is_empty());
         assert!(!visualizer_mode_tooltip(VisualizerMode::CratesAndModules).is_empty());
+        assert!(!visualizer_mode_tooltip(VisualizerMode::Features).is_empty());
         assert!(!visualizer_mode_tooltip(VisualizerMode::NucleusGraph).is_empty());
 
         let (icon, label) = phase_status_icon_and_label(true, true, Some(hadron_lattice::live::Doing::Working));
@@ -3205,6 +4457,10 @@ mod tests {
                     .flex_wrap()
                     .min_w_0()
                     .gap_1p5()
+                    .child(widgets::filter_pill("test-catalogue", true).child("Catalogue"))
+                    .child(widgets::chip_button("test-iso").child("Iso"))
+                    .child(widgets::chip_button("test-top").child("Top"))
+                    .child(widgets::chip_button("test-orch").child("Focus Orch"))
                     .child(widgets::chip_button("test-zoom-out").child(Icon::new(IconName::Minus).xsmall()))
                     .child(div().px_1p5().text_xs().child("100%"))
                     .child(widgets::chip_button("test-zoom-in").child(Icon::new(IconName::Plus).xsmall()))
@@ -3314,5 +4570,453 @@ mod tests {
         assert!(lb.size.width <= px(360.0), "links row must not exceed 360px: {lb:?}");
         assert!(lb.size.height > px(50.0), "links row with 10 chips must wrap at 360px: {lb:?}");
         assert!(lg.size.width <= px(360.0) && lg.size.height > px(0.0), "canvas legend must stay within 360px: {lg:?}");
+    }
+
+    #[test]
+    fn swarm_3d_hover_hit_test_label_formatting_and_arrowhead_geometry() {
+        // Front-to-back tie breaking & radius threshold
+        let hits = vec![
+            ("back".to_string(), 100.0, 100.0),
+            ("front".to_string(), 100.0, 100.0),
+            ("far".to_string(), 200.0, 200.0),
+        ];
+        assert_eq!(
+            find_closest_hit_node(&hits, 102.0, 101.0, SWARM_3D_HIT_RADIUS_PX).as_deref(),
+            Some("front")
+        );
+        assert_eq!(
+            find_closest_hit_node(&hits, 140.0, 140.0, SWARM_3D_HIT_RADIUS_PX),
+            None
+        );
+
+        // UTF-8 safe @name label formatting
+        assert_eq!(format_swarm_label_tag("@@Antigravity", 14), "@Antigravity");
+        assert_eq!(
+            format_swarm_label_tag("αβγδεζηθικλμνξο", 6),
+            "@αβγδεζ…"
+        );
+        let node = ProjectedQuarkNode {
+            id: "cli-agy".into(),
+            name: "Agy".into(),
+            model: "gemini".into(),
+            color: theme::accent().into(),
+            is_orchestrator: true,
+            is_enabled: true,
+            is_excited: false,
+            live_phase: None,
+            live_detail: None,
+            task_title: None,
+            elapsed_secs: None,
+            tokens: 0,
+            is_seated: true,
+            theta: 0.0,
+            phi: 0.0,
+            point_3d: Point3D { x: 0.0, y: 0.0, z: 0.0 },
+            screen_x: 0.0,
+            screen_y: 0.0,
+            z_depth: 0.0,
+            scale: 1.0,
+            radius: 10.0,
+        };
+        assert_eq!(swarm_3d_hover_hud_tag(&node), "@Agy");
+
+        // Delegation bezier arrowhead geometry (normal + degenerate zero-length)
+        assert!(bezier_delegation_arrowhead((10.0, 10.0), (10.0, 10.0), (11.0, 11.0), 7.0, 1.0).is_none());
+        let (wing_l, tip, wing_r) =
+            bezier_delegation_arrowhead((40.0, 120.0), (120.0, 70.0), (200.0, 120.0), 8.0, 1.0)
+                .expect("valid curve produces arrowhead");
+        let tip_dist_to_target = ((tip.0 - 200.0).powi(2) + (tip.1 - 120.0).powi(2)).sqrt();
+        assert!(
+            tip_dist_to_target >= 8.0,
+            "arrowhead tip must sit outside target node radius: {tip_dist_to_target}"
+        );
+        assert_ne!(wing_l, wing_r);
+
+        // Bounded depth-ordered non-overlapping label selection
+        let cands = vec![
+            SwarmLabelBox { z_depth: -30.0, x: 100.0, y: 100.0, w: 60.0, h: 17.0, priority: false },
+            SwarmLabelBox { z_depth: 50.0, x: 105.0, y: 102.0, w: 60.0, h: 17.0, priority: false },
+            SwarmLabelBox { z_depth: 10.0, x: 220.0, y: 100.0, w: 60.0, h: 17.0, priority: true },
+        ];
+        let picked = select_non_overlapping_swarm_labels(&cands, MAX_SWARM_3D_LABELS);
+        // node 0 overlaps front node 1 so node 0 is culled; picked is returned back-to-front (z=10 then z=50)
+        assert_eq!(picked, vec![2, 1]);
+    }
+
+    #[test]
+    fn crates_deps_v_resizable_panes_scroll_and_never_collapse_to_zero() {
+        use gpui::{Render, ScrollHandle, TestAppContext};
+
+        struct CratesResizableHarness {
+            dock_scroll: ScrollHandle,
+            inspector_scroll: ScrollHandle,
+        }
+
+        impl Render for CratesResizableHarness {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let dock = div()
+                    .relative()
+                    .size_full()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("crates-dock-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.dock_scroll)
+                            .child(
+                                h_flex()
+                                    .id("crates-dock")
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex_wrap()
+                                    .p_2()
+                                    .gap_1p5()
+                                    .children((0usize..24).map(|i| {
+                                        div()
+                                            .px_2p5()
+                                            .py_1()
+                                            .child(format!("hadron-crate-{i:02}"))
+                                    })),
+                            ),
+                    )
+                    .vertical_scrollbar(&self.dock_scroll);
+
+                let canvas_area = div()
+                    .id("crates-canvas-container")
+                    .size_full()
+                    .min_h_0()
+                    .overflow_hidden();
+
+                let inspector = div()
+                    .relative()
+                    .size_full()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(
+                        v_flex()
+                            .id("crate-inspector-drawer")
+                            .size_full()
+                            .min_w_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.inspector_scroll)
+                            .p_3()
+                            .gap_2()
+                            .children((0usize..16).map(|i| {
+                                div().h(px(22.0)).child(format!("module-{i}"))
+                            })),
+                    )
+                    .vertical_scrollbar(&self.inspector_scroll)
+                    .into_any_element();
+
+                div()
+                    .w(px(360.0))
+                    .h(px(640.0))
+                    .overflow_hidden()
+                    .child(crates_deps_resizable_body(
+                        dock,
+                        CRATES_DOCK_DEFAULT_HEIGHT,
+                        canvas_area,
+                        Some((inspector, CRATES_INSPECTOR_DEFAULT_HEIGHT)),
+                    ))
+            }
+        }
+
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_component::init);
+
+        let dock_scroll = ScrollHandle::new();
+        let inspector_scroll = ScrollHandle::new();
+        let dock_check = dock_scroll.clone();
+        let insp_check = inspector_scroll.clone();
+
+        let (_view, vcx) = cx.add_window_view(|_window, _cx| CratesResizableHarness {
+            dock_scroll,
+            inspector_scroll,
+        });
+        vcx.refresh().expect("refresh crates resizable harness");
+
+        let dock_bounds = dock_check.bounds();
+        let insp_bounds = insp_check.bounds();
+        assert!(
+            dock_bounds.size.height >= px(CRATES_DOCK_MIN_HEIGHT)
+                && dock_bounds.size.height <= px(CRATES_DOCK_DEFAULT_HEIGHT + 1.0)
+                && dock_bounds.size.width <= px(360.0),
+            "crates dock must open compact (~84px) and stay bounded: {dock_bounds:?}"
+        );
+        assert!(
+            dock_check.max_offset().y > px(0.0),
+            "crates dock must scroll when chip list exceeds persistent split pane height"
+        );
+        assert!(
+            insp_bounds.size.height >= px(CRATES_INSPECTOR_MIN_HEIGHT)
+                && insp_bounds.size.width <= px(360.0),
+            "crate inspector drawer must preserve min height and stay bounded: {insp_bounds:?}"
+        );
+        assert!(
+            insp_check.max_offset().y > px(0.0),
+            "crate inspector drawer must scroll cleanly inside persistent split panel"
+        );
+    }
+
+    #[test]
+    fn visualizer_persistent_split_clamping_and_drag_direction() {
+        assert_eq!(
+            clamp_visualizer_split_height(VisualizerSplitSlot::CratesDock, 12.0),
+            CRATES_DOCK_MIN_HEIGHT
+        );
+        assert_eq!(
+            clamp_visualizer_split_height(VisualizerSplitSlot::CratesDock, 999.0),
+            CRATES_DOCK_MAX_HEIGHT
+        );
+        assert_eq!(
+            clamp_visualizer_split_height(VisualizerSplitSlot::CratesDock, f32::NAN),
+            CRATES_DOCK_DEFAULT_HEIGHT
+        );
+        assert_eq!(
+            clamp_visualizer_split_height(VisualizerSplitSlot::CratesInspector, 40.0),
+            CRATES_INSPECTOR_MIN_HEIGHT
+        );
+        assert_eq!(
+            clamp_visualizer_split_height(VisualizerSplitSlot::NucleusDock, 900.0),
+            NUCLEUS_DOCK_MAX_HEIGHT
+        );
+        assert_eq!(
+            clamp_visualizer_split_height(VisualizerSplitSlot::NucleusPreview, 10.0),
+            NUCLEUS_PREVIEW_MIN_HEIGHT
+        );
+
+        // Top dock grows downward (+delta_y); bottom panes grow upward (-delta_y).
+        assert_eq!(
+            compute_visualizer_split_drag_height(VisualizerSplitSlot::CratesDock, 84.0, 20.0),
+            104.0
+        );
+        assert_eq!(
+            compute_visualizer_split_drag_height(VisualizerSplitSlot::CratesInspector, 180.0, -30.0),
+            210.0
+        );
+        assert_eq!(
+            compute_visualizer_split_drag_height(VisualizerSplitSlot::NucleusDock, 130.0, 40.0),
+            90.0
+        );
+        assert_eq!(
+            compute_visualizer_split_drag_height(VisualizerSplitSlot::FeaturesDock, 84.0, 40.0),
+            124.0
+        );
+        assert_eq!(
+            compute_visualizer_split_drag_height(VisualizerSplitSlot::FeaturesInspector, 190.0, -30.0),
+            220.0
+        );
+    }
+
+    #[test]
+    fn pump_visualizer_gates_by_mode_and_freezes_anim_secs_when_paused() {
+        assert!(should_pump_visualizer(
+            WorkspaceMode::Chamber,
+            false,
+            RightRailTab::Visualizer,
+            VisualizerMode::Swarm3D,
+        ));
+        assert!(!should_pump_visualizer(
+            WorkspaceMode::Selector,
+            false,
+            RightRailTab::Visualizer,
+            VisualizerMode::Swarm3D,
+        ));
+        assert!(!should_pump_visualizer(
+            WorkspaceMode::Chamber,
+            true,
+            RightRailTab::Visualizer,
+            VisualizerMode::Swarm3D,
+        ));
+        assert!(!should_pump_visualizer(
+            WorkspaceMode::Chamber,
+            false,
+            RightRailTab::Git,
+            VisualizerMode::Swarm3D,
+        ));
+        assert!(!should_pump_visualizer(
+            WorkspaceMode::Chamber,
+            false,
+            RightRailTab::Visualizer,
+            VisualizerMode::CratesAndModules,
+        ));
+        assert!(!should_pump_visualizer(
+            WorkspaceMode::Chamber,
+            false,
+            RightRailTab::Visualizer,
+            VisualizerMode::Features,
+        ));
+        assert!(!should_pump_visualizer(
+            WorkspaceMode::Chamber,
+            false,
+            RightRailTab::Visualizer,
+            VisualizerMode::NucleusGraph,
+        ));
+
+        // Paused & idle (e.g. after Iso/Top/Focus Orch): neither yaw nor anim_secs moves.
+        let mut yaw = 0.785;
+        let mut anim_secs = 12.5;
+        let notified = step_visualizer_animation(&mut yaw, &mut anim_secs, false, false, 0.1);
+        assert!(!notified);
+        assert_eq!(yaw, 0.785);
+        assert_eq!(anim_secs, 12.5);
+
+        // Paused with excited nodes: anim_secs advances for halo pulses, yaw stays fixed.
+        let notified_excited =
+            step_visualizer_animation(&mut yaw, &mut anim_secs, false, true, 0.1);
+        assert!(notified_excited);
+        assert_eq!(yaw, 0.785);
+        assert!((anim_secs - 12.6).abs() < 1e-5);
+
+        // Auto-spin active: both yaw and anim_secs advance.
+        let notified_spin = step_visualizer_animation(&mut yaw, &mut anim_secs, true, false, 0.1);
+        assert!(notified_spin);
+        assert!((yaw - (0.785 + 0.028)).abs() < 1e-5);
+        assert!((anim_secs - 12.7).abs() < 1e-5);
+    }
+
+    #[test]
+    fn swarm_3d_catalogue_filter_and_camera_presets() {
+        let roster = vec![
+            RosterRow {
+                id: "cli-agy".into(),
+                display_name: Some("Agy".into()),
+                state: hadron_lattice::QuarkState::Ground,
+                mode: hadron_lattice::Mode::Bypass,
+                mode_is_override: false,
+                vendor: "google".into(),
+                model: "gemini".into(),
+                flavor: Some(hadron_lattice::Flavor::Orchestrator),
+                transport: hadron_lattice::Transport::Cli,
+                effort: None,
+                enabled: true,
+                adopted: true,
+                tokens: 100,
+                unknown_turns: 0,
+            },
+            RosterRow {
+                id: "acp-claude".into(),
+                display_name: Some("Claude".into()),
+                state: hadron_lattice::QuarkState::Ground,
+                mode: hadron_lattice::Mode::Auto,
+                mode_is_override: false,
+                vendor: "anthropic".into(),
+                model: "claude".into(),
+                flavor: Some(hadron_lattice::Flavor::Worker),
+                transport: hadron_lattice::Transport::Acp,
+                effort: None,
+                enabled: true,
+                adopted: false,
+                tokens: 0,
+                unknown_turns: 0,
+            },
+            RosterRow {
+                id: "acp-codex".into(),
+                display_name: Some("Codex".into()),
+                state: hadron_lattice::QuarkState::Ground,
+                mode: hadron_lattice::Mode::Auto,
+                mode_is_override: false,
+                vendor: "openai".into(),
+                model: "codex".into(),
+                flavor: Some(hadron_lattice::Flavor::Worker),
+                transport: hadron_lattice::Transport::Acp,
+                effort: None,
+                enabled: false,
+                adopted: true,
+                tokens: 0,
+                unknown_turns: 0,
+            },
+        ];
+
+        let (seated_on, cat_on) = partition_swarm_roster(&roster, true);
+        assert_eq!(seated_on.len(), 1);
+        assert_eq!(seated_on[0].id, "cli-agy");
+        assert_eq!(cat_on.len(), 2);
+
+        let (seated_off, cat_off) = partition_swarm_roster(&roster, false);
+        assert_eq!(seated_off.len(), 1);
+        assert!(cat_off.is_empty());
+
+        // Camera presets: Iso is non-zero 3/4 orbit; Top aims down from north pole;
+        // FocusOrch centers the orchestrator in front hemisphere.
+        let (iso_yaw, iso_pitch) = swarm_camera_preset_angles(SwarmCameraPreset::Iso, None);
+        assert!(iso_yaw > 0.0 && iso_pitch > 0.0);
+
+        let (top_yaw, top_pitch) = swarm_camera_preset_angles(SwarmCameraPreset::Top, None);
+        let top_pole = Point3D::from_spherical(100.0, PI * 0.5, 0.0);
+        let rot_top = Rotation3D::new(top_yaw, top_pitch).transform(top_pole);
+        assert!(rot_top.z > 90.0, "Top preset must place north pole near viewer: {rot_top:?}");
+
+        let (orch_yaw, orch_pitch) =
+            swarm_camera_preset_angles(SwarmCameraPreset::FocusOrch, Some((1.12, 0.0)));
+        let orch_p = Point3D::from_spherical(100.0, 1.12, 0.0);
+        let rot_orch = Rotation3D::new(orch_yaw, orch_pitch).transform(orch_p);
+        assert!(rot_orch.z > 0.0 && rot_orch.x.abs() < 1e-2 && rot_orch.y.abs() < 1e-2);
+
+        // Fallback when no orchestrator is seated matches default apex (1.12, 0.0)
+        assert_eq!(
+            swarm_camera_preset_angles(SwarmCameraPreset::FocusOrch, None),
+            (orch_yaw, orch_pitch)
+        );
+    }
+
+    #[test]
+    fn filter_crate_names_and_copy_path_payload_handle_queries_and_modified_flags() {
+        let all = vec![
+            "hadron".to_string(),
+            "hadron-chamber".to_string(),
+            "hadron-forge".to_string(),
+            "hadron-gatekeeper".to_string(),
+            "hadron-gluon".to_string(),
+            "hadron-lattice".to_string(),
+        ];
+        let direct: HashSet<String> = ["hadron-chamber".to_string()].into_iter().collect();
+        let impacted: HashSet<String> = ["hadron".to_string(), "hadron-gluon".to_string()]
+            .into_iter()
+            .collect();
+
+        // Unfiltered returns full slice in order.
+        assert_eq!(
+            filter_crate_names(&all, "   ", false, &direct, &impacted),
+            all
+        );
+
+        // Case-insensitive substring query.
+        assert_eq!(
+            filter_crate_names(&all, "  GATE ", false, &direct, &impacted),
+            vec!["hadron-gatekeeper".to_string()]
+        );
+
+        // Modified / Impacted toggle only.
+        assert_eq!(
+            filter_crate_names(&all, "", true, &direct, &impacted),
+            vec![
+                "hadron".to_string(),
+                "hadron-chamber".to_string(),
+                "hadron-gluon".to_string(),
+            ]
+        );
+
+        // Combined query + Modified / Impacted.
+        assert_eq!(
+            filter_crate_names(&all, "glu", true, &direct, &impacted),
+            vec!["hadron-gluon".to_string()]
+        );
+        assert!(filter_crate_names(&all, "gate", true, &direct, &impacted).is_empty());
+
+        // Crate inspector path copy payload helper.
+        let (path, toast) = crate_copy_path_payload("hadron-chamber", " crates/hadron-chamber ")
+            .expect("non-empty relative dir produces copy payload");
+        assert_eq!(path, "crates/hadron-chamber");
+        assert!(toast.contains("hadron-chamber") && toast.contains("crates/hadron-chamber"));
+        assert!(crate_copy_path_payload("hadron-chamber", "   ").is_none());
     }
 }

@@ -286,6 +286,10 @@ actions!(
 /// Key-dispatch context for the chamber's window-level actions.
 const KEY_CONTEXT: &str = "Chamber";
 pub(super) const GIT_KEY_CONTEXT: &str = "GitRail";
+/// Key-binding predicate for bare-key Git rail shortcuts (`j`, `k`, `1`–`5`, `space`, etc.):
+/// excludes nested `gpui_component::input::Input` focus so typing in `Git > Branches` search
+/// is never hijacked by rail navigation or subtab switching.
+const GIT_KEY_BINDING_CONTEXT: &str = "GitRail && !Input";
 
 /// Width of a collapsed rail's strip (just the expand affordance).
 const RAIL_STRIP: f32 = 44.0;
@@ -414,11 +418,42 @@ struct Chamber {
     visualizer_zoom: f32,
     visualizer_auto_spin: bool,
     visualizer_selected_quark: Option<String>,
+    pub(super) visualizer_hovered_quark: Option<String>,
+    pub(super) visualizer_show_catalogue: bool,
     visualizer_last_mouse: Option<gpui::Point<gpui::Pixels>>,
+    pub(super) visualizer_anim_secs: f32,
+    pub(super) visualizer_crates_dock_height: f32,
+    pub(super) visualizer_crates_inspector_height: f32,
+    pub(super) visualizer_features_dock_height: f32,
+    pub(super) visualizer_features_inspector_height: f32,
+    pub(super) visualizer_nucleus_dock_height: f32,
+    pub(super) visualizer_nucleus_preview_height: f32,
+    pub(super) visualizer_split_drag: Option<(render::visualizer::VisualizerSplitSlot, f32, f32)>,
     pub(super) visualizer_mode: VisualizerMode,
     pub(super) visualizer_selected_crate: Option<String>,
+    pub(super) visualizer_crate_filter_input: Entity<InputState>,
+    pub(super) visualizer_crate_filter_query: String,
+    pub(super) visualizer_crates_only_modified: bool,
+    pub(super) visualizer_features_filter_input: Entity<InputState>,
+    pub(super) visualizer_features_query: String,
+    pub(super) visualizer_features_modified_only: bool,
+    pub(super) visualizer_features_selected: Option<String>,
+    pub(super) visualizer_features_hovered: Option<String>,
+    pub(super) visualizer_features_zoom: f32,
+    pub(super) visualizer_features_pan: (f32, f32),
+    pub(super) visualizer_features_last_mouse: Option<gpui::Point<gpui::Pixels>>,
+    pub(super) visualizer_features_drag_moved: bool,
+    pub(super) visualizer_features_canvas_size: std::cell::Cell<(f32, f32)>,
+    pub(super) features_dock_scroll: ScrollHandle,
+    pub(super) features_inspector_scroll: ScrollHandle,
+    pub(super) cached_feature_graph:
+        std::cell::RefCell<Option<crate::workspace_io::CachedFeatureGraph>>,
+    pub(super) cached_feature_graph_loading: std::cell::Cell<bool>,
+    pub(super) cached_features_fingerprint: u64,
     pub(super) visualizer_selected_note: Option<String>,
     pub(super) visualizer_nucleus_filter: Option<String>,
+    pub(super) nucleus_search_input: Entity<InputState>,
+    pub(super) visualizer_nucleus_query: String,
     pub(super) nucleus_graph_zoom: f32,
     pub(super) nucleus_graph_pan: (f32, f32),
     pub(super) nucleus_graph_yaw: f32,
@@ -430,6 +465,7 @@ struct Chamber {
     pub(super) nucleus_notes_scroll: ScrollHandle,
     pub(super) nucleus_inspector_scroll: ScrollHandle,
     pub(super) nucleus_preview_scroll: ScrollHandle,
+    pub(super) crates_dock_scroll: ScrollHandle,
     pub(super) crate_inspector_scroll: ScrollHandle,
     pub(super) cached_crate_graph:
         std::cell::RefCell<Option<render::visualizer::CachedCrateGraph>>,
@@ -458,6 +494,13 @@ struct Chamber {
     git_branches: Option<Vec<crate::vcs::BranchInfo>>,
     git_remote_branches: Option<Vec<crate::vcs::BranchInfo>>,
     git_branch_scope: BranchScope,
+    pub(super) git_branch_unmerged_only: bool,
+    pub(super) git_branch_filter_input: Entity<InputState>,
+    pub(super) git_branch_filter_query: String,
+    pub(super) git_graph_filter_input: Entity<InputState>,
+    pub(super) git_graph_filter_query: String,
+    pub(super) git_diff_filter_input: Entity<InputState>,
+    pub(super) git_diff_filter_query: String,
     git_fetching_remotes: bool,
     git_worktrees: Option<Vec<crate::vcs::WorktreeInfo>>,
     git_log_graph: Option<String>,
@@ -519,6 +562,15 @@ struct Chamber {
     pub(super) cached_three_way_diff:
         std::cell::RefCell<Option<render::diff_inspector::CachedDiffInspector>>,
     pub(super) cached_three_way_diff_loading: std::cell::Cell<bool>,
+    pub(super) cached_three_way_diff_seq: std::cell::Cell<u64>,
+    pub(super) cached_three_way_diff_loading_key:
+        std::cell::RefCell<Option<(PathBuf, String, String, Vec<String>)>>,
+    pub(super) diff3way_filter_input: Entity<InputState>,
+    pub(super) diff3way_filter_query: String,
+    pub(super) diff3way_collapsed_files: std::collections::HashSet<String>,
+    pub(super) diff3way_auto_collapse_key: Option<(String, String)>,
+    pub(super) diff3way_rows: std::sync::Arc<Vec<render::diff_inspector::Diff3WayDisplayRow>>,
+    pub(super) diff3way_list: gpui::ListState,
     /// Active drag state for the borderless Chat <-> Inspector splitter `(start_x, start_width)`.
     pub(super) inspector_resize_drag: Option<(f32, f32)>,
     /// Scroll position of the Tasks pane.
@@ -952,6 +1004,8 @@ struct Chamber {
     >,
     pub(super) artifact_load_seq: u64,
     pub(super) artifact_kind_filter: Option<String>,
+    pub(super) artifact_filter_input: Entity<InputState>,
+    pub(super) artifact_filter_query: String,
     pub(super) artifact_preview_scroll: ScrollHandle,
     pub(super) artifact_list_scroll: ScrollHandle,
     pub(super) cached_research_titles: std::collections::HashMap<String, Option<String>>,
@@ -1147,6 +1201,38 @@ impl Chamber {
             InputState::new(window, cx)
                 .placeholder("Filter files…")
         });
+        let git_branch_filter_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter branches…")
+        });
+        let git_graph_filter_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter commits by hash, subject, author, ref…")
+        });
+        let git_diff_filter_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter changed files…")
+        });
+        let diff3way_filter_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter 3-way diff files…")
+        });
+        let visualizer_crate_filter_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter crates…")
+        });
+        let visualizer_features_filter_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter features by name, crate, entrypoint…")
+        });
+        let nucleus_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter notes by slug, title, path, content…")
+        });
+        let artifact_filter_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter artifacts by id, author, kind…")
+        });
 
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -1317,6 +1403,58 @@ impl Chamber {
             }),
             cx.subscribe_in(&file_tree_filter_input, window, |_, _, _: &InputEvent, _, cx| {
                 cx.notify()
+            }),
+            cx.subscribe_in(&git_branch_filter_input, window, |this, input, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
+                    this.git_branch_filter_query = input.read(cx).value().to_string();
+                    this.git_cursor_branch = None;
+                }
+                cx.notify();
+            }),
+            cx.subscribe_in(&git_graph_filter_input, window, |this, input, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
+                    this.git_graph_filter_query = input.read(cx).value().to_string();
+                    this.git_cursor_graph = None;
+                    this.rebuild_graph_rows();
+                }
+                cx.notify();
+            }),
+            cx.subscribe_in(&git_diff_filter_input, window, |this, input, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
+                    this.git_diff_filter_query = input.read(cx).value().to_string();
+                }
+                cx.notify();
+            }),
+            cx.subscribe_in(&diff3way_filter_input, window, |this, input, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
+                    this.diff3way_filter_query = input.read(cx).value().to_string();
+                    this.rebuild_diff3way_rows();
+                }
+                cx.notify();
+            }),
+            cx.subscribe_in(&visualizer_crate_filter_input, window, |this, input, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
+                    this.visualizer_crate_filter_query = input.read(cx).value().to_string();
+                }
+                cx.notify();
+            }),
+            cx.subscribe_in(&visualizer_features_filter_input, window, |this, input, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
+                    this.visualizer_features_query = input.read(cx).value().to_string();
+                }
+                cx.notify();
+            }),
+            cx.subscribe_in(&nucleus_search_input, window, |this, input, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
+                    this.visualizer_nucleus_query = input.read(cx).value().to_string();
+                }
+                cx.notify();
+            }),
+            cx.subscribe_in(&artifact_filter_input, window, |this, input, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
+                    this.artifact_filter_query = input.read(cx).value().to_string();
+                }
+                cx.notify();
             }),
             cx.subscribe_in(&chat_search_input, window, |this, input, event: &InputEvent, _, cx| {
                 if let InputEvent::Change = event {
@@ -2033,7 +2171,7 @@ impl Chamber {
 
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
-                .timer(Duration::from_millis(33))
+                .timer(Duration::from_millis(100))
                 .await;
             if this
                 .update(cx, |chamber, cx| chamber.pump_visualizer(cx))
@@ -2056,6 +2194,7 @@ impl Chamber {
         // or per frame, so the cost lands on Git-tab entry and nowhere else.
         let git_graph_list = gpui::ListState::new(0, gpui::ListAlignment::Top, px(400.))
             .measure_all();
+        let diff3way_list = gpui::ListState::new(0, gpui::ListAlignment::Top, px(400.));
 
         let stats_scroll = ScrollHandle::new();
         // The Configured Providers list is every ADOPTED quark (resolved), so a
@@ -2243,11 +2382,41 @@ impl Chamber {
             visualizer_zoom: 1.0,
             visualizer_auto_spin: true,
             visualizer_selected_quark: None,
+            visualizer_hovered_quark: None,
+            visualizer_show_catalogue: true,
             visualizer_last_mouse: None,
+            visualizer_anim_secs: 0.0,
+            visualizer_crates_dock_height: render::visualizer::CRATES_DOCK_DEFAULT_HEIGHT,
+            visualizer_crates_inspector_height: render::visualizer::CRATES_INSPECTOR_DEFAULT_HEIGHT,
+            visualizer_features_dock_height: render::visualizer::FEATURES_DOCK_DEFAULT_HEIGHT,
+            visualizer_features_inspector_height: render::visualizer::FEATURES_INSPECTOR_DEFAULT_HEIGHT,
+            visualizer_nucleus_dock_height: render::visualizer::NUCLEUS_DOCK_DEFAULT_HEIGHT,
+            visualizer_nucleus_preview_height: render::visualizer::NUCLEUS_PREVIEW_DEFAULT_HEIGHT,
+            visualizer_split_drag: None,
             visualizer_mode: VisualizerMode::Swarm3D,
             visualizer_selected_crate: None,
+            visualizer_crate_filter_input,
+            visualizer_crate_filter_query: String::new(),
+            visualizer_crates_only_modified: false,
+            visualizer_features_filter_input,
+            visualizer_features_query: String::new(),
+            visualizer_features_modified_only: false,
+            visualizer_features_selected: None,
+            visualizer_features_hovered: None,
+            visualizer_features_zoom: 1.0,
+            visualizer_features_pan: (0.0, 0.0),
+            visualizer_features_last_mouse: None,
+            visualizer_features_drag_moved: false,
+            visualizer_features_canvas_size: std::cell::Cell::new((0.0, 0.0)),
+            features_dock_scroll: ScrollHandle::new(),
+            features_inspector_scroll: ScrollHandle::new(),
+            cached_feature_graph: std::cell::RefCell::new(None),
+            cached_feature_graph_loading: std::cell::Cell::new(false),
+            cached_features_fingerprint: 0,
             visualizer_selected_note: None,
             visualizer_nucleus_filter: None,
+            nucleus_search_input,
+            visualizer_nucleus_query: String::new(),
             nucleus_graph_zoom: 1.0,
             nucleus_graph_pan: (0.0, 0.0),
             nucleus_graph_yaw: render::nucleus_graph::NUCLEUS_DEFAULT_YAW,
@@ -2259,6 +2428,7 @@ impl Chamber {
             nucleus_notes_scroll: ScrollHandle::new(),
             nucleus_inspector_scroll: ScrollHandle::new(),
             nucleus_preview_scroll: ScrollHandle::new(),
+            crates_dock_scroll: ScrollHandle::new(),
             crate_inspector_scroll: ScrollHandle::new(),
             cached_crate_graph: std::cell::RefCell::new(None),
             cached_crate_graph_loading: std::cell::Cell::new(false),
@@ -2275,6 +2445,13 @@ impl Chamber {
             git_branches: None,
             git_remote_branches: None,
             git_branch_scope: BranchScope::All,
+            git_branch_unmerged_only: false,
+            git_branch_filter_input,
+            git_branch_filter_query: String::new(),
+            git_graph_filter_input,
+            git_graph_filter_query: String::new(),
+            git_diff_filter_input,
+            git_diff_filter_query: String::new(),
             git_fetching_remotes: false,
             git_worktrees: None,
             git_log_graph: None,
@@ -2321,6 +2498,14 @@ impl Chamber {
             cached_plan_dag: std::cell::RefCell::new(None),
             cached_three_way_diff: std::cell::RefCell::new(None),
             cached_three_way_diff_loading: std::cell::Cell::new(false),
+            cached_three_way_diff_seq: std::cell::Cell::new(0),
+            cached_three_way_diff_loading_key: std::cell::RefCell::new(None),
+            diff3way_filter_input,
+            diff3way_filter_query: String::new(),
+            diff3way_collapsed_files: std::collections::HashSet::new(),
+            diff3way_auto_collapse_key: None,
+            diff3way_rows: std::sync::Arc::new(Vec::new()),
+            diff3way_list,
             inspector_resize_drag: None,
             tasks_scroll: ScrollHandle::new(),
             time_travel_scroll: ScrollHandle::new(),
@@ -2578,6 +2763,8 @@ impl Chamber {
             selected_artifact_payload: None,
             artifact_load_seq: 0,
             artifact_kind_filter: None,
+            artifact_filter_input,
+            artifact_filter_query: String::new(),
             artifact_preview_scroll: ScrollHandle::new(),
             artifact_list_scroll: ScrollHandle::new(),
             cached_dream_summary,
@@ -2862,20 +3049,20 @@ fn default_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-c", gpui_component::input::Copy, None),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-shift-c", TerminalCopy, None),
-        // Git Rail scoped shortcuts (when Git panel has focus)
-        KeyBinding::new("1", SelectGitBranches, Some(GIT_KEY_CONTEXT)),
-        KeyBinding::new("2", SelectGitWorktrees, Some(GIT_KEY_CONTEXT)),
-        KeyBinding::new("3", SelectGitGraph, Some(GIT_KEY_CONTEXT)),
-        KeyBinding::new("4", SelectGitDiff3Way, Some(GIT_KEY_CONTEXT)),
-        KeyBinding::new("5", SelectGitRemote, Some(GIT_KEY_CONTEXT)),
-        KeyBinding::new("j", NextGitItem, Some(GIT_KEY_CONTEXT)),
-        KeyBinding::new("k", PrevGitItem, Some(GIT_KEY_CONTEXT)),
-        KeyBinding::new("down", NextGitItem, Some(GIT_KEY_CONTEXT)),
-        KeyBinding::new("up", PrevGitItem, Some(GIT_KEY_CONTEXT)),
-        KeyBinding::new("enter", OpenGitItem, Some(GIT_KEY_CONTEXT)),
-        KeyBinding::new("space", OpenGitItem, Some(GIT_KEY_CONTEXT)),
-        KeyBinding::new("]", NextGitSubtab, Some(GIT_KEY_CONTEXT)),
-        KeyBinding::new("[", PrevGitSubtab, Some(GIT_KEY_CONTEXT)),
+        // Git Rail scoped shortcuts (when Git panel has focus, but NOT inside nested text inputs)
+        KeyBinding::new("1", SelectGitBranches, Some(GIT_KEY_BINDING_CONTEXT)),
+        KeyBinding::new("2", SelectGitWorktrees, Some(GIT_KEY_BINDING_CONTEXT)),
+        KeyBinding::new("3", SelectGitGraph, Some(GIT_KEY_BINDING_CONTEXT)),
+        KeyBinding::new("4", SelectGitDiff3Way, Some(GIT_KEY_BINDING_CONTEXT)),
+        KeyBinding::new("5", SelectGitRemote, Some(GIT_KEY_BINDING_CONTEXT)),
+        KeyBinding::new("j", NextGitItem, Some(GIT_KEY_BINDING_CONTEXT)),
+        KeyBinding::new("k", PrevGitItem, Some(GIT_KEY_BINDING_CONTEXT)),
+        KeyBinding::new("down", NextGitItem, Some(GIT_KEY_BINDING_CONTEXT)),
+        KeyBinding::new("up", PrevGitItem, Some(GIT_KEY_BINDING_CONTEXT)),
+        KeyBinding::new("enter", OpenGitItem, Some(GIT_KEY_BINDING_CONTEXT)),
+        KeyBinding::new("space", OpenGitItem, Some(GIT_KEY_BINDING_CONTEXT)),
+        KeyBinding::new("]", NextGitSubtab, Some(GIT_KEY_BINDING_CONTEXT)),
+        KeyBinding::new("[", PrevGitSubtab, Some(GIT_KEY_BINDING_CONTEXT)),
         // Git Rail global chords
         KeyBinding::new("alt-1", SelectGitBranches, None),
         KeyBinding::new("alt-2", SelectGitWorktrees, None),
@@ -3910,5 +4097,44 @@ mod tests {
         // Legacy `/find` or `/search` typed directly into the composer is still cleared cleanly.
         assert!(should_clear_composer_on_chat_find_dismiss("/find latency"));
         assert!(should_clear_composer_on_chat_find_dismiss("/search   "));
+    }
+
+    #[test]
+    fn git_rail_keybindings_do_not_hijack_nested_input_typing() {
+        let pred = gpui::KeyBindingContextPredicate::parse(GIT_KEY_BINDING_CONTEXT)
+            .expect("GIT_KEY_BINDING_CONTEXT must parse");
+        let mut git_ctx = gpui::KeyContext::default();
+        git_ctx.add(GIT_KEY_CONTEXT);
+        let mut input_ctx = gpui::KeyContext::default();
+        input_ctx.add("Input");
+
+        assert!(
+            pred.depth_of(std::slice::from_ref(&git_ctx)).is_some(),
+            "bare GitRail shortcuts must match when GitRail itself has focus"
+        );
+        assert!(
+            pred.depth_of(&[git_ctx.clone(), input_ctx.clone()]).is_none(),
+            "bare GitRail shortcuts (j/k/1-5/space) must NOT fire when a nested Input has focus"
+        );
+
+        let git_bindings: Vec<_> = default_key_bindings()
+            .into_iter()
+            .filter(|b| {
+                b.predicate()
+                    .is_some_and(|p| p.depth_of(std::slice::from_ref(&git_ctx)).is_some())
+            })
+            .collect();
+        assert!(
+            !git_bindings.is_empty(),
+            "expected GitRail-scoped keybindings to be registered"
+        );
+        for binding in git_bindings {
+            assert!(
+                binding
+                    .predicate()
+                    .is_some_and(|p| p.depth_of(&[git_ctx.clone(), input_ctx.clone()]).is_none()),
+                "GitRail binding {binding:?} must exclude nested Input focus"
+            );
+        }
     }
 }

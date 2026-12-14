@@ -151,6 +151,154 @@ fn is_chamber_sys_path(path: &str) -> bool {
     path.ends_with("crates/hadron-chamber/src/sys.rs") || path == "sys.rs"
 }
 
+fn is_chamber_widgets_path(path: &str) -> bool {
+    path.ends_with("crates/hadron-chamber/src/app/widgets.rs") || path == "widgets.rs"
+}
+
+fn has_window_zoom_window_call(trimmed: &str) -> bool {
+    let code = strip_line_comments_and_strings(trimmed);
+    code.contains(".zoom_window(")
+}
+
+fn extract_quoted_string_literal(expr: &str) -> Option<&str> {
+    let core = strip_string_expr_wrappers(expr);
+    if core.len() >= 2 && core.starts_with('"') && core.ends_with('"') {
+        Some(&core[1..core.len() - 1])
+    } else {
+        None
+    }
+}
+
+fn is_bare_input_conflicting_keystroke(key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    if k.is_empty() || k.contains('-') || k == "escape" || k == "tab" {
+        return false;
+    }
+    if k.starts_with('f') && k.len() >= 2 && k[1..].bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    k.len() == 1
+        || matches!(
+            k.as_str(),
+            "up" | "down" | "left" | "right" | "enter" | "space" | "backspace" | "delete"
+        )
+}
+
+fn is_raw_rail_context_const(expr: &str) -> bool {
+    let core = strip_string_expr_wrappers(expr);
+    let ident = core.rsplit("::").next().unwrap_or(core).trim();
+    if ident.is_empty()
+        || !ident
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return false;
+    }
+    if ident.contains("BINDING") {
+        return false;
+    }
+    ident == "RAIL_CONTEXT"
+        || ident.ends_with("_RAIL_CONTEXT")
+        || ident.ends_with("_KEY_CONTEXT")
+}
+
+fn strip_rust_visibility_prefix(s: &str) -> &str {
+    let s = s.trim_start();
+    let Some(after_pub) = s.strip_prefix("pub") else {
+        return s;
+    };
+    if let Some(rest) = after_pub.strip_prefix('(') {
+        if let Some(close) = find_matching_delim(after_pub, 0, b'(', b')') {
+            return after_pub[close + 1..].trim_start();
+        }
+        return rest.trim_start();
+    }
+    if after_pub.starts_with(char::is_whitespace) {
+        return after_pub.trim_start();
+    }
+    s
+}
+
+/// Detect `const *_BINDING_CONTEXT: &str = "...Rail"` declarations that omit `!Input`.
+fn has_unguarded_rail_binding_context_const(code: &str) -> bool {
+    let decl = strip_rust_visibility_prefix(code);
+    let Some(after_const) = decl.strip_prefix("const") else {
+        return false;
+    };
+    if !after_const.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let rest = after_const.trim_start();
+    let ident_len = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count();
+    if ident_len == 0 {
+        return false;
+    }
+    let ident = &rest[..ident_len];
+    if !ident.ends_with("_BINDING_CONTEXT") {
+        return false;
+    }
+    let Some((_, rhs)) = rest[ident_len..].split_once('=') else {
+        return false;
+    };
+    let rhs = rhs.trim().trim_end_matches(';').trim();
+    let Some(predicate) = extract_quoted_string_literal(rhs) else {
+        return false;
+    };
+    predicate.contains("Rail") && !predicate.contains("!Input")
+}
+
+/// Detect added production bare-key `KeyBinding::new("<key>", ..., Some("...Rail" | <RAW_RAIL_CONST>))`
+/// calls or `const *_BINDING_CONTEXT = "...Rail"` declarations that omit `!Input` (hijacking nested text inputs).
+fn has_unguarded_rail_bare_key_binding(trimmed: &str) -> bool {
+    let code = strip_line_comments_only(trimmed);
+    if has_unguarded_rail_binding_context_const(&code) {
+        return true;
+    }
+    if !code.contains("KeyBinding::new(") {
+        return false;
+    }
+    let bytes = code.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = scan_rust_literal_end(&code, i) {
+            i = end;
+            continue;
+        }
+        if code[i..].starts_with("KeyBinding::new(") {
+            let open_paren = i + "KeyBinding::new".len();
+            if let Some(close_paren) = find_matching_delim(&code, open_paren, b'(', b')') {
+                let args = split_top_level_comma_items(&code[open_paren + 1..close_paren]);
+                if args.len() == 3 {
+                    if let Some(keystroke) = extract_quoted_string_literal(args[0]) {
+                        if is_bare_input_conflicting_keystroke(keystroke) {
+                            let ctx_arg = args[2].trim();
+                            if let Some(inner) =
+                                ctx_arg.strip_prefix("Some(").and_then(|s| s.strip_suffix(')'))
+                            {
+                                let inner = inner.trim();
+                                if let Some(predicate) = extract_quoted_string_literal(inner) {
+                                    if predicate.contains("Rail") && !predicate.contains("!Input") {
+                                        return true;
+                                    }
+                                } else if is_raw_rail_context_const(inner) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                i = close_paren + 1;
+                continue;
+            }
+        }
+        i += code[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
 fn is_danger_token_exempt_path(path: &str) -> bool {
     path.ends_with("crates/hadron-chamber/src/app/widgets.rs")
         || path.ends_with("crates/hadron-chamber/src/theme.rs")
@@ -428,6 +576,62 @@ fn update_absolute_chain_on_line(trimmed: &str, in_absolute_chain: &mut bool) ->
             *in_absolute_chain = false;
         } else if matches!(bytes[i], b';' | b'{' | b'}') || (i == 0 && bytes[i] == b')') {
             *in_absolute_chain = false;
+        }
+        i += rest.chars().next().map_or(1, char::len_utf8);
+    }
+    triggered
+}
+
+/// Tracks `resizable_panel()` builder chains across lines and detects invalid `.input_size(...)`
+/// calls (which invoke `StyleSized::input_size`, injecting padding/`h_6` while leaving
+/// `ResizablePanel::initial_size == None`), plus standalone `.input_size(...Size::Size(...))`
+/// pixel-sizing misuse in `crates/hadron-chamber/src/`.
+fn update_resizable_panel_chain_on_line(
+    trimmed: &str,
+    in_resizable_panel_chain: &mut bool,
+) -> bool {
+    let code = strip_line_comments_and_strings(trimmed);
+    let bytes = code.as_bytes();
+    let mut triggered = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &code[i..];
+        let preceded_by_ident = i > 0
+            && code[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !preceded_by_ident && rest.starts_with("resizable_panel(") {
+            *in_resizable_panel_chain = true;
+            i += "resizable_panel(".len();
+            continue;
+        }
+        if rest.starts_with(".input_size(") {
+            if *in_resizable_panel_chain {
+                triggered = true;
+            }
+            let open_paren = i + ".input_size".len();
+            let arg_slice = match find_matching_delim(&code, open_paren, b'(', b')') {
+                Some(close_paren) => &code[open_paren + 1..close_paren],
+                None => &code[open_paren + 1..],
+            };
+            if arg_slice.contains("Size::Size(") {
+                triggered = true;
+            }
+            i += ".input_size(".len();
+            continue;
+        }
+        if rest.starts_with(".child(")
+            || rest.starts_with(".children(")
+            || rest.starts_with("div(")
+            || rest.starts_with("h_flex(")
+            || rest.starts_with("v_flex(")
+            || rest.starts_with("let ")
+            || rest.starts_with("return ")
+        {
+            *in_resizable_panel_chain = false;
+        } else if matches!(bytes[i], b';' | b'{' | b'}') || (i == 0 && bytes[i] == b')') {
+            *in_resizable_panel_chain = false;
         }
         i += rest.chars().next().map_or(1, char::len_utf8);
     }
@@ -1087,6 +1291,7 @@ impl InvariantLinter {
         let mut event_handler = ClosureBraceScope::default();
         let mut seen_tmp_path_in_fn = false;
         let mut in_absolute_chain = false;
+        let mut in_resizable_panel_chain = false;
 
         for line in diff.lines() {
             if let Some(raw_path) = line.strip_prefix("+++ b/").or_else(|| line.strip_prefix("+++ ")) {
@@ -1099,6 +1304,7 @@ impl InvariantLinter {
                 event_handler.reset();
                 seen_tmp_path_in_fn = false;
                 in_absolute_chain = false;
+                in_resizable_panel_chain = false;
                 if current_file != "/dev/null" && is_hadron_workspace_path(&current_file) {
                     violations.push(InvariantViolation {
                         rule_name: "Untracked .hadron/ Guard".to_string(),
@@ -1126,6 +1332,7 @@ impl InvariantLinter {
                 event_handler.reset();
                 seen_tmp_path_in_fn = false;
                 in_absolute_chain = false;
+                in_resizable_panel_chain = false;
                 continue;
             }
 
@@ -1156,12 +1363,14 @@ impl InvariantLinter {
                     event_handler.reset();
                     seen_tmp_path_in_fn = false;
                     in_absolute_chain = false;
+                    in_resizable_panel_chain = false;
                 } else if is_fn_boundary(trimmed) {
                     in_ui_render_fn = false;
                     bg_exec.reset();
                     event_handler.reset();
                     seen_tmp_path_in_fn = false;
                     in_absolute_chain = false;
+                    in_resizable_panel_chain = false;
                 }
                 if is_background_offload_marker(trimmed) {
                     opened_bg_exec_on_line = true;
@@ -1190,6 +1399,10 @@ impl InvariantLinter {
                 && is_chamber_render_path(&current_file)
                 && !is_comment_or_string_line(trimmed)
                 && update_absolute_chain_on_line(trimmed, &mut in_absolute_chain);
+            let resizable_panel_input_size = is_prod_rs
+                && is_chamber_source_path(&current_file)
+                && !is_comment_or_string_line(trimmed)
+                && update_resizable_panel_chain_on_line(trimmed, &mut in_resizable_panel_chain);
 
             if is_added {
 
@@ -1491,6 +1704,73 @@ impl InvariantLinter {
                             line_number: current_line,
                             snippet: format!(
                                 "{trimmed} // use hadron_lattice::sys::process::run_bounded (or hadron_forge::exec::run_bounded)"
+                            ),
+                        },
+                    );
+                }
+
+                // 13. Windows Custom Titlebar Zoom Guard (`always.md`): on Windows `window.zoom_window()`
+                // unconditionally maximizes and never restores; titlebar maximize/restore must go
+                // through SSOT `widgets::control_button` (`WindowControlArea::Max`).
+                if is_prod_rs
+                    && is_chamber_source_path(&current_file)
+                    && !is_chamber_widgets_path(&current_file)
+                    && !is_comment_or_string_line(trimmed)
+                    && has_window_zoom_window_call(trimmed)
+                {
+                    push_unless_waived(
+                        &mut violations,
+                        trimmed,
+                        None,
+                        InvariantViolation {
+                            rule_name: "Windows Custom Titlebar Zoom Guard".to_string(),
+                            file_path: current_file.clone(),
+                            line_number: current_line,
+                            snippet: format!(
+                                "{trimmed} // route maximize/restore through widgets::control_button (WindowControlArea::Max)"
+                            ),
+                        },
+                    );
+                }
+
+                // 14. GPUI Bare-Key Panel Binding Guard: bare-key shortcuts scoped to a `...Rail`
+                // context (string literal or raw `*_KEY_CONTEXT` / `*_RAIL_CONTEXT` constant) and
+                // `const *_BINDING_CONTEXT` Rail predicates must exclude `!Input` (e.g.
+                // `"GitRail && !Input"`) so nested inputs work.
+                if is_prod_rs
+                    && is_chamber_source_path(&current_file)
+                    && !is_comment_or_string_line(trimmed)
+                    && has_unguarded_rail_bare_key_binding(trimmed)
+                {
+                    push_unless_waived(
+                        &mut violations,
+                        trimmed,
+                        None,
+                        InvariantViolation {
+                            rule_name: "GPUI Bare-Key Panel Binding Guard".to_string(),
+                            file_path: current_file.clone(),
+                            line_number: current_line,
+                            snippet: format!(
+                                "{trimmed} // use a `*_BINDING_CONTEXT` with `&& !Input` for bare-key Rail KeyBindings"
+                            ),
+                        },
+                    );
+                }
+
+                // 15. GPUI ResizablePanel API Guard: `StyleSized::input_size` injects padding/`h_6`
+                // and leaves `ResizablePanel::initial_size == None` (forcing a 50/50 split). Use
+                // `ResizablePanel::size(...)` / `.size_range(...)` or a persistent flex split instead.
+                if resizable_panel_input_size {
+                    push_unless_waived(
+                        &mut violations,
+                        trimmed,
+                        None,
+                        InvariantViolation {
+                            rule_name: "GPUI ResizablePanel API Guard".to_string(),
+                            file_path: current_file.clone(),
+                            line_number: current_line,
+                            snippet: format!(
+                                "{trimmed} // use ResizablePanel::size(...) or a persistent flex split, not StyleSized::input_size(...)"
                             ),
                         },
                     );
@@ -3096,5 +3376,228 @@ diff --git a/crates/hadron-chamber/src/app/reload.rs b/crates/hadron-chamber/src
         assert_eq!(ui_violations[0].file_path, "crates/hadron-chamber/src/app/render/selector.rs");
         assert_eq!(ui_violations[1].file_path, "crates/hadron-chamber/src/app/reload.rs");
         assert!(ui_violations[1].snippet.contains("let bad ="));
+    }
+
+    #[test]
+    fn test_windows_titlebar_zoom_guard_blocks_outside_widgets_and_respects_waiver() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-chamber/src/app/render/titlebar.rs b/crates/hadron-chamber/src/app/render/titlebar.rs
++++ b/crates/hadron-chamber/src/app/render/titlebar.rs
+@@ -10,1 +10,5 @@ fn titlebar()
++    // window.zoom_window() mentioned in comment is fine
++    let _note = \"window.zoom_window()\";
++    window.zoom_window();
++    window.zoom_window(); // hadron-allow(windows-custom-titlebar-zoom-guard): non-windows fallback
+diff --git a/crates/hadron-chamber/src/app/widgets.rs b/crates/hadron-chamber/src/app/widgets.rs
++++ b/crates/hadron-chamber/src/app/widgets.rs
+@@ -320,1 +320,2 @@ fn control_button()
++    window.zoom_window();
+";
+        let violations: Vec<InvariantViolation> = linter
+            .lint_diff(diff)
+            .into_iter()
+            .filter(|v| v.rule_name == "Windows Custom Titlebar Zoom Guard")
+            .collect();
+        assert_eq!(
+            violations.len(),
+            1,
+            "expected only the unwaived titlebar.rs zoom_window() call to be blocked, got: {violations:?}"
+        );
+        assert_eq!(
+            violations[0].file_path,
+            "crates/hadron-chamber/src/app/render/titlebar.rs"
+        );
+        assert_eq!(violations[0].line_number, 12);
+    }
+
+    #[test]
+    fn test_gpui_bare_key_panel_binding_guard_blocks_unguarded_rail_bindings() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-chamber/src/app/mod.rs b/crates/hadron-chamber/src/app/mod.rs
++++ b/crates/hadron-chamber/src/app/mod.rs
+@@ -2890,1 +2890,11 @@ fn register_keys()
++    KeyBinding::new(\"j\", NextGitItem, Some(\"GitRail && !Input\")),
++    KeyBinding::new(\"alt-j\", NextGitItem, Some(\"GitRail\")),
++    KeyBinding::new(\"escape\", Dismiss, Some(\"GitRail\")),
++    KeyBinding::new(\"f6\", CycleMode, Some(\"GitRail\")),
++    // KeyBinding::new(\"k\", PrevGitItem, Some(\"GitRail\")),
++    KeyBinding::new(\"k\", PrevGitItem, Some(\"GitRail\")),
++    KeyBinding::new(\"space\", OpenGitItem, Some(\"MissionRail\")),
++    KeyBinding::new(\"1\", SelectGitBranches, Some(\"GitRail\")), // hadron-allow(gpui-bare-key-panel-binding-guard): intentional
+";
+        let violations: Vec<InvariantViolation> = linter
+            .lint_diff(diff)
+            .into_iter()
+            .filter(|v| v.rule_name == "GPUI Bare-Key Panel Binding Guard")
+            .collect();
+        assert_eq!(
+            violations.len(),
+            2,
+            "expected only bare unguarded Rail bindings ('k' and 'space') blocked, got: {violations:?}"
+        );
+        assert!(violations[0].snippet.contains("PrevGitItem"));
+        assert!(violations[1].snippet.contains("OpenGitItem"));
+    }
+
+    #[test]
+    fn test_gpui_bare_key_panel_binding_guard_catches_raw_rail_const_and_binding_const_declarations() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-chamber/src/app/mod.rs b/crates/hadron-chamber/src/app/mod.rs
++++ b/crates/hadron-chamber/src/app/mod.rs
+@@ -285,1 +285,22 @@ const KEY_CONTEXT: &str = \"Chamber\";
++pub(super) const GIT_KEY_CONTEXT: &str = \"GitRail\";
++const GIT_KEY_BINDING_CONTEXT: &str = \"GitRail && !Input\";
++const CHAMBER_KEY_BINDING_CONTEXT: &str = \"Chamber\";
++const BAD_GIT_KEY_BINDING_CONTEXT: &str = \"GitRail\";
++pub(super) const BAD_MISSION_RAIL_BINDING_CONTEXT: &str = \"MissionRail\";
++pub const WAIVED_KEY_BINDING_CONTEXT: &str = \"GitRail\"; // hadron-allow(gpui-bare-key-panel-binding-guard): intentional
++// const COMMENTED_KEY_BINDING_CONTEXT: &str = \"GitRail\";
++let _doc_const = \"const FAKE_KEY_BINDING_CONTEXT: &str = \\\"GitRail\\\";\";
++let _doc_binding = r#\"KeyBinding::new(\"j\", NextGitItem, Some(GIT_KEY_CONTEXT))\"#;
++KeyBinding::new(\"j\", NextGitItem, Some(GIT_KEY_BINDING_CONTEXT)),
++KeyBinding::new(\"alt-j\", NextGitItem, Some(GIT_KEY_CONTEXT)),
++KeyBinding::new(\"f6\", CycleMode, Some(KEY_CONTEXT)),
++KeyBinding::new(\"j\", NextChamberItem, Some(KEY_CONTEXT)),
++// KeyBinding::new(\"j\", NextGitItem, Some(GIT_KEY_CONTEXT)),
++KeyBinding::new(\"j\", NextGitItem, Some(GIT_KEY_CONTEXT)),
++KeyBinding::new(\"space\", OpenGitItem, Some(crate::app::GIT_KEY_CONTEXT)),
++KeyBinding::new(\"k\", PrevMissionItem, Some(MISSION_RAIL_CONTEXT)),
++KeyBinding::new(\"1\", SelectRoster, Some(ROSTER_KEY_CONTEXT)),
++KeyBinding::new(\"2\", SelectWaived, Some(GIT_KEY_CONTEXT)), // hadron-allow(gpui-bare-key-panel-binding-guard): intentional
+";
+        let violations: Vec<InvariantViolation> = linter
+            .lint_diff(diff)
+            .into_iter()
+            .filter(|v| v.rule_name == "GPUI Bare-Key Panel Binding Guard")
+            .collect();
+        let snippets: Vec<&str> = violations.iter().map(|v| v.snippet.as_str()).collect();
+        assert_eq!(
+            violations.len(),
+            6,
+            "expected 2 bad *_BINDING_CONTEXT consts + 4 raw Rail const bindings blocked, got: {snippets:?}"
+        );
+        assert!(violations[0].snippet.contains("BAD_GIT_KEY_BINDING_CONTEXT"));
+        assert!(violations[1].snippet.contains("BAD_MISSION_RAIL_BINDING_CONTEXT"));
+        assert!(violations[2].snippet.contains("NextGitItem"));
+        assert!(violations[3].snippet.contains("OpenGitItem"));
+        assert!(violations[4].snippet.contains("PrevMissionItem"));
+        assert!(violations[5].snippet.contains("SelectRoster"));
+    }
+
+    #[test]
+    fn test_gpui_bare_key_panel_binding_guard_has_zero_false_positives_on_chamber_sources() {
+        fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    collect_rs_files(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(path);
+                }
+            }
+        }
+
+        let chamber_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../hadron-chamber/src");
+        let mut files = Vec::new();
+        collect_rs_files(&chamber_src, &mut files);
+        assert!(
+            !files.is_empty(),
+            "expected hadron-chamber source files under {}",
+            chamber_src.display()
+        );
+
+        let linter = InvariantLinter::new();
+        let mut all_violations = Vec::new();
+        for path in files {
+            let rel = path
+                .strip_prefix(&chamber_src)
+                .expect("relative chamber path")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let diff_path = format!("crates/hadron-chamber/src/{rel}");
+            let content = std::fs::read_to_string(&path).expect("read chamber rs file");
+            let mut diff = format!(
+                "diff --git a/{diff_path} b/{diff_path}\n\
+                 +++ b/{diff_path}\n\
+                 @@ -1,0 +1,1 @@\n"
+            );
+            for line in content.lines() {
+                diff.push('+');
+                diff.push_str(line);
+                diff.push('\n');
+            }
+            all_violations.extend(
+                linter
+                    .lint_diff(&diff)
+                    .into_iter()
+                    .filter(|v| v.rule_name == "GPUI Bare-Key Panel Binding Guard"),
+            );
+        }
+        assert!(
+            all_violations.is_empty(),
+            "current hadron-chamber sources must produce zero GPUI Bare-Key Panel Binding Guard false positives, got: {all_violations:?}"
+        );
+    }
+
+    #[test]
+    fn test_gpui_resizable_panel_api_guard_blocks_input_size_and_allows_valid_apis_and_waivers() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-chamber/src/app/render/visualizer.rs b/crates/hadron-chamber/src/app/render/visualizer.rs
++++ b/crates/hadron-chamber/src/app/render/visualizer.rs
+@@ -730,1 +730,30 @@ fn layout_body()
++    // resizable_panel().input_size(gpui_component::Size::Size(px(96.0)))
++    let _doc = \"resizable_panel().input_size(Size::Size(px(96.0)))\";
++    let _raw = r#\"resizable_panel().input_size(gpui_component::Size::Size(px(96.0)))\"#;
++    let ok_panel = resizable_panel()
++        .size(px(96.0))
++        .size_range(px(48.0)..px(260.0))
++        .child(Input::new(&s).input_size(Size::Small));
++    let ok_input = Input::new(&s).input_size(Size::XSmall);
++    let bad_inline = resizable_panel().input_size(Size::Small);
++    let bad_multiline = resizable_panel()
++        .size_range(px(48.0)..px(260.0))
++        .input_size(Size::Medium);
+     let context_panel = resizable_panel()
++        .input_size(Size::Large);
++    let bad_standalone_size_enum = panel
++        .input_size(gpui_component::Size::Size(px(120.0)));
++    let bad_short_size_enum = panel
++        .input_size(Size::Size(px(80.0)));
++    let waived = resizable_panel().input_size(gpui_component::Size::Size(px(96.0))); // hadron-allow(gpui-resizable-panel-api-guard): deliberate
++    #[cfg(test)]
++    mod tests {
++        fn check() {
++            let _in_test = resizable_panel().input_size(gpui_component::Size::Size(px(96.0)));
++        }
++    }
+diff --git a/crates/hadron-gluon/src/lib.rs b/crates/hadron-gluon/src/lib.rs
++++ b/crates/hadron-gluon/src/lib.rs
+@@ -1,1 +1,2 @@ fn other_crate()
++    let _other = resizable_panel().input_size(gpui_component::Size::Size(px(96.0)));
+";
+        let violations: Vec<InvariantViolation> = linter
+            .lint_diff(diff)
+            .into_iter()
+            .filter(|v| v.rule_name == "GPUI ResizablePanel API Guard")
+            .collect();
+        let snippets: Vec<&str> = violations.iter().map(|v| v.snippet.as_str()).collect();
+        assert_eq!(
+            violations.len(),
+            5,
+            "expected exactly 5 unwaived Chamber production violations (inline, multiline, context-chained, qualified Size::Size, short Size::Size), got: {snippets:?}"
+        );
+        assert!(violations[0].snippet.contains("bad_inline"));
+        assert!(violations[1].snippet.contains("Size::Medium"));
+        assert!(violations[2].snippet.contains("Size::Large"));
+        assert!(violations[3].snippet.contains("gpui_component::Size::Size(px(120.0))"));
+        assert!(violations[4].snippet.contains("Size::Size(px(80.0))"));
     }
 }

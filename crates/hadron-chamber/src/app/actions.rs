@@ -1059,6 +1059,36 @@ pub(super) fn format_eval_command_summary_with_scope(
         ),
     ];
 
+    if !report.per_quark.is_empty() {
+        let mut sorted: Vec<(&str, &hadron_gluon::eval::QuarkEvalSummary)> = report
+            .per_quark
+            .iter()
+            .map(|(k, v)| (k.as_str(), v))
+            .collect();
+        sorted.sort_by(|a, b| b.1.turns.cmp(&a.1.turns).then_with(|| a.0.cmp(b.0)));
+        let items: Vec<String> = sorted
+            .into_iter()
+            .take(6)
+            .map(|(id, q)| {
+                let gate_total = q.gate_passed + q.gate_blocked;
+                let cache = q
+                    .cache_hit_ratio
+                    .map(|r| format!("{:.1}% cache", r * 100.0))
+                    .unwrap_or_else(|| "cache n/a".to_string());
+                let p50 = q
+                    .turn_latency
+                    .p50_secs
+                    .map(|s| format!("p50 {s:.1}s"))
+                    .unwrap_or_else(|| "p50 n/a".to_string());
+                format!(
+                    "`{id}` ({}t · {} err · {}/{} gate · {cache} · {p50})",
+                    q.turns, q.turn_errors, q.gate_passed, gate_total
+                )
+            })
+            .collect();
+        lines.push(format!("- **Per-Quark**: {}", items.join("; ")));
+    }
+
     if !report.skill_histogram.is_empty() {
         let mut sorted: Vec<(&str, usize)> = report
             .skill_histogram
@@ -4337,7 +4367,7 @@ impl Chamber {
             }
             ContextMenuAction::OpenInFolder(path) => {
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
-                let full_path = repo_root.join(path);
+                let full_path = resolve_open_in_folder_target(&repo_root, &path);
                 cx.background_executor()
                     .spawn(async move {
                         let target = if full_path.is_file() {
@@ -6736,6 +6766,7 @@ mod tests {
             },
             turn_latency: Default::default(),
             gate_latency: Default::default(),
+            per_quark: Default::default(),
         };
 
         let without_dream = format_eval_command_summary_with_scope(&report, None, None);
@@ -6783,10 +6814,28 @@ mod tests {
             p90_secs: Some(4.0),
             max_secs: Some(6.25),
         };
+        timed_report.per_quark.insert(
+            "acp-agy".to_string(),
+            hadron_gluon::eval::QuarkEvalSummary {
+                turns: 5,
+                turn_errors: 1,
+                gate_passed: 3,
+                gate_blocked: 1,
+                spend: hadron_gluon::eval::SpendTotals::default(),
+                cache_hit_ratio: Some(0.92),
+                turn_latency: hadron_gluon::eval::LatencySummary {
+                    samples: 5,
+                    p50_secs: Some(12.5),
+                    p90_secs: Some(25.0),
+                    max_secs: Some(30.0),
+                },
+            },
+        );
         let timed_summary = format_eval_command_summary_with_scope(&timed_report, None, None);
         assert!(!timed_summary.trim_start().starts_with('@'));
         assert!(timed_summary.contains("3/4 passed (75.0%) · 2 audit block(s) · cache hit ratio 75.0%"));
         assert!(timed_summary.contains("- **Latency**: turn 3.4s/8.2s/12.1s (4) · gate 1.5s/4.0s/6.2s (3)"));
+        assert!(timed_summary.contains("- **Per-Quark**: `acp-agy` (5t · 1 err · 3/4 gate · 92.0% cache · p50 12.5s)"));
     }
 
     #[test]
@@ -8625,6 +8674,17 @@ pub(super) fn should_clear_composer_on_chat_find_dismiss(composer_text: &str) ->
     crate::text::find_query(composer_text).is_some()
 }
 
+/// Resolve a relative, absolute, or WSL-Linux path for `ContextMenuAction::OpenInFolder`.
+pub(super) fn resolve_open_in_folder_target(repo_root: &std::path::Path, path: &str) -> PathBuf {
+    let trimmed = path.trim();
+    if trimmed.starts_with('/') {
+        if let Some((distro, _)) = hadron_lattice::wsl::parse_wsl_unc_path(repo_root) {
+            return hadron_lattice::wsl::format_wsl_unc_path(&distro, std::path::Path::new(trimmed));
+        }
+    }
+    repo_root.join(trimmed)
+}
+
 /// Pure polarity toggle target: dark -> `Daylight`, light -> remembered dark preset
 /// (falling back to `Obsidian` if `last_dark_preset` was somehow non-dark).
 pub(super) fn next_theme_polarity_preset(
@@ -8659,5 +8719,26 @@ mod theme_polarity_tests {
             next_theme_polarity_preset(false, ThemePreset::Daylight),
             ThemePreset::Obsidian
         );
+    }
+
+    #[test]
+    fn resolve_open_in_folder_target_handles_relative_and_wsl_paths() {
+        let linux_repo = std::path::Path::new("/home/user/repo");
+        assert_eq!(
+            resolve_open_in_folder_target(linux_repo, "src/lib.rs"),
+            PathBuf::from("/home/user/repo/src/lib.rs")
+        );
+        assert_eq!(
+            resolve_open_in_folder_target(linux_repo, "/home/user/repo/.hadron/trees/a"),
+            PathBuf::from("/home/user/repo/.hadron/trees/a")
+        );
+
+        let wsl_repo = std::path::Path::new(r"\\wsl.localhost\Ubuntu\home\user\repo");
+        let resolved_wsl = resolve_open_in_folder_target(wsl_repo, "/home/user/repo/.hadron/trees/a");
+        let expected = hadron_lattice::wsl::format_wsl_unc_path(
+            "Ubuntu",
+            std::path::Path::new("/home/user/repo/.hadron/trees/a"),
+        );
+        assert_eq!(resolved_wsl, expected);
     }
 }

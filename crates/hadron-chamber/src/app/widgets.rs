@@ -2519,4 +2519,416 @@ mod draft_tests {
             "nucleus_graph.rs must paint Nucleus Graph via polarity-aware NucleusCanvasPalette"
         );
     }
+
+    #[test]
+    fn git_and_diff_inspector_ssot_widgets_and_no_raw_glyphs() {
+        let prod_code_only = |src: &'static str| -> String {
+            src.split("\n#[cfg(test)]\nmod tests")
+                .next()
+                .unwrap_or(src)
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let git = prod_code_only(include_str!("render/git.rs"));
+        let diff_inspector = prod_code_only(include_str!("render/diff_inspector.rs"));
+
+        for (name, src) in [("git", &git), ("diff_inspector", &diff_inspector)] {
+            assert!(
+                src.contains("widgets::chip_button("),
+                "{name} must route action/close/refresh chips through SSOT widgets::chip_button"
+            );
+            assert!(
+                src.contains("widgets::empty_state("),
+                "{name} must route empty states through SSOT widgets::empty_state"
+            );
+            assert!(
+                src.contains("IconName::Close") && src.contains("IconName::Check"),
+                "{name} must use vector IconName::Close and IconName::Check"
+            );
+            assert!(
+                !src.contains('\u{2713}')
+                    && !src.contains('\u{2715}')
+                    && !src.contains('\u{00D7}')
+                    && !src.contains('\u{26A0}')
+                    && !src.contains('\u{21BB}'),
+                "{name} must not use raw ✓/✕/×/⚠/↻ glyphs in production UI"
+            );
+        }
+
+        assert!(
+            git.contains("widgets::filter_pill("),
+            "git.rs must route branch/snapshot toggles through SSOT widgets::filter_pill"
+        );
+        assert!(
+            git.contains("IconName::Copy") && git.contains("IconName::Redo"),
+            "git.rs must use vector IconName::Copy and IconName::Redo"
+        );
+    }
+
+    #[test]
+    fn sprint3_render_files_ssot_widgets_and_no_raw_glyphs() {
+        let prod_code_only = |src: &'static str| -> String {
+            src.split("\n#[cfg(test)]\nmod tests")
+                .next()
+                .unwrap_or(src)
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let stats = prod_code_only(include_str!("render/stats.rs"));
+        let gate_explorer = prod_code_only(include_str!("render/gate_explorer.rs"));
+        let artifacts = prod_code_only(include_str!("render/artifacts.rs"));
+        let dag_visualizer = prod_code_only(include_str!("render/dag_visualizer.rs"));
+        let pty_grid = prod_code_only(include_str!("render/pty_grid.rs"));
+        let terminal = prod_code_only(include_str!("render/terminal.rs"));
+
+        for (name, src) in [
+            ("stats", &stats),
+            ("gate_explorer", &gate_explorer),
+            ("artifacts", &artifacts),
+            ("dag_visualizer", &dag_visualizer),
+            ("pty_grid", &pty_grid),
+            ("terminal", &terminal),
+        ] {
+            assert!(
+                src.contains("widgets::chip_button("),
+                "{name} must route compact action/close buttons through SSOT widgets::chip_button"
+            );
+            assert!(
+                !src.contains('\u{2713}')
+                    && !src.contains('\u{2715}')
+                    && !src.contains('\u{00D7}')
+                    && !src.contains('\u{26A0}')
+                    && !src.contains('\u{21BB}'),
+                "{name} must not use raw ✓/✕/×/⚠/↻ glyphs in production UI"
+            );
+        }
+
+        assert!(
+            stats.contains("IconName::Check"),
+            "stats.rs must use vector IconName::Check for milestone and healthy status icons"
+        );
+        assert!(
+            gate_explorer.contains("IconName::Copy") && gate_explorer.contains("IconName::Close"),
+            "gate_explorer.rs must use vector IconName::Copy and IconName::Close for Copy Log / Clear"
+        );
+        assert!(
+            artifacts.contains("IconName::Copy") && artifacts.contains("IconName::Close"),
+            "artifacts.rs must use vector IconName::Copy and IconName::Close for preview actions"
+        );
+        assert!(
+            dag_visualizer.contains("IconName::Check"),
+            "dag_visualizer.rs must use vector IconName::Check for completed/landed DAG steps"
+        );
+        assert!(
+            pty_grid.contains("IconName::Close"),
+            "pty_grid.rs must use vector IconName::Close for PTY tile close buttons"
+        );
+        assert!(
+            terminal.contains("IconName::Close") && terminal.contains(".checked(is_sel)"),
+            "terminal.rs must use vector IconName::Close for tab close and native PopupMenuItem::checked for plan items"
+        );
+    }
+
+    #[test]
+    fn sprint4_render_files_ssot_widgets_and_no_raw_glyphs() {
+        let prod_code_only = |src: &'static str| -> String {
+            src.split("\n#[cfg(test)]\nmod tests")
+                .next()
+                .unwrap_or(src)
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let nucleus_graph = prod_code_only(include_str!("render/nucleus_graph.rs"));
+        let diff_inspector = prod_code_only(include_str!("render/diff_inspector.rs"));
+        let dag_visualizer = prod_code_only(include_str!("render/dag_visualizer.rs"));
+
+        for (name, src) in [
+            ("nucleus_graph", &nucleus_graph),
+            ("diff_inspector", &diff_inspector),
+            ("dag_visualizer", &dag_visualizer),
+        ] {
+            assert!(
+                src.contains("widgets::chip_button("),
+                "{name} must route compact action buttons through SSOT widgets::chip_button"
+            );
+            assert!(
+                !src.contains('\u{2713}')
+                    && !src.contains('\u{2715}')
+                    && !src.contains('\u{00D7}')
+                    && !src.contains('\u{26A0}')
+                    && !src.contains('\u{21BB}')
+                    && !src.contains('\u{25B6}')
+                    && !src.contains('\u{23F8}'),
+                "{name} must not use raw ✓/✕/×/⚠/↻/▶/⏸ glyphs in production UI"
+            );
+        }
+
+        assert!(
+            nucleus_graph.contains("IconName::Minus")
+                && nucleus_graph.contains("IconName::Plus")
+                && nucleus_graph.contains("IconName::Copy")
+                && nucleus_graph.contains("IconName::File"),
+            "nucleus_graph.rs must use vector IconName::Minus/Plus for zoom and Copy/File for note inspector actions"
+        );
+        assert!(
+            !nucleus_graph.contains(".child(\"−\")") && !nucleus_graph.contains(".child(\"+\")"),
+            "nucleus_graph.rs must not use raw string zoom labels instead of IconName::Minus/Plus"
+        );
+        assert!(
+            diff_inspector.contains("widgets::chip_button(\"diff-steer-dispatch-btn\")"),
+            "diff_inspector.rs must route diff-steer-dispatch-btn through SSOT widgets::chip_button"
+        );
+        assert!(
+            dag_visualizer.contains("IconName::Play") && dag_visualizer.contains("IconName::Pause"),
+            "dag_visualizer.rs must use vector IconName::Play and IconName::Pause for ready/blocked/dispatch states"
+        );
+    }
+
+    #[test]
+    fn sprint5_render_files_ssot_widgets_and_no_raw_glyphs() {
+        let prod_code_only = |src: &'static str| -> String {
+            src.split("\n#[cfg(test)]\nmod tests")
+                .next()
+                .unwrap_or(src)
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let scrubber = prod_code_only(include_str!("render/scrubber.rs"));
+        let overlays = prod_code_only(include_str!("render/overlays.rs"));
+        let providers = prod_code_only(include_str!("settings/providers.rs"));
+        let git = prod_code_only(include_str!("render/git.rs"));
+
+        for (name, src) in [
+            ("scrubber", &scrubber),
+            ("overlays", &overlays),
+            ("providers", &providers),
+            ("git", &git),
+        ] {
+            assert!(
+                src.contains("widgets::chip_button("),
+                "{name} must route compact action/close/navigation buttons through SSOT widgets::chip_button"
+            );
+        }
+
+        assert!(
+            !scrubber.contains('\u{25B6}')
+                && !scrubber.contains('\u{25C0}')
+                && !scrubber.contains('\u{23EE}')
+                && !scrubber.contains('\u{2713}')
+                && !scrubber.contains('\u{2715}')
+                && !scrubber.contains('\u{00D7}')
+                && !scrubber.contains('\u{26A0}')
+                && !scrubber.contains('\u{21BB}'),
+            "scrubber.rs must not use raw ▶/◀/⏮/✓/✕/×/⚠/↻ glyphs in production UI"
+        );
+        for id in ["tt-jump-live", "tt-nav-start", "tt-nav-prev", "tt-nav-next"] {
+            assert!(
+                scrubber.contains(&format!("widgets::chip_button(\"{id}\")")),
+                "scrubber.rs must route {id} through SSOT widgets::chip_button"
+            );
+        }
+        assert!(
+            scrubber.contains("IconName::Play")
+                && scrubber.contains("IconName::ArrowLeft")
+                && scrubber.contains("IconName::ChevronLeft")
+                && scrubber.contains("IconName::ChevronRight"),
+            "scrubber.rs must use vector IconName::Play/ArrowLeft/ChevronLeft/ChevronRight for Time Travel controls"
+        );
+
+        assert!(
+            !overlays.contains('\u{2713}')
+                && !overlays.contains('\u{2715}')
+                && !overlays.contains('\u{00D7}')
+                && !overlays.contains('\u{26A0}')
+                && !overlays.contains('\u{21BB}'),
+            "overlays.rs must not use raw ✓/✕/×/⚠/↻ glyphs in production UI"
+        );
+        for id in [
+            "about-close",
+            "changelog-close-icon",
+            "changelog-close",
+            "shortcuts-close-icon",
+            "shortcuts-close",
+            "processes-close",
+            "processes-close-footer",
+        ] {
+            assert!(
+                overlays.contains(&format!("widgets::chip_button(\"{id}\")")),
+                "overlays.rs must route modal close button {id} through SSOT widgets::chip_button"
+            );
+        }
+        assert!(
+            overlays.contains("IconName::Close"),
+            "overlays.rs must use vector IconName::Close for modal close icons"
+        );
+
+        assert!(
+            providers.contains("IconName::ArrowLeft")
+                && !providers.contains("\u{2190} Back"),
+            "settings/providers.rs must use vector IconName::ArrowLeft + \"Back\" instead of raw \"← Back\""
+        );
+        assert!(
+            git.contains("widgets::chip_button(\"init-git-btn\")"),
+            "git.rs must route init-git-btn through SSOT widgets::chip_button"
+        );
+    }
+
+    #[test]
+    fn no_resizable_panel_input_size_chains_across_chamber_src() {
+        fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let entries = std::fs::read_dir(dir).expect("read Chamber src directory");
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    collect_rs_files(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(path);
+                }
+            }
+        }
+
+        /// Strips `//` line comments and double-quoted Rust string literals so prose
+        /// (such as release notes in `releases.rs` or tooltip text) cannot trigger
+        /// false positives while real code chains remain intact.
+        fn strip_comments_and_strings(src: &str) -> String {
+            let mut out = String::with_capacity(src.len());
+            let bytes = src.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                // Line comment: skip until newline.
+                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                // Raw string literal: r"..." or r#"..."# (not preceded by an identifier char).
+                let prev_is_ident = i > 0
+                    && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                if !prev_is_ident && bytes[i] == b'r' {
+                    let mut j = i + 1;
+                    let mut hashes = 0usize;
+                    while j < bytes.len() && bytes[j] == b'#' {
+                        hashes += 1;
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'"' {
+                        j += 1;
+                        out.push_str("\"\"");
+                        while j < bytes.len() {
+                            if bytes[j] == b'"' {
+                                let mut k = j + 1;
+                                let mut matched = 0usize;
+                                while matched < hashes && k < bytes.len() && bytes[k] == b'#' {
+                                    matched += 1;
+                                    k += 1;
+                                }
+                                if matched == hashes {
+                                    j = k;
+                                    break;
+                                }
+                            }
+                            j += 1;
+                        }
+                        i = j;
+                        continue;
+                    }
+                }
+                // Normal string literal: "...".
+                if bytes[i] == b'"' {
+                    out.push_str("\"\"");
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == b'"' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                let ch = src[i..].chars().next().expect("valid utf-8");
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            out
+        }
+
+        // Self-check: prose inside string literals is ignored; real code is preserved.
+        assert!(
+            !strip_comments_and_strings(r#"let s = "resizable_panel().input_size(Size::Size(px(80.0)))";"#)
+                .contains("resizable_panel(")
+        );
+        assert!(
+            strip_comments_and_strings("resizable_panel().input_size(Size::Size(px(80.0)))")
+                .contains(".input_size(")
+        );
+
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut rs_files = Vec::new();
+        collect_rs_files(&src_dir, &mut rs_files);
+        rs_files.sort();
+        assert!(!rs_files.is_empty(), "expected Chamber .rs files");
+
+        for path in rs_files {
+            let content = std::fs::read_to_string(&path).expect("read .rs source");
+            let prod_raw = content.split("\n#[cfg(test)]").next().unwrap_or(&content);
+            let prod = strip_comments_and_strings(prod_raw);
+
+            assert!(
+                !prod.contains(".input_size(gpui_component::Size::Size(")
+                    && !prod.contains(".input_size(Size::Size("),
+                "{} must not use `.input_size(Size::Size(...))` (breaks ResizablePanel sizing/padding)",
+                path.display()
+            );
+
+            if path.ends_with("visualizer.rs")
+                || path.ends_with("nucleus_graph.rs")
+                || path.ends_with("features_graph.rs")
+            {
+                assert!(
+                    !prod.contains("v_resizable("),
+                    "{} must use persistent `visualizer_v_split` instead of ephemeral `v_resizable`",
+                    path.display()
+                );
+            }
+
+            // Check any `resizable_panel(` chain up to the next `;` or `.child(` boundary.
+            let mut search_from = 0usize;
+            while let Some(rel) = prod[search_from..].find("resizable_panel(") {
+                let start = search_from + rel;
+                let rest = &prod[start..];
+                let end = rest
+                    .find(".child(")
+                    .into_iter()
+                    .chain(rest.find(';'))
+                    .min()
+                    .unwrap_or(rest.len());
+                let chain = &rest[..end];
+                assert!(
+                    !chain.contains(".input_size("),
+                    "{} must not chain `.input_size(` on `resizable_panel()`: found `{}`",
+                    path.display(),
+                    chain.trim()
+                );
+                search_from = start + "resizable_panel(".len();
+            }
+        }
+    }
 }
