@@ -319,20 +319,69 @@ impl Chamber {
         self.log_search_input.update(cx, |s, cx| s.set_value("", window, cx));
     }
 
-    /// Ctrl+F: on Chat, toggle/focus the dedicated inline Chat Find bar without
-    /// clobbering any unsent composer draft in `self.input`; on Log, focus the
-    /// Log search box. Inside the terminal the chord belongs to the shell.
+    /// Ctrl+F: context-aware find across Chat, Event Log, and the active Inspector
+    /// rail (`Files`, `Git` subtabs, `Mission > Artifacts`, and `Visualizer` modes).
+    /// Inside the terminal PTY the chord belongs to the shell.
     pub(super) fn find_in_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.terminal_focus.is_focused(window) {
-            cx.propagate();
-            return;
-        }
-        match self.chat_tab {
-            ChatTab::Log => {
+        let terminal_focused = self.terminal_focus.is_focused(window);
+        let inspector_focused = self.inspector_focus.contains_focused(window, cx)
+            || self.git_focus.contains_focused(window, cx);
+        let target = resolve_find_target(
+            terminal_focused,
+            self.prefs.inspector_collapsed,
+            inspector_focused,
+            self.chat_tab,
+            self.right_rail_tab,
+            self.git_subtab,
+            self.mission_subtab,
+            self.visualizer_mode,
+            self.file_tree_open.is_some(),
+        );
+        match target {
+            FindTarget::TerminalPassthrough => {
+                cx.propagate();
+            }
+            FindTarget::InspectorFileTree => {
+                window.focus(&self.file_tree_filter_input.focus_handle(cx), cx);
+                cx.notify();
+            }
+            FindTarget::InspectorGitBranches => {
+                window.focus(&self.git_branch_filter_input.focus_handle(cx), cx);
+                cx.notify();
+            }
+            FindTarget::InspectorGitChanges => {
+                window.focus(&self.git_diff_filter_input.focus_handle(cx), cx);
+                cx.notify();
+            }
+            FindTarget::InspectorGitGraph => {
+                window.focus(&self.git_graph_filter_input.focus_handle(cx), cx);
+                cx.notify();
+            }
+            FindTarget::InspectorGitDiff3Way => {
+                window.focus(&self.diff3way_filter_input.focus_handle(cx), cx);
+                cx.notify();
+            }
+            FindTarget::InspectorArtifacts => {
+                window.focus(&self.artifact_filter_input.focus_handle(cx), cx);
+                cx.notify();
+            }
+            FindTarget::InspectorVisualizerDependencies => {
+                window.focus(&self.visualizer_crate_filter_input.focus_handle(cx), cx);
+                cx.notify();
+            }
+            FindTarget::InspectorVisualizerFeatures => {
+                window.focus(&self.visualizer_features_filter_input.focus_handle(cx), cx);
+                cx.notify();
+            }
+            FindTarget::InspectorVisualizerNucleus => {
+                window.focus(&self.nucleus_search_input.focus_handle(cx), cx);
+                cx.notify();
+            }
+            FindTarget::Log => {
                 window.focus(&self.log_search_input.focus_handle(cx), cx);
                 cx.notify();
             }
-            ChatTab::Chat | ChatTab::Stats => {
+            FindTarget::Chat => {
                 self.chat_tab = ChatTab::Chat;
                 let is_focused = self.chat_search_input.focus_handle(cx).is_focused(window);
                 match chat_search_toggle_action(self.chat_search_open, is_focused) {
@@ -360,6 +409,126 @@ impl Chamber {
                 }
             }
         }
+    }
+
+    /// If focus is currently inside any right-rail Inspector filter/search input,
+    /// clear its active query (when non-empty) and return focus to the enclosing
+    /// Inspector/Git rail handle instead of yanking focus back to Chat.
+    pub(super) fn dismiss_focused_inspector_search(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.file_tree_filter_input.focus_handle(cx).is_focused(window) {
+            if !self.file_tree_filter_input.read(cx).value().is_empty() {
+                self.file_tree_filter_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            }
+            window.focus(&self.inspector_focus, cx);
+            cx.notify();
+            return true;
+        }
+        if self.git_branch_filter_input.focus_handle(cx).is_focused(window) {
+            if !self.git_branch_filter_input.read(cx).value().is_empty()
+                || !self.git_branch_filter_query.is_empty()
+            {
+                self.git_branch_filter_query.clear();
+                self.git_cursor_branch = None;
+                self.git_branch_filter_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            }
+            window.focus(&self.git_focus, cx);
+            cx.notify();
+            return true;
+        }
+        if self.git_diff_filter_input.focus_handle(cx).is_focused(window) {
+            if !self.git_diff_filter_input.read(cx).value().is_empty()
+                || !self.git_diff_filter_query.is_empty()
+            {
+                self.git_diff_filter_query.clear();
+                self.git_diff_filter_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            }
+            window.focus(&self.git_focus, cx);
+            cx.notify();
+            return true;
+        }
+        if self.git_graph_filter_input.focus_handle(cx).is_focused(window) {
+            if !self.git_graph_filter_input.read(cx).value().is_empty()
+                || !self.git_graph_filter_query.is_empty()
+            {
+                self.git_graph_filter_query.clear();
+                self.git_cursor_graph = None;
+                self.git_graph_filter_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.rebuild_graph_rows();
+            }
+            window.focus(&self.git_focus, cx);
+            cx.notify();
+            return true;
+        }
+        if self.diff3way_filter_input.focus_handle(cx).is_focused(window) {
+            if !self.diff3way_filter_input.read(cx).value().is_empty()
+                || !self.diff3way_filter_query.is_empty()
+            {
+                self.diff3way_filter_query.clear();
+                self.diff3way_filter_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.rebuild_diff3way_rows();
+            }
+            window.focus(&self.git_focus, cx);
+            cx.notify();
+            return true;
+        }
+        if self.artifact_filter_input.focus_handle(cx).is_focused(window) {
+            if !self.artifact_filter_input.read(cx).value().is_empty()
+                || !self.artifact_filter_query.is_empty()
+            {
+                self.artifact_filter_query.clear();
+                self.artifact_filter_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            }
+            window.focus(&self.inspector_focus, cx);
+            cx.notify();
+            return true;
+        }
+        if self.visualizer_crate_filter_input.focus_handle(cx).is_focused(window) {
+            if !self.visualizer_crate_filter_input.read(cx).value().is_empty()
+                || !self.visualizer_crate_filter_query.is_empty()
+            {
+                self.visualizer_crate_filter_query.clear();
+                self.visualizer_crate_filter_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            }
+            window.focus(&self.inspector_focus, cx);
+            cx.notify();
+            return true;
+        }
+        if self.visualizer_features_filter_input.focus_handle(cx).is_focused(window) {
+            if !self.visualizer_features_filter_input.read(cx).value().is_empty()
+                || !self.visualizer_features_query.is_empty()
+            {
+                self.visualizer_features_query.clear();
+                self.visualizer_features_filter_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            }
+            window.focus(&self.inspector_focus, cx);
+            cx.notify();
+            return true;
+        }
+        if self.nucleus_search_input.focus_handle(cx).is_focused(window) {
+            if !self.nucleus_search_input.read(cx).value().is_empty()
+                || !self.visualizer_nucleus_query.is_empty()
+            {
+                self.visualizer_nucleus_query.clear();
+                self.nucleus_search_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            }
+            window.focus(&self.inspector_focus, cx);
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     /// Whether a chat search is active — the inline Chat Find bar is open, a non-empty
@@ -647,10 +816,27 @@ impl Chamber {
         self.github_refresh_seq
     }
 
+    /// Clears all cached remote/GitHub monitor state and invalidates any in-flight refresh.
+    pub(super) fn reset_github_monitor_state(&mut self) {
+        self.next_github_refresh_seq();
+        clear_github_monitor_fields(
+            &mut self.git_remote_info,
+            &mut self.github_issues,
+            &mut self.github_prs,
+            &mut self.github_actions,
+            &mut self.github_security_alerts,
+            &mut self.github_status_msg,
+            &mut self.github_refresh_in_flight_seq,
+            &mut self.last_github_refresh,
+        );
+    }
+
     /// Asynchronously refresh local repository health, git remote tracking, GitHub Actions, Security Alerts, and Issues/PRs.
     pub(super) fn refresh_remote_and_github(&mut self, cx: &mut Context<Self>) {
         let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
         let seq = self.next_github_refresh_seq();
+        self.github_refresh_in_flight_seq = Some(seq);
+        self.last_github_refresh = Some(std::time::Instant::now());
         self.github_status_msg = Some("Refreshing remote & GitHub...".to_string());
         let repo_bg = repo_root.clone();
         cx.spawn(async move |this, cx| {
@@ -671,6 +857,9 @@ impl Chamber {
                 .await;
 
             let _ = this.update(cx, |chamber, cx| {
+                if chamber.github_refresh_in_flight_seq == Some(seq) {
+                    chamber.github_refresh_in_flight_seq = None;
+                }
                 let current_root = crate::vcs::repo_root_of(&chamber.path);
                 if !should_apply_github_refresh(
                     chamber.github_refresh_seq,
@@ -680,6 +869,7 @@ impl Chamber {
                 ) {
                     return;
                 }
+                chamber.last_github_refresh = Some(std::time::Instant::now());
                 chamber.repo_health_report = Some(health);
                 chamber.git_remote_info = Some(remote_info);
                 apply_github_refresh_results(
@@ -4190,6 +4380,9 @@ impl Chamber {
         if self.terminal_focus.is_focused(window) {
             return;
         }
+        if self.dismiss_focused_inspector_search(window, cx) {
+            return;
+        }
         if self.chat_tab == ChatTab::Chat && self.has_active_chat_find(cx) {
             self.clear_chat_filter(window, cx);
         } else if self.chat_tab == ChatTab::Log && self.has_active_log_filter(cx) {
@@ -6763,6 +6956,7 @@ mod tests {
                 worktree_errors: 1,
                 liveness_advisories: 3,
                 evidence_claim_advisories: 5,
+                ..Default::default()
             },
             turn_latency: Default::default(),
             gate_latency: Default::default(),
@@ -8304,6 +8498,168 @@ error: could not compile `hadron` (lib test) due to 1 previous error
     }
 
     #[test]
+    fn should_auto_refresh_github_handles_startup_cadence_and_guards() {
+        let now = std::time::Instant::now();
+        let github_remote = crate::vcs::RemoteTrackingInfo {
+            remote_name: "origin".into(),
+            remote_url: "https://github.com/org/repo.git".into(),
+            repo_slug: Some("org/repo".into()),
+            current_branch: "main".into(),
+            tracking_branch: Some("origin/main".into()),
+            ahead: 0,
+            behind: 0,
+            is_github: true,
+        };
+        let non_github_remote = crate::vcs::RemoteTrackingInfo {
+            is_github: false,
+            remote_url: "https://gitlab.example/org/repo.git".into(),
+            repo_slug: None,
+            ..github_remote.clone()
+        };
+
+        // Startup: triggers immediately once git_remote_info identifies a GitHub remote.
+        assert!(should_auto_refresh_github(
+            true,
+            super::WorkspaceMode::Chamber,
+            Some(&github_remote),
+            None,
+            None,
+            300,
+            now,
+        ));
+
+        // Selector mode, disabled monitor, missing remote, non-GitHub remote, and in-flight guard all block.
+        assert!(!should_auto_refresh_github(
+            false,
+            super::WorkspaceMode::Chamber,
+            Some(&github_remote),
+            None,
+            None,
+            300,
+            now,
+        ));
+        assert!(!should_auto_refresh_github(
+            true,
+            super::WorkspaceMode::Selector,
+            Some(&github_remote),
+            None,
+            None,
+            300,
+            now,
+        ));
+        assert!(!should_auto_refresh_github(
+            true,
+            super::WorkspaceMode::Chamber,
+            None,
+            None,
+            None,
+            300,
+            now,
+        ));
+        assert!(!should_auto_refresh_github(
+            true,
+            super::WorkspaceMode::Chamber,
+            Some(&non_github_remote),
+            None,
+            None,
+            300,
+            now,
+        ));
+        assert!(!should_auto_refresh_github(
+            true,
+            super::WorkspaceMode::Chamber,
+            Some(&github_remote),
+            Some(1),
+            None,
+            300,
+            now,
+        ));
+
+        // Backoff / periodic cadence: refuses to spin-loop immediately after attempt (including errors).
+        let five_secs_ago = now - std::time::Duration::from_secs(5);
+        assert!(!should_auto_refresh_github(
+            true,
+            super::WorkspaceMode::Chamber,
+            Some(&github_remote),
+            None,
+            Some(five_secs_ago),
+            1, // clamped to min 10s
+            now,
+        ));
+
+        let ten_secs_ago = now - std::time::Duration::from_secs(10);
+        assert!(should_auto_refresh_github(
+            true,
+            super::WorkspaceMode::Chamber,
+            Some(&github_remote),
+            None,
+            Some(ten_secs_ago),
+            1, // clamped to min 10s
+            now,
+        ));
+
+        assert!(!should_auto_refresh_github(
+            true,
+            super::WorkspaceMode::Chamber,
+            Some(&github_remote),
+            None,
+            Some(now - std::time::Duration::from_secs(299)),
+            300,
+            now,
+        ));
+        assert!(should_auto_refresh_github(
+            true,
+            super::WorkspaceMode::Chamber,
+            Some(&github_remote),
+            None,
+            Some(now - std::time::Duration::from_secs(300)),
+            300,
+            now,
+        ));
+    }
+
+    #[test]
+    fn clear_github_monitor_fields_resets_all_cached_state_on_workspace_switch() {
+        let mut remote = Some(crate::vcs::RemoteTrackingInfo {
+            remote_name: "origin".into(),
+            remote_url: "https://github.com/org/repo.git".into(),
+            repo_slug: Some("org/repo".into()),
+            current_branch: "main".into(),
+            tracking_branch: Some("origin/main".into()),
+            ahead: 1,
+            behind: 0,
+            is_github: true,
+        });
+        let mut issues = Some(vec![]);
+        let mut prs = Some(vec![]);
+        let mut actions = Some(vec![]);
+        let mut alerts = Some(vec![]);
+        let mut status = Some("Refreshing".to_string());
+        let mut in_flight_seq = Some(7);
+        let mut last_refresh = Some(std::time::Instant::now());
+
+        clear_github_monitor_fields(
+            &mut remote,
+            &mut issues,
+            &mut prs,
+            &mut actions,
+            &mut alerts,
+            &mut status,
+            &mut in_flight_seq,
+            &mut last_refresh,
+        );
+
+        assert!(remote.is_none());
+        assert!(issues.is_none());
+        assert!(prs.is_none());
+        assert!(actions.is_none());
+        assert!(alerts.is_none());
+        assert!(status.is_none());
+        assert!(in_flight_seq.is_none());
+        assert!(last_refresh.is_none());
+    }
+
+    #[test]
     fn should_apply_git_hooks_refresh_rejects_stale_seq_or_project_switch() {
         let repo_a = std::path::Path::new("/tmp/repo-a");
         let repo_b = std::path::Path::new("/tmp/repo-b");
@@ -8608,6 +8964,62 @@ pub(super) fn should_apply_github_refresh(
     current_seq == request_seq && current_repo_root == request_repo_root
 }
 
+/// Pure decision predicate for startup and periodic background GitHub/remote refreshes.
+///
+/// Triggers on initial launch once `git_remote_info` identifies a GitHub repository
+/// (`last_refresh.is_none()`), then repeats on `interval_secs.max(10)` without spin-looping
+/// on `gh` errors or spawning overlapping refreshes while one is already in flight.
+pub(super) fn should_auto_refresh_github(
+    repo_monitor: bool,
+    workspace_mode: super::WorkspaceMode,
+    git_remote_info: Option<&crate::vcs::RemoteTrackingInfo>,
+    in_flight_seq: Option<u64>,
+    last_refresh: Option<std::time::Instant>,
+    interval_secs: u64,
+    now: std::time::Instant,
+) -> bool {
+    if !repo_monitor || workspace_mode == super::WorkspaceMode::Selector {
+        return false;
+    }
+    if in_flight_seq.is_some() {
+        return false;
+    }
+    let Some(info) = git_remote_info else {
+        return false;
+    };
+    if !info.is_github {
+        return false;
+    }
+    match last_refresh {
+        None => true,
+        Some(last) => {
+            let min_interval = std::time::Duration::from_secs(interval_secs.max(10));
+            now.saturating_duration_since(last) >= min_interval
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn clear_github_monitor_fields(
+    git_remote_info: &mut Option<crate::vcs::RemoteTrackingInfo>,
+    github_issues: &mut Option<Vec<crate::vcs::GitHubIssueInfo>>,
+    github_prs: &mut Option<Vec<crate::vcs::GitHubPrInfo>>,
+    github_actions: &mut Option<Vec<crate::vcs::GitHubWorkflowRunInfo>>,
+    github_security_alerts: &mut Option<Vec<crate::vcs::GitHubSecurityAlertInfo>>,
+    github_status_msg: &mut Option<String>,
+    github_refresh_in_flight_seq: &mut Option<u64>,
+    last_github_refresh: &mut Option<std::time::Instant>,
+) {
+    *git_remote_info = None;
+    *github_issues = None;
+    *github_prs = None;
+    *github_actions = None;
+    *github_security_alerts = None;
+    *github_status_msg = None;
+    *github_refresh_in_flight_seq = None;
+    *last_github_refresh = None;
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_github_refresh_results(
     github_issues: &mut Option<Vec<crate::vcs::GitHubIssueInfo>>,
@@ -8642,6 +9054,87 @@ pub(super) fn apply_github_refresh_results(
     } else {
         Some(errors.join(" | "))
     };
+}
+
+/// Pure target resolution for `Ctrl+F` / `Cmd+F` (`FindInView`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FindTarget {
+    /// Terminal PTY has focus — pass `Ctrl+F` through to the shell.
+    TerminalPassthrough,
+    /// Center Event Log search input.
+    Log,
+    /// Center Chat inline Find bar.
+    Chat,
+    /// Inspector: File Tree filter input.
+    InspectorFileTree,
+    /// Inspector: Git -> Branches filter input.
+    InspectorGitBranches,
+    /// Inspector: Git -> Changes (working diff) filter input.
+    InspectorGitChanges,
+    /// Inspector: Git -> Graph filter input.
+    InspectorGitGraph,
+    /// Inspector: Git -> 3-Way Diff filter input.
+    InspectorGitDiff3Way,
+    /// Inspector: Mission -> Artifacts filter input.
+    InspectorArtifacts,
+    /// Inspector: Visualizer -> Dependencies (Crates & Modules) filter input.
+    InspectorVisualizerDependencies,
+    /// Inspector: Visualizer -> Features filter input.
+    InspectorVisualizerFeatures,
+    /// Inspector: Visualizer -> Nucleus Graph search input.
+    InspectorVisualizerNucleus,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_find_target(
+    terminal_focused: bool,
+    inspector_collapsed: bool,
+    inspector_focused: bool,
+    chat_tab: ChatTab,
+    right_rail_tab: RightRailTab,
+    git_subtab: GitSubtab,
+    mission_subtab: MissionSubtab,
+    visualizer_mode: VisualizerMode,
+    file_preview_open: bool,
+) -> FindTarget {
+    if terminal_focused {
+        return FindTarget::TerminalPassthrough;
+    }
+
+    if !inspector_collapsed && inspector_focused {
+        let inspector_target = match right_rail_tab {
+            RightRailTab::FileTree if !file_preview_open => Some(FindTarget::InspectorFileTree),
+            RightRailTab::Git => match git_subtab {
+                GitSubtab::Branches => Some(FindTarget::InspectorGitBranches),
+                GitSubtab::Changes => Some(FindTarget::InspectorGitChanges),
+                GitSubtab::Graph => Some(FindTarget::InspectorGitGraph),
+                GitSubtab::Diff3Way => Some(FindTarget::InspectorGitDiff3Way),
+                GitSubtab::Worktrees | GitSubtab::Remote => None,
+            },
+            RightRailTab::Mission => match mission_subtab {
+                MissionSubtab::Artifacts => Some(FindTarget::InspectorArtifacts),
+                MissionSubtab::Plan
+                | MissionSubtab::Tasks
+                | MissionSubtab::Gate
+                | MissionSubtab::TimeTravel => None,
+            },
+            RightRailTab::Visualizer => match visualizer_mode {
+                VisualizerMode::CratesAndModules => Some(FindTarget::InspectorVisualizerDependencies),
+                VisualizerMode::Features => Some(FindTarget::InspectorVisualizerFeatures),
+                VisualizerMode::NucleusGraph => Some(FindTarget::InspectorVisualizerNucleus),
+                VisualizerMode::Swarm3D => None,
+            },
+            RightRailTab::Terminal | RightRailTab::FileTree => None,
+        };
+        if let Some(target) = inspector_target {
+            return target;
+        }
+    }
+
+    match chat_tab {
+        ChatTab::Log => FindTarget::Log,
+        ChatTab::Chat | ChatTab::Stats => FindTarget::Chat,
+    }
 }
 
 /// Pure state transition for `Ctrl+F` in the Chat tab.
@@ -8740,5 +9233,164 @@ mod theme_polarity_tests {
             std::path::Path::new("/home/user/repo/.hadron/trees/a"),
         );
         assert_eq!(resolved_wsl, expected);
+    }
+
+    #[test]
+    fn find_in_view_resolves_inspector_rail_targets_and_fallbacks() {
+        // Terminal always passes Ctrl+F through to the shell.
+        assert_eq!(
+            resolve_find_target(
+                true,
+                false,
+                true,
+                ChatTab::Chat,
+                RightRailTab::Terminal,
+                GitSubtab::Branches,
+                MissionSubtab::Artifacts,
+                VisualizerMode::NucleusGraph,
+                false,
+            ),
+            FindTarget::TerminalPassthrough
+        );
+
+        // When focus is outside Inspector (or Inspector is collapsed), preserve Chat/Log behavior.
+        assert_eq!(
+            resolve_find_target(
+                false,
+                false,
+                false,
+                ChatTab::Chat,
+                RightRailTab::FileTree,
+                GitSubtab::Branches,
+                MissionSubtab::Artifacts,
+                VisualizerMode::CratesAndModules,
+                false,
+            ),
+            FindTarget::Chat
+        );
+        assert_eq!(
+            resolve_find_target(
+                false,
+                true,
+                true,
+                ChatTab::Log,
+                RightRailTab::FileTree,
+                GitSubtab::Branches,
+                MissionSubtab::Artifacts,
+                VisualizerMode::CratesAndModules,
+                false,
+            ),
+            FindTarget::Log
+        );
+
+        // File Tree focuses its filter when browsing, falls back when file preview is open.
+        assert_eq!(
+            resolve_find_target(
+                false,
+                false,
+                true,
+                ChatTab::Chat,
+                RightRailTab::FileTree,
+                GitSubtab::Branches,
+                MissionSubtab::Plan,
+                VisualizerMode::Swarm3D,
+                false,
+            ),
+            FindTarget::InspectorFileTree
+        );
+        assert_eq!(
+            resolve_find_target(
+                false,
+                false,
+                true,
+                ChatTab::Chat,
+                RightRailTab::FileTree,
+                GitSubtab::Branches,
+                MissionSubtab::Plan,
+                VisualizerMode::Swarm3D,
+                true,
+            ),
+            FindTarget::Chat
+        );
+
+        // Git subtabs with search inputs route to their respective filter inputs; others fall back.
+        for (subtab, expected) in [
+            (GitSubtab::Branches, FindTarget::InspectorGitBranches),
+            (GitSubtab::Changes, FindTarget::InspectorGitChanges),
+            (GitSubtab::Graph, FindTarget::InspectorGitGraph),
+            (GitSubtab::Diff3Way, FindTarget::InspectorGitDiff3Way),
+            (GitSubtab::Worktrees, FindTarget::Log),
+            (GitSubtab::Remote, FindTarget::Log),
+        ] {
+            assert_eq!(
+                resolve_find_target(
+                    false,
+                    false,
+                    true,
+                    ChatTab::Log,
+                    RightRailTab::Git,
+                    subtab,
+                    MissionSubtab::Plan,
+                    VisualizerMode::Swarm3D,
+                    false,
+                ),
+                expected,
+                "Git subtab {subtab:?}"
+            );
+        }
+
+        // Mission -> Artifacts routes to artifact filter; other Mission subtabs fall back.
+        assert_eq!(
+            resolve_find_target(
+                false,
+                false,
+                true,
+                ChatTab::Chat,
+                RightRailTab::Mission,
+                GitSubtab::Branches,
+                MissionSubtab::Artifacts,
+                VisualizerMode::Swarm3D,
+                false,
+            ),
+            FindTarget::InspectorArtifacts
+        );
+        assert_eq!(
+            resolve_find_target(
+                false,
+                false,
+                true,
+                ChatTab::Chat,
+                RightRailTab::Mission,
+                GitSubtab::Branches,
+                MissionSubtab::Plan,
+                VisualizerMode::Swarm3D,
+                false,
+            ),
+            FindTarget::Chat
+        );
+
+        // Visualizer searchable modes route to their search inputs; Swarm3D falls back.
+        for (mode, expected) in [
+            (VisualizerMode::CratesAndModules, FindTarget::InspectorVisualizerDependencies),
+            (VisualizerMode::Features, FindTarget::InspectorVisualizerFeatures),
+            (VisualizerMode::NucleusGraph, FindTarget::InspectorVisualizerNucleus),
+            (VisualizerMode::Swarm3D, FindTarget::Chat),
+        ] {
+            assert_eq!(
+                resolve_find_target(
+                    false,
+                    false,
+                    true,
+                    ChatTab::Chat,
+                    RightRailTab::Visualizer,
+                    GitSubtab::Branches,
+                    MissionSubtab::Plan,
+                    mode,
+                    false,
+                ),
+                expected,
+                "Visualizer mode {mode:?}"
+            );
+        }
     }
 }

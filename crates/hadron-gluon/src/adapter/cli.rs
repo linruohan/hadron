@@ -482,24 +482,118 @@ fn stream_error_cause(
         .unwrap_or_else(|| "quark stream entered error state".to_string())
 }
 
-/// Returns `true` if an error string indicates explicit subscription/window
-/// quota exhaustion (multi-hour or multi-day limit) rather than a transient
-/// network drop or per-minute 429 burst.
-pub fn is_hard_quota_error(msg: &str) -> bool {
+/// Classification of a hard quota or billing/credit exhaustion failure.
+///
+/// Rolling windows reset automatically after a cooldown duration, whereas
+/// billing/credit exhaustion stays broken until credits are restored and
+/// therefore warrants a sticky bench until `/unbench`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HardQuotaKind {
+    RollingWindow,
+    CreditsExhausted,
+}
+
+/// Classify an error string into [`HardQuotaKind`], returning `None` for
+/// transient network drops, model capacity 503s, or per-minute 429 bursts.
+pub fn classify_hard_quota_error(msg: &str) -> Option<HardQuotaKind> {
     let lower = msg.to_ascii_lowercase();
-    lower.contains("quota exceeded")
+    if lower.contains("credits balance is too low")
+        || lower.contains("credit balance")
+        || lower.contains("insufficient credits")
+        || lower.contains("out of credits")
+        || lower.contains("payment required")
+    {
+        return Some(HardQuotaKind::CreditsExhausted);
+    }
+    if lower.contains("quota exceeded")
         || lower.contains("hit your limit")
         || lower.contains("usage limit")
         || lower.contains("daily limit")
         || lower.contains("weekly limit")
         || lower.contains("out of quota")
         || lower.contains("rate limit resets")
-        || lower.contains("credits balance is too low")
-        || lower.contains("credit balance")
-        || lower.contains("insufficient credits")
-        || lower.contains("out of credits")
         || lower.contains("check quota")
-        || lower.contains("billing limit")
+    {
+        return Some(HardQuotaKind::RollingWindow);
+    }
+    if lower.contains("billing") {
+        return Some(HardQuotaKind::CreditsExhausted);
+    }
+    None
+}
+
+/// Returns `true` if an error string indicates explicit subscription/window
+/// quota exhaustion (multi-hour or multi-day limit) or billing/credit depletion
+/// rather than a transient network drop or per-minute 429 burst.
+pub fn is_hard_quota_error(msg: &str) -> bool {
+    classify_hard_quota_error(msg).is_some()
+}
+
+/// Typed classification of a quark turn failure for engine auto-retry,
+/// orchestrator crash recovery, and halt diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnFailureClass {
+    HardQuota(HardQuotaKind),
+    ModelCapacity,
+    TurnTimeout,
+    TransientRetryable,
+    NonRetryable,
+    Unknown,
+}
+
+impl std::fmt::Display for TurnFailureClass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HardQuota(HardQuotaKind::RollingWindow) => {
+                f.write_str("HardQuota(RollingWindow)")
+            }
+            Self::HardQuota(HardQuotaKind::CreditsExhausted) => {
+                f.write_str("HardQuota(CreditsExhausted)")
+            }
+            Self::ModelCapacity => f.write_str("ModelCapacity"),
+            Self::TurnTimeout => f.write_str("TurnTimeout"),
+            Self::TransientRetryable => f.write_str("TransientRetryable"),
+            Self::NonRetryable => f.write_str("NonRetryable"),
+            Self::Unknown => f.write_str("Unknown"),
+        }
+    }
+}
+
+/// Returns `true` when a CLI turn failed due to a CLI turn-execution deadline
+/// (for example `agy --print-timeout` exiting with `reason: "print_timeout"` or
+/// `DEADLINE_EXCEEDED` timeout), even if the envelope also carries `"retryable":false`.
+pub fn is_cli_turn_timeout_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("\"reason\":\"print_timeout\"")
+        || lower.contains("\"reason\": \"print_timeout\"")
+        || lower.contains("print timeout after")
+        || (lower.contains("deadline_exceeded")
+            && (lower.contains("timeout")
+                || lower.contains("timed out")
+                || lower.contains("print_timeout")))
+}
+
+/// Single-source-of-truth classifier for quark turn failures.
+///
+/// Precedence: `HardQuota` > `ModelCapacity` > `TurnTimeout` > `NonRetryable`
+/// > `TransientRetryable` > `Unknown`.
+pub fn classify_turn_failure(msg: &str) -> TurnFailureClass {
+    if let Some(kind) = classify_hard_quota_error(msg) {
+        return TurnFailureClass::HardQuota(kind);
+    }
+    if is_model_capacity_error(msg) {
+        return TurnFailureClass::ModelCapacity;
+    }
+    if is_cli_turn_timeout_error(msg) {
+        return TurnFailureClass::TurnTimeout;
+    }
+    if is_explicitly_non_retryable_cli_error(msg) {
+        return TurnFailureClass::NonRetryable;
+    }
+    if is_retryable_cli_error(msg) {
+        return TurnFailureClass::TransientRetryable;
+    }
+    TurnFailureClass::Unknown
 }
 
 /// Returns `true` if an error string indicates server-side model capacity or
@@ -2316,7 +2410,7 @@ mod tests {
 
     #[test]
     fn detects_hard_quota_errors_and_excludes_them_from_retries() {
-        for hard in [
+        for rolling in [
             "Quota exceeded for model claude-opus-5-5-high",
             "You've hit your limit · resets 3pm",
             "Usage limit reached for this billing window",
@@ -2325,18 +2419,38 @@ mod tests {
             "Out of quota — please try again later",
             "Rate limit resets at 2026-12-02T15:00:00Z",
             "429 Too Many Requests: RESOURCE_EXHAUSTED: quota exceeded",
+            "Resource has been exhausted (e.g. check quota).",
+        ] {
+            assert_eq!(
+                classify_hard_quota_error(rolling),
+                Some(HardQuotaKind::RollingWindow),
+                "expected RollingWindow match for: {rolling}"
+            );
+            assert!(is_hard_quota_error(rolling), "expected hard quota match for: {rolling}");
+            assert!(!is_retryable_cli_error(rolling), "hard quota must not retry: {rolling}");
+        }
+
+        for credits in [
             "Your AI credits balance is too low to continue.",
             "Insufficient credit balance for this workspace",
             "Insufficient credits to run request",
             "Out of credits for current billing period",
-            "Resource has been exhausted (e.g. check quota).",
+            "HTTP 402 Payment Required",
             "Monthly billing limit reached",
+            "Billing disabled for workspace",
         ] {
-            assert!(is_hard_quota_error(hard), "expected hard quota match for: {hard}");
-            assert!(!is_retryable_cli_error(hard), "hard quota must not retry: {hard}");
+            assert_eq!(
+                classify_hard_quota_error(credits),
+                Some(HardQuotaKind::CreditsExhausted),
+                "expected CreditsExhausted match for: {credits}"
+            );
+            assert!(is_hard_quota_error(credits), "expected hard quota match for: {credits}");
+            assert!(!is_retryable_cli_error(credits), "credit exhaustion must not retry: {credits}");
         }
 
         // Transient 429 TPM bursts stay retryable.
+        assert_eq!(classify_hard_quota_error("429 Too Many Requests"), None);
+        assert_eq!(classify_hard_quota_error("RESOURCE_EXHAUSTED: tokens per minute"), None);
         assert!(!is_hard_quota_error("429 Too Many Requests"));
         assert!(!is_hard_quota_error("RESOURCE_EXHAUSTED: tokens per minute"));
         assert!(is_retryable_cli_error("429 Too Many Requests"));
@@ -2346,6 +2460,10 @@ mod tests {
     #[test]
     fn detects_agy_credit_exhaustion_and_explicit_non_retryable_envelopes() {
         let agy_credit_envelope = "quark stream failed with error steps: agy exited with 3: error: Your AI credits balance is too low to continue.\nAGY_ERROR: {\"short_error\":\"RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\",\"status\":\"RESOURCE_EXHAUSTED\",\"error_code\":429,\"code_kind\":\"http\",\"retryable\":false,\"error_id\":\"23078bca-cb02-4644-8171-f64fade40ee7-1-2008\"}";
+        assert_eq!(
+            classify_hard_quota_error(agy_credit_envelope),
+            Some(HardQuotaKind::CreditsExhausted)
+        );
         assert!(is_hard_quota_error(agy_credit_envelope));
         assert!(!is_retryable_cli_error(agy_credit_envelope));
 
@@ -2357,6 +2475,60 @@ mod tests {
         assert!(!is_hard_quota_error(spaced_non_retryable));
         assert!(!is_retryable_cli_error(compact_non_retryable));
         assert!(!is_retryable_cli_error(spaced_non_retryable));
+    }
+
+    #[test]
+    fn classifies_print_timeout_and_turn_failure_precedence() {
+        let real_print_timeout = r#"agy exited with 3: root agent idle; waiting up to 29m0s for 1 background task(s)
+[agy] print timeout after 29m0s with 1 background task(s) still running; terminating them
+AGY_ERROR: {"short_error":"print timeout after 29m0s while the agent was waiting on 1 background task(s); the response may be incomplete","status":"DEADLINE_EXCEEDED","retryable":false,"reason":"print_timeout"}"#;
+        assert!(is_cli_turn_timeout_error(real_print_timeout));
+        assert_eq!(
+            classify_turn_failure(real_print_timeout),
+            TurnFailureClass::TurnTimeout
+        );
+        // Existing helper preserves `"retryable":false` rejection.
+        assert!(!is_retryable_cli_error(real_print_timeout));
+
+        // Precedence: HardQuota > ModelCapacity > TurnTimeout > NonRetryable > TransientRetryable > Unknown.
+        assert_eq!(
+            classify_turn_failure(
+                r#"Your AI credits balance is too low to continue; "reason":"print_timeout" "retryable":false"#
+            ),
+            TurnFailureClass::HardQuota(HardQuotaKind::CreditsExhausted)
+        );
+        assert_eq!(
+            classify_turn_failure(
+                r#"Quota exceeded for model; "reason":"print_timeout" "retryable":false"#
+            ),
+            TurnFailureClass::HardQuota(HardQuotaKind::RollingWindow)
+        );
+        assert_eq!(
+            classify_turn_failure(
+                r#"503 UNAVAILABLE: No capacity available; "reason":"print_timeout" "retryable":false"#
+            ),
+            TurnFailureClass::ModelCapacity
+        );
+        assert_eq!(
+            classify_turn_failure(
+                r#"AGY_ERROR: {"status":"DEADLINE_EXCEEDED","short_error":"request timed out","retryable":false}"#
+            ),
+            TurnFailureClass::TurnTimeout
+        );
+        assert_eq!(
+            classify_turn_failure(
+                r#"AGY_ERROR: {"status":"DEADLINE_EXCEEDED","short_error":"invalid payload","retryable":false}"#
+            ),
+            TurnFailureClass::NonRetryable
+        );
+        assert_eq!(
+            classify_turn_failure("429 Too Many Requests"),
+            TurnFailureClass::TransientRetryable
+        );
+        assert_eq!(
+            classify_turn_failure("unexpected exit status 42"),
+            TurnFailureClass::Unknown
+        );
     }
 
     #[tokio::test]

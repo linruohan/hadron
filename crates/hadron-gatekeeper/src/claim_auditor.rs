@@ -16,6 +16,8 @@ pub enum ClaimVerdict {
     Unverified,
     /// The report claims a pass the gate did not reproduce.
     Contradicted,
+    /// The report cites `[ev-N]` evidence recorded before the worktree's `HEAD` commit.
+    StaleEvidence,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,6 +208,37 @@ pub fn audit_evidence_claims_with_ledger(
     gate_command: &str,
     entries: &[hadron_lattice::evidence::EvidenceEntry],
 ) -> ClaimAuditReport {
+    audit_evidence_claims_with_ledger_and_head(
+        message_body,
+        gate_passed,
+        gate_command,
+        entries,
+        None,
+    )
+}
+
+/// Grace window (in seconds) before `HEAD`'s author timestamp during which a
+/// succeeded `[ev-N]` test run is still treated as covering a normal
+/// test-then-commit turn when the merge gate itself passed.
+pub const STALE_EVIDENCE_COMMIT_GRACE_SECS: u64 = 120;
+
+/// [`audit_evidence_claims_with_ledger`], additionally checking cited `[ev-N]`
+/// timestamps against the worktree's `HEAD` commit author epoch timestamp (`head_commit_ts`).
+///
+/// When `head_commit_ts` is `Some(head_ts)` and success is claimed:
+/// - when `gate_passed` is `true`, cited `[ev-N]` entries recorded strictly earlier
+///   than `head_ts - STALE_EVIDENCE_COMMIT_GRACE_SECS` surface
+///   [`ClaimVerdict::StaleEvidence`] (allowing normal test-then-commit workflows
+///   while flagging genuinely stale pre-commit runs);
+/// - when `gate_passed` is `false`, any cited `[ev-N]` recorded strictly earlier
+///   than `head_ts` appends a stale-evidence diagnostic to the `Contradicted` report.
+pub fn audit_evidence_claims_with_ledger_and_head(
+    message_body: &str,
+    gate_passed: bool,
+    gate_command: &str,
+    entries: &[hadron_lattice::evidence::EvidenceEntry],
+    head_commit_ts: Option<u64>,
+) -> ClaimAuditReport {
     let mut base = audit_evidence_claims(message_body, gate_passed, gate_command);
     let evidence = evidence_section(message_body);
     let claims_success = !fail_re().is_match(evidence);
@@ -256,6 +289,27 @@ pub fn audit_evidence_claims_with_ledger(
             (false, None) => format!("{} has no exit code", e.id),
         })
         .collect();
+    let stale_cutoff = head_commit_ts.map(|head_ts| {
+        if gate_passed {
+            head_ts.saturating_sub(STALE_EVIDENCE_COMMIT_GRACE_SECS)
+        } else {
+            head_ts
+        }
+    });
+    let stale: Vec<String> = match (head_commit_ts, stale_cutoff) {
+        (Some(head_ts), Some(cutoff)) if claims_success => cited
+            .iter()
+            .filter_map(|id| lookup(id))
+            .filter(|e| e.succeeded() && e.recorded_at_epoch_secs < cutoff)
+            .map(|e| {
+                format!(
+                    "evidence [{}] predates HEAD commit ({}s < {}s)",
+                    e.id, e.recorded_at_epoch_secs, head_ts
+                )
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
     let with = |verdict: ClaimVerdict, detail: String| ClaimAuditReport {
         verdict,
         claimed_command: base.claimed_command.clone(),
@@ -269,7 +323,13 @@ pub fn audit_evidence_claims_with_ledger(
         return with(verdict, format!("cited {} not in the evidence ledger", missing.join(", ")));
     }
     if failed.is_empty() && gate_passed {
+        if !stale.is_empty() {
+            return with(ClaimVerdict::StaleEvidence, stale.join("; "));
+        }
         return with(ClaimVerdict::Verified, format!("verified {}", cited.join(", ")));
+    }
+    if !stale.is_empty() {
+        base.detail.push_str(&format!("; {}", stale.join("; ")));
     }
     base
 }
@@ -445,5 +505,87 @@ mod tests {
         let r_full = audit_evidence_claims_with_ledger(&full_claim, true, "cargo test -p hadron", &[lib_entry, full_entry]);
         assert_eq!(r_full.verdict, ClaimVerdict::Verified);
         assert!(!r_full.detail.contains("scope mismatch"), "{}", r_full.detail);
+    }
+
+    #[test]
+    fn detects_stale_pre_head_evidence_and_preserves_fresh_evidence() {
+        let mut stale_ev = ev("ev-1", Some(0), false);
+        stale_ev.recorded_at_epoch_secs = 1_000;
+        let mut fresh_ev = ev("ev-2", Some(0), false);
+        fresh_ev.recorded_at_epoch_secs = 2_500;
+        let ledger = [stale_ev, fresh_ev];
+
+        let head_commit_ts = Some(2_000);
+        let stale_report = report("[ev-1] `cargo test --workspace` -> test result: ok");
+        let r_stale = audit_evidence_claims_with_ledger_and_head(
+            &stale_report,
+            true,
+            GATE,
+            &ledger,
+            head_commit_ts,
+        );
+        assert_eq!(r_stale.verdict, ClaimVerdict::StaleEvidence);
+        assert!(
+            r_stale.detail.contains("evidence [ev-1] predates HEAD commit"),
+            "{}",
+            r_stale.detail
+        );
+
+        // Fresh evidence recorded after HEAD verifies cleanly.
+        let fresh_report = report("[ev-2] `cargo test --workspace` -> test result: ok");
+        let r_fresh = audit_evidence_claims_with_ledger_and_head(
+            &fresh_report,
+            true,
+            GATE,
+            &ledger,
+            head_commit_ts,
+        );
+        assert_eq!(r_fresh.verdict, ClaimVerdict::Verified);
+        assert!(!r_fresh.detail.contains("predates HEAD"), "{}", r_fresh.detail);
+
+        // When gate failed, Contradicted wins and still carries the stale note.
+        let r_failed = audit_evidence_claims_with_ledger_and_head(
+            &stale_report,
+            false,
+            GATE,
+            &ledger,
+            head_commit_ts,
+        );
+        assert_eq!(r_failed.verdict, ClaimVerdict::Contradicted);
+        assert!(
+            r_failed.detail.contains("evidence [ev-1] predates HEAD commit"),
+            "{}",
+            r_failed.detail
+        );
+
+        // Normal test-then-commit lag within STALE_EVIDENCE_COMMIT_GRACE_SECS verifies cleanly
+        // when the gate passes, but still reports the strict pre-HEAD diagnostic when the gate fails.
+        let mut just_before_commit = ev("ev-3", Some(0), false);
+        just_before_commit.recorded_at_epoch_secs = 2_000 - (STALE_EVIDENCE_COMMIT_GRACE_SECS / 2);
+        let grace_ledger = [just_before_commit];
+        let grace_report = report("[ev-3] `cargo test --workspace` -> test result: ok");
+        let r_grace_pass = audit_evidence_claims_with_ledger_and_head(
+            &grace_report,
+            true,
+            GATE,
+            &grace_ledger,
+            head_commit_ts,
+        );
+        assert_eq!(r_grace_pass.verdict, ClaimVerdict::Verified);
+        assert!(!r_grace_pass.detail.contains("predates HEAD"), "{}", r_grace_pass.detail);
+
+        let r_grace_fail = audit_evidence_claims_with_ledger_and_head(
+            &grace_report,
+            false,
+            GATE,
+            &grace_ledger,
+            head_commit_ts,
+        );
+        assert_eq!(r_grace_fail.verdict, ClaimVerdict::Contradicted);
+        assert!(
+            r_grace_fail.detail.contains("evidence [ev-3] predates HEAD commit"),
+            "{}",
+            r_grace_fail.detail
+        );
     }
 }

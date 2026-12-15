@@ -161,6 +161,10 @@ pub fn should_rotate_session(usage: &hadron_lattice::Usage) -> bool {
 /// Engine auto-retries allowed per `(quark, assignment)`.
 const MAX_TURN_AUTO_RETRIES: usize = 2;
 
+/// Bounded crash recoveries allowed per `(orchestrator, assignment)` when an
+/// orchestrator turn fails with [`crate::adapter::cli::TurnFailureClass::Unknown`].
+const MAX_ORCHESTRATOR_RECOVERY_RETRIES: usize = 1;
+
 /// A retried attempt that fails again with the SAME normalized reason inside this
 /// window is deterministic, not transient: retrying it again only burns another
 /// session and floods the field. Widened to 180s to span `agy`'s internal 45–90s
@@ -169,19 +173,40 @@ const MAX_TURN_AUTO_RETRIES: usize = 2;
 /// (or hit a different reason), so they stay retryable.
 const IDENTICAL_FAILURE_WINDOW: std::time::Duration = std::time::Duration::from_secs(180);
 
-/// Whether a failed turn on a worktree is eligible for engine auto-retry.
-/// Excludes hard subscription quota exhaustion, model capacity exhaustion, and
-/// explicitly non-retryable envelopes (`"retryable":false`), even when wrapped
-/// inside `"quark stream failed with error steps"`.
-fn should_auto_retry_turn_error(has_tree: bool, err_str: &str) -> bool {
-    has_tree
-        && !crate::adapter::cli::is_hard_quota_error(err_str)
-        && !crate::adapter::cli::is_model_capacity_error(err_str)
-        && !crate::adapter::cli::is_explicitly_non_retryable_cli_error(err_str)
-        && (crate::adapter::cli::is_retryable_cli_error(err_str)
-            || err_str
-                .to_lowercase()
-                .contains("quark stream failed with error steps"))
+fn is_stream_error_steps(err_str: &str) -> bool {
+    err_str
+        .to_ascii_lowercase()
+        .contains("quark stream failed with error steps")
+}
+
+/// Whether a failed turn is eligible for standard engine auto-retry.
+///
+/// Worktree-backed turns and orchestrator turns (even without a git tree) retry
+/// `TurnTimeout` (`agy --print-timeout` / `DEADLINE_EXCEEDED`), `TransientRetryable`,
+/// and unrecognized `"quark stream failed with error steps"` envelopes, while
+/// excluding `HardQuota`, `ModelCapacity`, and explicit non-timeout `NonRetryable`.
+fn should_auto_retry_turn_error(has_tree: bool, is_orchestrator: bool, err_str: &str) -> bool {
+    if !(has_tree || is_orchestrator) {
+        return false;
+    }
+    match crate::adapter::cli::classify_turn_failure(err_str) {
+        crate::adapter::cli::TurnFailureClass::TurnTimeout
+        | crate::adapter::cli::TurnFailureClass::TransientRetryable => true,
+        crate::adapter::cli::TurnFailureClass::Unknown => is_stream_error_steps(err_str),
+        crate::adapter::cli::TurnFailureClass::HardQuota(_)
+        | crate::adapter::cli::TurnFailureClass::ModelCapacity
+        | crate::adapter::cli::TurnFailureClass::NonRetryable => false,
+    }
+}
+
+/// Context carried across an engine auto-retry or orchestrator crash recovery
+/// until the retry dispatch commits to spawning a turn.
+#[derive(Debug, Clone)]
+struct ErrorRecoveryContext {
+    err_summary: String,
+    attempt: usize,
+    max_attempts: usize,
+    is_timeout: bool,
 }
 
 /// Auto-retry bookkeeping for one `(quark, assignment)`.
@@ -301,8 +326,17 @@ fn normalize_retry_reason(err: &str) -> String {
 
 impl AutoRetryState {
     fn decide(&mut self, err: &str, now: std::time::Instant) -> AutoRetryDecision {
+        self.decide_with_limit(err, now, MAX_TURN_AUTO_RETRIES)
+    }
+
+    fn decide_with_limit(
+        &mut self,
+        err: &str,
+        now: std::time::Instant,
+        max_attempts: usize,
+    ) -> AutoRetryDecision {
         let reason = normalize_retry_reason(err);
-        if self.attempts >= MAX_TURN_AUTO_RETRIES {
+        if self.attempts >= max_attempts {
             return AutoRetryDecision::Exhausted;
         }
         let rapid_identical = self.last_failure.as_ref().is_some_and(|(prev, at)| {
@@ -394,38 +428,66 @@ fn format_cooldown_duration_label(secs: u64) -> String {
 
 impl super::Engine {
     fn auto_bench_on_hard_quota(&mut self, target: &QuarkId, err_str: &str) -> Option<String> {
-        if !crate::adapter::cli::is_hard_quota_error(err_str) {
-            return None;
-        }
+        let kind = crate::adapter::cli::classify_hard_quota_error(err_str)?;
         let now = chrono::Utc::now();
-        let cooldown_secs = hadron_lattice::quota::parse_quota_reset_duration_at(err_str, now)
-            .unwrap_or(hadron_lattice::quota::DEFAULT_HARD_QUOTA_COOLDOWN_SECS);
-        let until = now + chrono::Duration::seconds(cooldown_secs as i64);
         let quota_dir = hadron_lattice::quota::quota_dir(&self.field_path);
-        match hadron_lattice::quota::set_cooldown(
-            &quota_dir,
-            target,
-            until,
-            "auto-benched: hard quota / credits exhausted",
-        ) {
-            Ok(()) => {
-                self.refresh_roster_energy();
-                let dur_label = format_cooldown_duration_label(cooldown_secs);
-                let eta = super::format_reset_eta(until, now);
-                Some(format!(
-                    "Auto-benched `{id}` for {dur_label} (resets {eta}). Run `/unbench {id}` to clear early.",
-                    id = target.as_str(),
-                ))
+        match kind {
+            crate::adapter::cli::HardQuotaKind::CreditsExhausted => {
+                match hadron_lattice::quota::set_sticky_cooldown(
+                    &quota_dir,
+                    target,
+                    "auto-benched: credits exhausted (sticky until /unbench)",
+                ) {
+                    Ok(()) => {
+                        self.refresh_roster_energy();
+                        Some(format!(
+                            "Auto-benched `{id}` (sticky: AI credits/billing exhausted). Restore credits and run `/unbench {id}` to re-enable.",
+                            id = target.as_str(),
+                        ))
+                    }
+                    Err(persist_err) => {
+                        term::warn(
+                            Source::Gluon,
+                            &format!(
+                                "failed to persist sticky auto-bench cooldown for {}: {persist_err}",
+                                target.as_str()
+                            ),
+                        );
+                        None
+                    }
+                }
             }
-            Err(persist_err) => {
-                term::warn(
-                    Source::Gluon,
-                    &format!(
-                        "failed to persist auto-bench cooldown for {}: {persist_err}",
-                        target.as_str()
-                    ),
-                );
-                None
+            crate::adapter::cli::HardQuotaKind::RollingWindow => {
+                let cooldown_secs =
+                    hadron_lattice::quota::parse_quota_reset_duration_at(err_str, now)
+                        .unwrap_or(hadron_lattice::quota::DEFAULT_HARD_QUOTA_COOLDOWN_SECS);
+                let until = now + chrono::Duration::seconds(cooldown_secs as i64);
+                match hadron_lattice::quota::set_cooldown(
+                    &quota_dir,
+                    target,
+                    until,
+                    "auto-benched: hard quota limit reached",
+                ) {
+                    Ok(()) => {
+                        self.refresh_roster_energy();
+                        let dur_label = format_cooldown_duration_label(cooldown_secs);
+                        let eta = super::format_reset_eta(until, now);
+                        Some(format!(
+                            "Auto-benched `{id}` for {dur_label} (resets {eta}). Run `/unbench {id}` to clear early.",
+                            id = target.as_str(),
+                        ))
+                    }
+                    Err(persist_err) => {
+                        term::warn(
+                            Source::Gluon,
+                            &format!(
+                                "failed to persist auto-bench cooldown for {}: {persist_err}",
+                                target.as_str()
+                            ),
+                        );
+                        None
+                    }
+                }
             }
         }
     }
@@ -443,6 +505,60 @@ impl super::Engine {
             }
         }
         format!("Quark `{}` turn errored: {err_text}", quark_id.as_str())
+    }
+
+    fn format_orchestrator_halt_message(
+        &self,
+        quark_id: &QuarkId,
+        failure_class: crate::adapter::cli::TurnFailureClass,
+        retry_stop: Option<&AutoRetryDecision>,
+        err_str: &str,
+        tree: Option<&TurnTree>,
+        auto_bench_note: Option<&str>,
+    ) -> String {
+        let reason_label = match retry_stop {
+            Some(AutoRetryDecision::Exhausted) => {
+                format!("Exhausted ({failure_class})")
+            }
+            Some(AutoRetryDecision::RapidIdentical) => {
+                format!("RapidIdentical ({failure_class})")
+            }
+            _ => failure_class.to_string(),
+        };
+        let mut body = format!(
+            "ORCHESTRATOR HALTED — SWARM STOPPED\n\
+             Orchestrator `{id}` hit an unrecoverable `{reason_label}` failure: {err_text}",
+            id = quark_id.as_str(),
+            err_text = super::quote_paths(err_str),
+        );
+        if let Some(t) = tree {
+            let ahead = crate::worktree::commits_ahead(&t.wt, &t.base).unwrap_or(0);
+            if ahead > 0 {
+                let sha = crate::worktree::head(&t.wt.path)
+                    .map(|s| s.chars().take(8).collect::<String>())
+                    .unwrap_or_else(|| "unknown".to_string());
+                body.push_str(&format!(
+                    "\n\nUnlanded commits: {ahead} commit(s) ahead of `{}` on branch `{}` (HEAD `{sha}`).",
+                    t.base, t.wt.branch
+                ));
+            }
+        }
+        if let Some(note) = auto_bench_note {
+            body.push_str("\n\n");
+            body.push_str(note);
+        }
+        let id = quark_id.as_str();
+        let recovery_hint = match failure_class {
+            crate::adapter::cli::TurnFailureClass::HardQuota(_) => {
+                format!("Recovery: run `/unbench {id}` once quota/credits are restored, or `/reboot {id}` to restart the orchestrator.")
+            }
+            _ => {
+                format!("Recovery: run `/reboot {id}` to restart the orchestrator (or `/unbench {id}` if quota-benched).")
+            }
+        };
+        body.push_str("\n\n");
+        body.push_str(&recovery_hint);
+        body
     }
 
     /// Dispatch every pending quark turn CONCURRENTLY until the field has no pending
@@ -541,9 +657,16 @@ impl super::Engine {
         // the orchestrator's turn eventually completes.
         let mut mid_turn_dispatched: HashMap<QuarkId, HashSet<QuarkId>> = HashMap::new();
         // Tracks engine-level auto-retries per (quark, assignment) when a worktree-backed
-        // turn hits a transient stall/silence deadline or stream error, preserving its
-        // branch commits and continuing overnight work without stranding the run.
+        // or orchestrator turn hits a turn timeout, transient error, or stream error,
+        // preserving branch commits and continuing work without stranding the run.
         let mut turn_auto_retries: HashMap<(QuarkId, Option<ulid::Ulid>), AutoRetryState> = HashMap::new();
+        // Tracks bounded crash recoveries per (orchestrator, assignment) for unexpected
+        // `TurnFailureClass::Unknown` crashes (`MAX_ORCHESTRATOR_RECOVERY_RETRIES = 1`).
+        let mut orchestrator_crash_retries: HashMap<(QuarkId, Option<ulid::Ulid>), AutoRetryState> =
+            HashMap::new();
+        // Resumption context for an auto-retried or recovered turn, peeked during prompt
+        // preparation and consumed only once the retry dispatch commits.
+        let mut error_recovery_context: HashMap<QuarkId, ErrorRecoveryContext> = HashMap::new();
         // Tracks disabled/depleted seats already skipped silently for a `@team` broadcast
         // assignment so repeated poll ticks within the same run do not spam daemon logs.
         let mut skipped_broadcast_seats: HashSet<(QuarkId, ulid::Ulid)> = HashSet::new();
@@ -583,9 +706,12 @@ impl super::Engine {
                     dispatched_assignment.remove(&(target.clone(), Lane::Chat));
                     mid_turn_dispatched.remove(target);
                     // A force-restart is a deliberate human reset of this quark; an
-                    // interrupted task queued up before it must not silently resurface
-                    // on some unrelated later turn.
+                    // interrupted task or recovery context queued up before it must
+                    // not silently resurface on some unrelated later turn.
                     interrupted_task.remove(target);
+                    error_recovery_context.remove(target);
+                    turn_auto_retries.retain(|(id, _), _| id != target);
+                    orchestrator_crash_retries.retain(|(id, _), _| id != target);
                 }
 
                 // Mid-turn live delegation: if an in-flight orchestrator streamed
@@ -644,6 +770,7 @@ impl super::Engine {
                     driver: Option<Driver>,
                     branch_assignment: Option<ulid::Ulid>,
                     resuming_interrupted: bool,
+                    resuming_error_recovery: bool,
                 }
                 let mut ready_candidates: Vec<ReadyCandidate> = Vec::new();
                 let pending = self.pending_targets(&events);
@@ -668,6 +795,7 @@ impl super::Engine {
                     let mut driver =
                         self.driver_for(&events, &target, fallback_task.as_ref().map(|t| t.task.as_str()));
                     let resuming_interrupted = interrupted_task.contains_key(&target);
+                    let resuming_error_recovery = error_recovery_context.contains_key(&target);
                     // A message arrived mid-turn ADDS work, it does not replace it
                     // (Task 3 of `.hadron/docs/plans/2026-08-02-fonts-tools-
                     // orchestrator.md`): if this quark still owes an interrupted task,
@@ -680,6 +808,17 @@ impl super::Engine {
                         (driver.as_mut(), interrupted_task.get(&target))
                     {
                         d.task = crate::adapter::prompt::frame_interrupted_resumption(old_task, &d.task);
+                    }
+                    if let (Some(d), Some(ctx)) =
+                        (driver.as_mut(), error_recovery_context.get(&target))
+                    {
+                        d.task = crate::adapter::prompt::frame_error_recovery_resumption(
+                            &d.task,
+                            &ctx.err_summary,
+                            ctx.attempt,
+                            ctx.max_attempts,
+                            ctx.is_timeout,
+                        );
                     }
                     let lane = self.lane_for(&events, &target, driver.as_ref());
 
@@ -890,10 +1029,11 @@ impl super::Engine {
                     }
 
                     // A `@team` broadcast fans out across the whole roster; disabled or
-                    // depleted seats that were NOT named explicitly should be skipped
-                    // silently instead of spamming `Status{Blocked}` and
-                    // `quota_depleted_skips` warnings into `field.jsonl`. Direct mentions
-                    // keep explicit `Blocked` + warning behavior.
+                    // depleted seats that were NOT named explicitly must not emit
+                    // `Status{Blocked}` or wake any quark. For depleted/benched seats,
+                    // emit a passive `Severity::Info` skip notice (backtick-wrapped so
+                    // `parse_all_addressees` wakes nobody) so `eval.rs` counts broadcast
+                    // skips accurately. Direct mentions keep explicit `Blocked` + warning.
                     let broadcast_assignment = driver.as_ref().and_then(|d| {
                         let is_human_broadcast = events.iter().any(|e| {
                             e.id == d.assignment && e.from == Actor::Human && e.to.is_none()
@@ -959,6 +1099,24 @@ impl super::Engine {
                                         target.as_str()
                                     ),
                                 );
+                                let target_tag = format!("`@{}`", target.as_str());
+                                let already_logged = events.iter().any(|e| {
+                                    e.from == Actor::Gluon
+                                        && e.answers == Some(assign_id)
+                                        && matches!(&e.kind, Kind::Message { body } if body.contains(&target_tag) && body.contains("Skipped depleted/benched"))
+                                });
+                                if !already_logged {
+                                    let body = format!(
+                                        "Skipped depleted/benched `@{}` on `@team` broadcast ({reason}).",
+                                        target.as_str(),
+                                    );
+                                    self.append(
+                                        Event::new(Actor::Gluon, None, Kind::Message { body })
+                                            .with_severity(hadron_lattice::Severity::Info)
+                                            .answering(Some(assign_id)),
+                                    )
+                                    .await?;
+                                }
                             }
                             continue;
                         }
@@ -1155,7 +1313,7 @@ impl super::Engine {
                         // `provision_one` carries the WIP branch commits forward onto the new
                         // assignment branch and gates once when the resumed work completes.
                         let wt_dir = crate::worktree::trees_dir(&root).join(target.as_str());
-                        if !resuming_interrupted && wt_dir.exists() {
+                        if !resuming_interrupted && !resuming_error_recovery && wt_dir.exists() {
                             if let Some(old_branch) = crate::worktree::current_branch(&wt_dir) {
                                 let new_branch = crate::worktree::branch_name(&target, &driver.assignment.to_string());
                                 if old_branch != new_branch {
@@ -1257,6 +1415,7 @@ impl super::Engine {
                         driver,
                         branch_assignment,
                         resuming_interrupted,
+                        resuming_error_recovery,
                     });
                 }
 
@@ -1350,7 +1509,7 @@ impl super::Engine {
                             let root_c = root.clone();
                             let field_c = self.field_path.clone();
                             let target_c = cand.target.clone();
-                            let carry = cand.resuming_interrupted;
+                            let carry = cand.resuming_interrupted || cand.resuming_error_recovery;
                             let res = tokio::task::spawn_blocking(move || {
                                 provision_one(root_c, field_c, target_c, assignment, carry)
                             })
@@ -1377,7 +1536,7 @@ impl super::Engine {
                                 let root_c = root.clone();
                                 let field_c = self.field_path.clone();
                                 let target_c = cand.target.clone();
-                                let carry = cand.resuming_interrupted;
+                                let carry = cand.resuming_interrupted || cand.resuming_error_recovery;
                                 let assignment = cand
                                     .branch_assignment
                                     .unwrap_or_else(|| {
@@ -1450,6 +1609,7 @@ impl super::Engine {
                         driver,
                         branch_assignment: _,
                         resuming_interrupted: _,
+                        resuming_error_recovery: _,
                     } = cand;
                     let mut tree: Option<TurnTree> = None;
                     let mut git_diff = String::new();
@@ -1597,6 +1757,7 @@ impl super::Engine {
                     // but then hit an unrelated gate (exclusivity, energy, disabled)
                     // this same pass must keep its interrupted task for the next one.
                     interrupted_task.remove(&target);
+                    error_recovery_context.remove(&target);
                     in_flight.insert((target, lane));
                     exchanges += 1;
                     spawned_any = true;
@@ -1686,6 +1847,8 @@ impl super::Engine {
                         cancel_requested.remove(&(target.clone(), lane));
                         dispatched_at_len.remove(&(target.clone(), lane));
                         turn_auto_retries.remove(&(target.clone(), assignment));
+                        orchestrator_crash_retries.remove(&(target.clone(), assignment));
+                        error_recovery_context.remove(&target);
                         let dispatched = dispatched_assignment.remove(&(target.clone(), lane)).flatten();
                         // The graceful cancel's ordinary resolution: the transport honoured
                         // `session/cancel` and the turn returned normally with
@@ -1806,7 +1969,11 @@ impl super::Engine {
                             quark.lock().await.reset_session();
                         }
                         let err_str = format!("{err:#}");
-                        if should_auto_retry_turn_error(tree.is_some(), &err_str) {
+                        let failure_class = crate::adapter::cli::classify_turn_failure(&err_str);
+                        let is_orch = self.is_orchestrator(&target);
+                        let mut retry_stop: Option<AutoRetryDecision> = None;
+
+                        if should_auto_retry_turn_error(tree.is_some(), is_orch, &err_str) {
                             let decision = turn_auto_retries
                                 .entry((target.clone(), assignment))
                                 .or_default()
@@ -1832,11 +1999,35 @@ impl super::Engine {
                                         ),
                                     );
                                 }
-                                let retry_notice = format!(
-                                    "Quark `{}` hit a transient turn stall/error ({}); worktree checkpointed, session reset, and auto-retrying assignment (attempt {attempt_num}/{MAX_TURN_AUTO_RETRIES})…",
-                                    target.as_str(),
-                                    super::quote_paths(&err_str),
+                                let is_timeout = failure_class
+                                    == crate::adapter::cli::TurnFailureClass::TurnTimeout;
+                                error_recovery_context.insert(
+                                    target.clone(),
+                                    ErrorRecoveryContext {
+                                        err_summary: err_str.clone(),
+                                        attempt: attempt_num,
+                                        max_attempts: MAX_TURN_AUTO_RETRIES,
+                                        is_timeout,
+                                    },
                                 );
+                                let kind_label = if is_timeout {
+                                    "turn timeout/stall"
+                                } else {
+                                    "transient turn stall/error"
+                                };
+                                let retry_notice = if is_orch {
+                                    format!(
+                                        "Orchestrator `{}` hit a {kind_label} ({}); worktree checkpointed, session reset, and auto-retrying assignment (orchestrator recovery {attempt_num}/{MAX_TURN_AUTO_RETRIES})…",
+                                        target.as_str(),
+                                        super::quote_paths(&err_str),
+                                    )
+                                } else {
+                                    format!(
+                                        "Quark `{}` hit a {kind_label} ({}); worktree checkpointed, session reset, and auto-retrying assignment (attempt {attempt_num}/{MAX_TURN_AUTO_RETRIES})…",
+                                        target.as_str(),
+                                        super::quote_paths(&err_str),
+                                    )
+                                };
                                 let _ = self
                                     .append(
                                         Event::new(
@@ -1849,7 +2040,59 @@ impl super::Engine {
                                     .await;
                                 continue;
                             }
+                            retry_stop = Some(decision);
+                        } else if is_orch
+                            && failure_class == crate::adapter::cli::TurnFailureClass::Unknown
+                        {
+                            let decision = orchestrator_crash_retries
+                                .entry((target.clone(), assignment))
+                                .or_default()
+                                .decide_with_limit(
+                                    &err_str,
+                                    std::time::Instant::now(),
+                                    MAX_ORCHESTRATOR_RECOVERY_RETRIES,
+                                );
+                            if let AutoRetryDecision::Retry(attempt_num) = decision {
+                                exchanges = exchanges.saturating_sub(1);
+                                if let Some(t) = tree.as_ref() {
+                                    let _ = crate::worktree::checkpoint_atomic_step(
+                                        &t.wt.path,
+                                        &target,
+                                        &format!(
+                                            "WIP checkpoint before orchestrator crash recovery {attempt_num}/{MAX_ORCHESTRATOR_RECOVERY_RETRIES}"
+                                        ),
+                                    );
+                                }
+                                error_recovery_context.insert(
+                                    target.clone(),
+                                    ErrorRecoveryContext {
+                                        err_summary: err_str.clone(),
+                                        attempt: attempt_num,
+                                        max_attempts: MAX_ORCHESTRATOR_RECOVERY_RETRIES,
+                                        is_timeout: false,
+                                    },
+                                );
+                                let recovery_notice = format!(
+                                    "Orchestrator `{}` crashed unexpectedly ({}); worktree checkpointed, session reset, and recovering assignment (orchestrator recovery {attempt_num}/{MAX_ORCHESTRATOR_RECOVERY_RETRIES})…",
+                                    target.as_str(),
+                                    super::quote_paths(&err_str),
+                                );
+                                let _ = self
+                                    .append(
+                                        Event::new(
+                                            Actor::Gluon,
+                                            None,
+                                            Kind::Message { body: recovery_notice },
+                                        )
+                                        .with_severity(hadron_lattice::Severity::Warning),
+                                    )
+                                    .await;
+                                continue;
+                            }
+                            retry_stop = Some(decision);
                         }
+
+                        error_recovery_context.remove(&target);
                         if let Some(t) = tree.as_ref() {
                             let _ = crate::worktree::checkpoint_atomic_step(
                                 &t.wt.path,
@@ -1859,11 +2102,23 @@ impl super::Engine {
                         }
                         let auto_bench_note = self.auto_bench_on_hard_quota(&target, &err_str);
                         let err_to = self.orchestrator_id().filter(|orch_id| orch_id != &target);
-                        let mut err_msg = self.format_error_message(&target, &err);
-                        if let Some(note) = auto_bench_note {
-                            err_msg.push_str("\n\n");
-                            err_msg.push_str(&note);
-                        }
+                        let err_msg = if is_orch {
+                            self.format_orchestrator_halt_message(
+                                &target,
+                                failure_class,
+                                retry_stop.as_ref(),
+                                &err_str,
+                                tree.as_ref(),
+                                auto_bench_note.as_deref(),
+                            )
+                        } else {
+                            let mut msg = self.format_error_message(&target, &err);
+                            if let Some(note) = auto_bench_note {
+                                msg.push_str("\n\n");
+                                msg.push_str(&note);
+                            }
+                            msg
+                        };
                         if let Err(io_err) = self
                             .append(
                                 Event::new(Actor::Gluon, err_to, Kind::Message { body: err_msg })
@@ -3147,19 +3402,27 @@ mod tests {
     #[test]
     fn should_auto_retry_turn_error_excludes_model_capacity_errors() {
         let cap_stream_err = "quark stream failed with error steps: API error (attempt 3): transport error (Unavailable, HTTP 503): No capacity available for model gemini-4-neon-high on the server: UNAVAILABLE (code 503): No capacity available for model gemini-4-neon-high on the server";
-        assert!(!should_auto_retry_turn_error(true, cap_stream_err));
-        assert!(!should_auto_retry_turn_error(true, "model overloaded"));
-        assert!(!should_auto_retry_turn_error(true, "Quota exceeded for model"));
+        assert!(!should_auto_retry_turn_error(true, false, cap_stream_err));
+        assert!(!should_auto_retry_turn_error(true, true, "model overloaded"));
+        assert!(!should_auto_retry_turn_error(true, true, "Quota exceeded for model"));
         assert!(should_auto_retry_turn_error(
             true,
+            false,
             "quark stream failed with error steps: gRPC EOF"
         ));
-        assert!(should_auto_retry_turn_error(true, "429 Too Many Requests"));
-        assert!(!should_auto_retry_turn_error(false, "429 Too Many Requests"));
+        assert!(should_auto_retry_turn_error(true, false, "429 Too Many Requests"));
+        assert!(!should_auto_retry_turn_error(false, false, "429 Too Many Requests"));
+        assert!(should_auto_retry_turn_error(false, true, "429 Too Many Requests"));
+
+        let agy_print_timeout = r#"agy exited with 3: [agy] print timeout after 29m0s with 1 background task(s) still running; terminating them
+AGY_ERROR: {"short_error":"print timeout after 29m0s while the agent was waiting on 1 background task(s)","status":"DEADLINE_EXCEEDED","retryable":false,"reason":"print_timeout"}"#;
+        assert!(should_auto_retry_turn_error(false, true, agy_print_timeout));
+        assert!(should_auto_retry_turn_error(true, false, agy_print_timeout));
+
         let agy_credit_err = "quark stream failed with error steps: agy exited with 3: error: Your AI credits balance is too low to continue.\nAGY_ERROR: {\"status\":\"RESOURCE_EXHAUSTED\",\"error_code\":429,\"retryable\":false}";
-        assert!(!should_auto_retry_turn_error(true, agy_credit_err));
+        assert!(!should_auto_retry_turn_error(true, true, agy_credit_err));
         let non_retryable_stream_err = "quark stream failed with error steps: AGY_ERROR: {\"status\":\"INVALID_ARGUMENT\",\"retryable\":false}";
-        assert!(!should_auto_retry_turn_error(true, non_retryable_stream_err));
+        assert!(!should_auto_retry_turn_error(true, true, non_retryable_stream_err));
     }
 
     #[test]
@@ -3321,7 +3584,22 @@ mod tests {
                     && e.severity == Some(hadron_lattice::Severity::Warning)
                     && matches!(&e.kind, Kind::Message { body } if body.contains("is depleted/benched"))
             }),
-            "@team broadcast must not emit quota_depleted_skips warning: {events:?}"
+            "@team broadcast must not emit Warning quota_depleted_skips alert: {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| {
+                e.from == Actor::Gluon
+                    && e.severity == Some(hadron_lattice::Severity::Info)
+                    && e.answers == Some(broadcast.id)
+                    && matches!(&e.kind, Kind::Message { body } if body.contains("Skipped depleted/benched") && body.contains("`@worker-depleted`"))
+            }),
+            "@team broadcast must emit passive Info skip marker for eval telemetry: {events:?}"
+        );
+        assert_eq!(
+            crate::eval::evaluate_field_events(&events, &engine.roster, &[])
+                .reliability
+                .quota_depleted_skips,
+            1
         );
 
         // Directly naming a disabled or depleted seat (even alongside @team) preserves Blocked + warning.
@@ -3358,6 +3636,12 @@ mod tests {
                     && matches!(&e.kind, Kind::Message { body } if body.contains("worker-depleted") && body.contains("is depleted/benched"))
             }),
             "directly naming a depleted seat must still emit Gluon warning"
+        );
+        assert_eq!(
+            crate::eval::evaluate_field_events(&events_after, &engine.roster, &[])
+                .reliability
+                .quota_depleted_skips,
+            2
         );
     }
 
@@ -3396,12 +3680,14 @@ mod tests {
         let orch = QuarkId::new("orch");
         let w_hard = QuarkId::new("cli-agy-2");
         let w_default_dur = QuarkId::new("cli-agy-3");
+        let w_credits = QuarkId::new("cli-agy-credits");
         let w_429 = QuarkId::new("w-429");
         let w_tpm = QuarkId::new("w-tpm");
         let w_503 = QuarkId::new("w-503");
 
         let hard_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let default_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let credits_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let c429 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ctpm = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let c503 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3417,11 +3703,16 @@ mod tests {
                 Box::new(ErrorQuark {
                     id: w_hard.clone(),
                     calls: hard_calls.clone(),
-                    error_msg: "Your AI credits balance is too low to continue. Resets in 6 days and 30 min.".to_string(),
+                    error_msg: "You've hit your weekly limit. Resets in 6 days and 30 min.".to_string(),
                 }),
                 Box::new(ErrorQuark {
                     id: w_default_dur.clone(),
                     calls: default_calls.clone(),
+                    error_msg: "Usage limit exceeded.".to_string(),
+                }),
+                Box::new(ErrorQuark {
+                    id: w_credits.clone(),
+                    calls: credits_calls.clone(),
                     error_msg: "Your AI credits balance is too low to continue.".to_string(),
                 }),
                 Box::new(ErrorQuark {
@@ -3443,7 +3734,7 @@ mod tests {
             16,
         );
 
-        for target in [&w_hard, &w_default_dur, &w_429, &w_tpm, &w_503] {
+        for target in [&w_hard, &w_default_dur, &w_credits, &w_429, &w_tpm, &w_503] {
             crate::field::append_event(
                 &field,
                 &Event::new(
@@ -3464,6 +3755,7 @@ mod tests {
         let now = chrono::Utc::now();
         let cd_hard = hadron_lattice::quota::active_cooldown(&quota_dir, &w_hard, now)
             .expect("hard quota error must auto-bench");
+        assert!(!cd_hard.sticky);
         let rem_hard = (cd_hard.until - now).num_seconds();
         assert!(
             (6 * 86_400 + 29 * 60..=6 * 86_400 + 31 * 60).contains(&rem_hard),
@@ -3471,13 +3763,23 @@ mod tests {
         );
 
         let cd_default = hadron_lattice::quota::active_cooldown(&quota_dir, &w_default_dur, now)
-            .expect("hard quota without reset window must auto-bench with 6h default");
+            .expect("rolling hard quota without reset window must auto-bench with 6h default");
+        assert!(!cd_default.sticky);
         let rem_default = (cd_default.until - now).num_seconds();
         let expected_default = hadron_lattice::quota::DEFAULT_HARD_QUOTA_COOLDOWN_SECS as i64;
         assert!(
             (expected_default - 60..=expected_default + 60).contains(&rem_default),
             "expected ~6h default cooldown, got {rem_default}s"
         );
+
+        // Credit exhaustion must produce a sticky cooldown that remains active past any window.
+        let cd_credits = hadron_lattice::quota::active_cooldown(
+            &quota_dir,
+            &w_credits,
+            now + chrono::Duration::days(365),
+        )
+        .expect("credit exhaustion must create a sticky cooldown");
+        assert!(cd_credits.sticky);
 
         // Transient 429, TPM, and 503 capacity errors must NEVER auto-bench.
         for transient in [&w_429, &w_tpm, &w_503] {
@@ -3493,14 +3795,12 @@ mod tests {
             );
         }
 
-        assert_eq!(
-            engine.roster.iter().find(|c| c.id == w_hard).unwrap().energy,
-            hadron_lattice::EnergyState::Depleted
-        );
-        assert_eq!(
-            engine.roster.iter().find(|c| c.id == w_default_dur).unwrap().energy,
-            hadron_lattice::EnergyState::Depleted
-        );
+        for benched in [&w_hard, &w_default_dur, &w_credits] {
+            assert_eq!(
+                engine.roster.iter().find(|c| &c.id == benched).unwrap().energy,
+                hadron_lattice::EnergyState::Depleted
+            );
+        }
 
         let events = read_events(&field).unwrap();
         let hard_notice = events
@@ -3518,9 +3818,24 @@ mod tests {
         assert!(hard_notice.contains("6d 30m"), "{hard_notice}");
         assert!(hard_notice.contains("/unbench cli-agy-2"), "{hard_notice}");
 
+        let credits_notice = events
+            .iter()
+            .find_map(|e| match (&e.from, e.severity, &e.kind) {
+                (Actor::Gluon, Some(hadron_lattice::Severity::Error), Kind::Message { body })
+                    if body.contains("cli-agy-credits") =>
+                {
+                    Some(body.as_str())
+                }
+                _ => None,
+            })
+            .expect("error notice for cli-agy-credits");
+        assert!(credits_notice.contains("sticky"), "{credits_notice}");
+        assert!(credits_notice.contains("/unbench cli-agy-credits"), "{credits_notice}");
+
         // Subsequent @team broadcast skips the auto-benched seats without exciting them again.
         let before_hard_calls = hard_calls.load(std::sync::atomic::Ordering::SeqCst);
         let before_default_calls = default_calls.load(std::sync::atomic::Ordering::SeqCst);
+        let before_credits_calls = credits_calls.load(std::sync::atomic::Ordering::SeqCst);
         crate::field::append_event(
             &field,
             &Event::new(
@@ -3544,5 +3859,398 @@ mod tests {
             default_calls.load(std::sync::atomic::Ordering::SeqCst),
             before_default_calls
         );
+        assert_eq!(
+            credits_calls.load(std::sync::atomic::Ordering::SeqCst),
+            before_credits_calls
+        );
+    }
+
+    fn init_temp_git_repo() -> tempfile::TempDir {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        for args in [
+            ["init", "-b", "main"].as_slice(),
+            ["config", "user.email", "test@hadron.dev"].as_slice(),
+            ["config", "user.name", "Test"].as_slice(),
+        ] {
+            assert!(hadron_lattice::wsl::git_command(root)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        }
+        std::fs::write(root.join("README.md"), "init\n").unwrap();
+        for args in [
+            ["add", "README.md"].as_slice(),
+            ["commit", "-m", "init"].as_slice(),
+        ] {
+            assert!(hadron_lattice::wsl::git_command(root)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        }
+        repo
+    }
+
+    #[tokio::test]
+    async fn orchestrator_print_timeout_auto_retries_with_resumption_and_succeeds() {
+        struct PrintTimeoutOnceOrch {
+            id: QuarkId,
+            calls: usize,
+            resets: Arc<std::sync::atomic::AtomicUsize>,
+            tasks: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Quark for PrintTimeoutOnceOrch {
+            fn id(&self) -> QuarkId {
+                self.id.clone()
+            }
+            fn flavor(&self) -> Flavor {
+                Flavor::Orchestrator
+            }
+            fn energy(&self) -> hadron_lattice::EnergyState {
+                hadron_lattice::EnergyState::Available
+            }
+            fn reset_session(&mut self) {
+                self.resets
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            async fn excite(
+                &mut self,
+                turn: hadron_lattice::Projection,
+            ) -> anyhow::Result<TurnOutcome> {
+                self.calls += 1;
+                self.tasks.lock().unwrap().push(turn.task.clone());
+                if self.calls == 1 {
+                    std::fs::write(turn.cwd.join("wip.txt"), "before print timeout").unwrap();
+                    anyhow::bail!(
+                        "agy exited with 3: [agy] print timeout after 29m0s with 1 background task(s) still running\n\
+                         AGY_ERROR: {{\"short_error\":\"print timeout after 29m0s while the agent was waiting on 1 background task(s)\",\"status\":\"DEADLINE_EXCEEDED\",\"retryable\":false,\"reason\":\"print_timeout\"}}"
+                    );
+                }
+                assert!(
+                    turn.cwd.join("wip.txt").exists(),
+                    "WIP checkpoint must survive print_timeout auto-retry"
+                );
+                std::fs::write(turn.cwd.join("final.txt"), "done after resume").unwrap();
+                Ok(TurnOutcome {
+                    message: Some("Completed after print_timeout recovery".into()),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let repo = init_temp_git_repo();
+        let root = repo.path().to_path_buf();
+
+        std::fs::create_dir_all(root.join(".hadron")).unwrap();
+        let field = root.join(".hadron").join("field.jsonl");
+        let orch = QuarkId::new("cli-agy");
+        crate::field::append_event(
+            &field,
+            &Event::new(
+                Actor::Human,
+                None,
+                Kind::Message {
+                    body: "@cli-agy ship release".to_string(),
+                },
+            ),
+        )
+        .unwrap();
+
+        let resets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tasks = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut engine = Engine::new(
+            field.clone(),
+            vec![Box::new(PrintTimeoutOnceOrch {
+                id: orch.clone(),
+                calls: 0,
+                resets: Arc::clone(&resets),
+                tasks: Arc::clone(&tasks),
+            })],
+            8,
+        )
+        .with_git(root.clone());
+
+        engine
+            .run_until_quiesce()
+            .await
+            .expect("print_timeout on orchestrator must auto-retry and succeed");
+
+        assert!(resets.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        let recorded = tasks.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2, "expected initial + 1 retry turn: {recorded:?}");
+        assert!(
+            recorded[1].contains("timed out (recovery attempt 1/2)"),
+            "resumed turn must carry timeout recovery framing: {}",
+            recorded[1]
+        );
+        assert!(
+            recorded[1].contains("gh run watch"),
+            "resumed turn must warn against blocking gh run watch: {}",
+            recorded[1]
+        );
+        assert!(recorded[1].contains("ship release"));
+
+        let events = read_events(&field).unwrap();
+        let report = crate::eval::evaluate_field_events(&events, &engine.roster, &[]);
+        assert_eq!(report.reliability.orchestrator_recoveries, 1);
+        assert_eq!(report.reliability.orchestrator_halts, 0);
+        assert_eq!(report.reliability.stream_error_retries, 1);
+    }
+
+    #[tokio::test]
+    async fn orchestrator_print_timeout_auto_retries_even_without_git_tree() {
+        struct NoTreeTimeoutOrch {
+            id: QuarkId,
+            calls: usize,
+            tasks: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Quark for NoTreeTimeoutOrch {
+            fn id(&self) -> QuarkId {
+                self.id.clone()
+            }
+            fn flavor(&self) -> Flavor {
+                Flavor::Orchestrator
+            }
+            fn energy(&self) -> hadron_lattice::EnergyState {
+                hadron_lattice::EnergyState::Available
+            }
+            async fn excite(
+                &mut self,
+                turn: hadron_lattice::Projection,
+            ) -> anyhow::Result<TurnOutcome> {
+                self.calls += 1;
+                self.tasks.lock().unwrap().push(turn.task);
+                if self.calls == 1 {
+                    anyhow::bail!(
+                        "AGY_ERROR: {{\"status\":\"DEADLINE_EXCEEDED\",\"retryable\":false,\"reason\":\"print_timeout\",\"short_error\":\"print timeout after 29m0s\"}}"
+                    );
+                }
+                Ok(TurnOutcome {
+                    message: Some("Recovered without git tree".into()),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let field = dir.path().join("field.jsonl");
+        let orch = QuarkId::new("cli-agy");
+        crate::field::append_event(
+            &field,
+            &Event::new(
+                Actor::Human,
+                None,
+                Kind::Message {
+                    body: "@cli-agy summarize status".to_string(),
+                },
+            ),
+        )
+        .unwrap();
+
+        let tasks = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut engine = Engine::new(
+            field.clone(),
+            vec![Box::new(NoTreeTimeoutOrch {
+                id: orch,
+                calls: 0,
+                tasks: Arc::clone(&tasks),
+            })],
+            8,
+        );
+        engine
+            .run_until_quiesce()
+            .await
+            .expect("orchestrator without git tree must still auto-retry print_timeout");
+        let recorded = tasks.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded[1].contains("timed out (recovery attempt 1/2)"));
+    }
+
+    #[tokio::test]
+    async fn orchestrator_unknown_crash_recovers_once_then_halts_with_unlanded_commits_and_commands() {
+        struct AlwaysCrashOrch {
+            id: QuarkId,
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+            tasks: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Quark for AlwaysCrashOrch {
+            fn id(&self) -> QuarkId {
+                self.id.clone()
+            }
+            fn flavor(&self) -> Flavor {
+                Flavor::Orchestrator
+            }
+            fn energy(&self) -> hadron_lattice::EnergyState {
+                hadron_lattice::EnergyState::Available
+            }
+            async fn excite(
+                &mut self,
+                turn: hadron_lattice::Projection,
+            ) -> anyhow::Result<TurnOutcome> {
+                let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                self.tasks.lock().unwrap().push(turn.task);
+                if n == 1 {
+                    std::fs::write(turn.cwd.join("stranded.txt"), "unlanded work").unwrap();
+                    anyhow::bail!("unexpected signal 11 crash");
+                }
+                anyhow::bail!("second distinct crash: exit code 137");
+            }
+        }
+
+        let repo = init_temp_git_repo();
+        let root = repo.path().to_path_buf();
+
+        std::fs::create_dir_all(root.join(".hadron")).unwrap();
+        let field = root.join(".hadron").join("field.jsonl");
+        let orch = QuarkId::new("cli-agy");
+        crate::field::append_event(
+            &field,
+            &Event::new(
+                Actor::Human,
+                None,
+                Kind::Message {
+                    body: "@cli-agy coordinate wave".to_string(),
+                },
+            ),
+        )
+        .unwrap();
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tasks = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut engine = Engine::new(
+            field.clone(),
+            vec![Box::new(AlwaysCrashOrch {
+                id: orch.clone(),
+                calls: Arc::clone(&calls),
+                tasks: Arc::clone(&tasks),
+            })],
+            8,
+        )
+        .with_git(root);
+
+        assert!(
+            engine.run_until_quiesce().await.is_err(),
+            "second crash after MAX_ORCHESTRATOR_RECOVERY_RETRIES=1 must halt"
+        );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "expected initial attempt + 1 bounded crash recovery"
+        );
+        let recorded = tasks.lock().unwrap().clone();
+        assert!(
+            recorded[1].contains("failed unexpectedly (recovery attempt 1/1)"),
+            "recovered attempt must inject crash recovery framing: {}",
+            recorded[1]
+        );
+
+        let events = read_events(&field).unwrap();
+        let halt_notice = events
+            .iter()
+            .find_map(|e| match (&e.from, e.severity, &e.kind) {
+                (Actor::Gluon, Some(hadron_lattice::Severity::Error), Kind::Message { body })
+                    if body.contains("ORCHESTRATOR HALTED — SWARM STOPPED") =>
+                {
+                    Some(body.as_str())
+                }
+                _ => None,
+            })
+            .expect("must emit ORCHESTRATOR HALTED — SWARM STOPPED notice");
+        assert!(halt_notice.contains("Exhausted (Unknown)"), "{halt_notice}");
+        assert!(halt_notice.contains("Unlanded commits: 1 commit(s) ahead of `main`"), "{halt_notice}");
+        assert!(halt_notice.contains("/reboot cli-agy"), "{halt_notice}");
+
+        let report = crate::eval::evaluate_field_events(&events, &engine.roster, &[]);
+        assert_eq!(report.reliability.orchestrator_recoveries, 1);
+        assert_eq!(report.reliability.orchestrator_halts, 1);
+    }
+
+    #[tokio::test]
+    async fn orchestrator_hard_quota_halts_immediately_with_sticky_bench_and_halt_notice() {
+        struct CreditsOrch {
+            id: QuarkId,
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl Quark for CreditsOrch {
+            fn id(&self) -> QuarkId {
+                self.id.clone()
+            }
+            fn flavor(&self) -> Flavor {
+                Flavor::Orchestrator
+            }
+            fn energy(&self) -> hadron_lattice::EnergyState {
+                hadron_lattice::EnergyState::Available
+            }
+            async fn excite(
+                &mut self,
+                _turn: hadron_lattice::Projection,
+            ) -> anyhow::Result<TurnOutcome> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("Your AI credits balance is too low to continue.")
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let field = dir.path().join(".hadron").join("field.jsonl");
+        std::fs::create_dir_all(field.parent().unwrap()).unwrap();
+        let orch = QuarkId::new("cli-agy");
+        crate::field::append_event(
+            &field,
+            &Event::new(
+                Actor::Human,
+                None,
+                Kind::Message {
+                    body: "@cli-agy start".to_string(),
+                },
+            ),
+        )
+        .unwrap();
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut engine = Engine::new(
+            field.clone(),
+            vec![Box::new(CreditsOrch {
+                id: orch,
+                calls: Arc::clone(&calls),
+            })],
+            8,
+        );
+
+        assert!(engine.run_until_quiesce().await.is_err());
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "hard quota on orchestrator must never retry"
+        );
+
+        let events = read_events(&field).unwrap();
+        let halt_notice = events
+            .iter()
+            .find_map(|e| match (&e.from, e.severity, &e.kind) {
+                (Actor::Gluon, Some(hadron_lattice::Severity::Error), Kind::Message { body })
+                    if body.contains("ORCHESTRATOR HALTED — SWARM STOPPED") =>
+                {
+                    Some(body.as_str())
+                }
+                _ => None,
+            })
+            .expect("must emit ORCHESTRATOR HALTED notice");
+        assert!(halt_notice.contains("HardQuota(CreditsExhausted)"), "{halt_notice}");
+        assert!(halt_notice.contains("/unbench cli-agy"), "{halt_notice}");
+        assert!(halt_notice.contains("/reboot cli-agy"), "{halt_notice}");
+
+        let report = crate::eval::evaluate_field_events(&events, &engine.roster, &[]);
+        assert_eq!(report.reliability.orchestrator_recoveries, 0);
+        assert_eq!(report.reliability.orchestrator_halts, 1);
     }
 }

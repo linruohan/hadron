@@ -23,6 +23,47 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.99",
+        date: Some("2026-12-14"),
+        added: &[
+            "On-Disk Caching & Instant Startup Hydration for Visualizer > Features (hadron-chamber): Extended VisualizerGraphsDiskCache (.hadron/cache/visualizer_graphs.json) with backwards-compatible feature_fingerprint and CachedFeatureGraph persistence, serialized cache saves via visualizer_cache_io_lock(), hydrated cached_feature_graph immediately on launch in warm_visualizer_graphs Phase 1, and persisted background/manual refreshes via CachedFeatureGraph::build_and_save",
+        ],
+        changed: &[],
+        fixed: &[
+            "Top-Aligned Mission > Artifacts Empty State (hadron-chamber): Removed the centered flex_1 wrapper around widgets::empty_state in render_artifacts_rail so No Shared Artifacts sits cleanly at the top of the panel matching sibling tabs",
+        ],
+    },
+    Release {
+        version: "0.33.98",
+        date: Some("2026-12-14"),
+        added: &[
+            "Typed TurnFailureClass, Resumable print_timeout Auto-Retry & Orchestrator Crash Recovery (hadron-gluon): Added TurnFailureClass (HardQuota > ModelCapacity > TurnTimeout > NonRetryable > TransientRetryable > Unknown), frame_error_recovery_resumption, resumable TurnTimeout auto-retry for worktree and orchestrator turns, bounded Unknown crash recovery (1 retry), ORCHESTRATOR HALTED diagnostics with unlanded commits and /reboot or /unbench guidance, and eval recovery/halt telemetry",
+        ],
+        changed: &[
+            "Parallel Linux CI Split & Non-Blocking Release Verification (ci.yml, hadron-gluon): Split Linux CI into parallel headless-and-backend and linux-gui jobs with isolated Rust caches preserving every check, and updated release.md to require non-blocking gh run list/view checks instead of blocking gh run watch",
+        ],
+        fixed: &[
+            "Startup & Periodic GitHub Title Bar Badge Auto-Refresh (hadron-chamber): Added should_auto_refresh_github, in-flight/cadence tracking, remote-change reset, and github_monitor_pill_spec so GitHub security alerts, failed Actions, open issues, and open PRs load automatically off-thread at launch without opening Git > Remote & Issues",
+        ],
+    },
+    Release {
+        version: "0.33.97",
+        date: Some("2026-12-14"),
+        added: &[
+            "Context-Aware Inspector Ctrl+F Search & Escape Dismissal (hadron-chamber): Added FindTarget routing so Ctrl+F focuses the active Inspector rail search input across Files, Git subtabs, Artifacts, and Visualizer modes while preserving Chat/Log find and Terminal pass-through, with Esc clearing active inspector queries",
+            "Sticky Billing/Credit-Exhaustion Benching & Broadcast Skip Telemetry (hadron-lattice, hadron-gluon, hadron-chamber): Added HardQuotaKind::CreditsExhausted and backwards-compatible schema-v1 CooldownEntry::sticky benches cleared via /unbench, BENCHED STICKY badges, and broadcast depleted-skip counting in eval",
+            "GPUI Canvas Sizing Guard, Stale Pre-HEAD Evidence Audit & Windows Check Script (hadron-gatekeeper, hadron-gluon, scripts/): Added CanvasSizingTracker to InvariantLinter, ClaimVerdict::StaleEvidence using HEAD author time + 120s commit grace in engine/merge.rs, and one-command scripts/check-windows.sh",
+        ],
+        changed: &[
+            "Windowed Mission Time Travel Scrubber & SSOT widgets.rs Scanner (hadron-chamber): Bounded time_travel_inspector to an 80-event window with Earlier/Later/Latest controls and opaque Jump to Live hover, and unified widgets.rs source guards onto string-literal-stripping strip_comments_and_string_literals across all render chrome",
+            "Linux GUI CI Coverage & Synchronized Release Skill (ci.yml, hadron-gluon): Added Ubuntu GUI deps and --features gui check/lib tests with 35m job timeouts to CI, and aligned release.md on releases.rs, verbatim tags, post-edit full gates, and post-push CI checks",
+        ],
+        fixed: &[
+            "GitHub CI Installer Test SIGPIPE Race (tests/, install.sh): Replaced pipe-to-grep-q under set -euo pipefail with stdout capture in test_install_script.sh and test_install_ps1.sh, added 20x pipe stress coverage, and added HADRON_LATEST_URL offline --latest support",
+            "Global Alt+Shift+Left/Right Keybinding Collision (hadron-chamber): Rebound global NextGitSubtab/PrevGitSubtab to Alt+]/Alt+[ to unshadow NextRosterTab/PrevRosterTab, updated SHORTCUT_GROUPS and docs/commands.md, and added duplicate keybinding regression coverage",
+        ],
+    },
+    Release {
         version: "0.33.96",
         date: Some("2026-12-13"),
         added: &[
