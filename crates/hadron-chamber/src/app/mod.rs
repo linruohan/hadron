@@ -158,6 +158,8 @@ pub struct EvalBaselineComparison {
     pub reliability_per_session_delta: f64,
     pub turn_errors_per_session_delta: f64,
     pub worktree_errors_per_session_delta: f64,
+    pub orchestrator_halts_per_session_delta: f64,
+    pub audit_blocks_per_session_delta: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3614,7 +3616,12 @@ mod tests {
     #[test]
     fn every_reproject_call_goes_through_sync_view() {
         let files: &[(&str, &str)] = &[
-            ("actions.rs", include_str!("actions.rs")),
+            ("actions/mod.rs", include_str!("actions/mod.rs")),
+            ("actions/commands.rs", include_str!("actions/commands.rs")),
+            ("actions/sessions.rs", include_str!("actions/sessions.rs")),
+            ("actions/team.rs", include_str!("actions/team.rs")),
+            ("actions/eval_cmd.rs", include_str!("actions/eval_cmd.rs")),
+            ("actions/git_hooks.rs", include_str!("actions/git_hooks.rs")),
             ("reload.rs", include_str!("reload.rs")),
             ("input.rs", include_str!("input.rs")),
         ];
@@ -3623,8 +3630,8 @@ mod tests {
         assert_eq!(
             total, 1,
             "expected exactly one `self.reproject(` call (inside Chamber::sync_view) \
-             across actions.rs/reload.rs/input.rs, found {total} — a new or migrated call \
-             site must go through `sync_view` instead"
+             across actions/{{mod,commands,sessions,team,eval_cmd,git_hooks}}.rs/reload.rs/input.rs, found {total} — \
+             a new or migrated call site must go through `sync_view` instead"
         );
     }
 

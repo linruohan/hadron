@@ -18,6 +18,41 @@ fn invariant_note_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"notes/([a-zA-Z0-9_\-\.]+\.md)").expect("static regex"))
 }
 
+/// Per-line cap (in chars) for `.hadron/nucleus/features.md` routing rows and `Status` lines.
+///
+/// Single source of truth shared by `hadron-gatekeeper`, `hadron-forge`, and `hadron-gluon`.
+pub const FEATURE_ROW_MAX_CHARS: usize = 600;
+
+/// Whether one `features.md` line exceeds [`FEATURE_ROW_MAX_CHARS`].
+pub fn is_oversized_feature_row(line: &str) -> bool {
+    line.trim().chars().count() > FEATURE_ROW_MAX_CHARS
+}
+
+/// Return formatted labels (`<feature> (<chars> chars)`) for every `features.md` table row or
+/// `Status` line exceeding [`FEATURE_ROW_MAX_CHARS`].
+pub fn find_oversized_feature_rows(features_md: &str) -> Vec<String> {
+    features_md
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            l.starts_with('|')
+                || l.starts_with("- **Status**:")
+                || l.starts_with("**Status**:")
+        })
+        .filter(|l| is_oversized_feature_row(l))
+        .map(|l| {
+            let label = l
+                .trim_start_matches('|')
+                .split('|')
+                .next()
+                .unwrap_or("")
+                .replace("**", "");
+            let label: String = label.trim().chars().take(60).collect();
+            format!("{label} ({} chars)", l.chars().count())
+        })
+        .collect()
+}
+
 /// Health report returned by the Nucleus integrity linter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NucleusHealthReport {
@@ -26,14 +61,20 @@ pub struct NucleusHealthReport {
     pub budget_exceeded: bool,
     pub orphaned_notes: Vec<PathBuf>,
     pub broken_links: Vec<String>,
+    pub oversized_feature_rows: Vec<String>,
     pub total_notes: usize,
     pub indexed_notes: usize,
+    pub index_pointers: usize,
 }
 
 impl NucleusHealthReport {
-    /// Returns true if the nucleus is fully healthy (no broken links, no orphans, under budget).
+    /// Returns true if the nucleus is fully healthy (no broken links, no orphans,
+    /// no oversized `features.md` rows, and under budget).
     pub fn is_healthy(&self) -> bool {
-        !self.budget_exceeded && self.orphaned_notes.is_empty() && self.broken_links.is_empty()
+        !self.budget_exceeded
+            && self.orphaned_notes.is_empty()
+            && self.broken_links.is_empty()
+            && self.oversized_feature_rows.is_empty()
     }
 }
 
@@ -147,6 +188,7 @@ impl NucleusIntegrityLinter {
         let notes_dir = nucleus_dir.join("notes");
 
         let mut index_bytes = 0;
+        let mut index_pointers = 0;
         let mut referenced_notes = HashSet::new();
         let mut broken_links = Vec::new();
 
@@ -166,11 +208,13 @@ impl NucleusIntegrityLinter {
                     {
                         continue;
                     }
+                    let mut line_has_pointer = false;
                     for cap in re_md.captures_iter(trimmed) {
                         let rel_path = &cap[2];
                         if rel_path.contains('<') || rel_path.contains('>') {
                             continue;
                         }
+                        line_has_pointer = true;
                         let target_file = nucleus_dir.join(rel_path);
                         let note_filename = Path::new(rel_path)
                             .file_name()
@@ -187,6 +231,7 @@ impl NucleusIntegrityLinter {
                         if raw_slug.contains('<') || raw_slug.contains('>') {
                             continue;
                         }
+                        line_has_pointer = true;
                         let slug = raw_slug.strip_suffix(".md").unwrap_or(raw_slug).trim();
                         let note_filename = format!("{slug}.md");
                         let rel_path = format!("notes/{note_filename}");
@@ -198,6 +243,9 @@ impl NucleusIntegrityLinter {
                                 broken_links.push(rel_path);
                             }
                         }
+                    }
+                    if line_has_pointer {
+                        index_pointers += 1;
                     }
                 }
             }
@@ -295,14 +343,20 @@ impl NucleusIntegrityLinter {
         broken_links.sort();
         broken_links.dedup();
 
+        let oversized_feature_rows = std::fs::read_to_string(nucleus_dir.join("features.md"))
+            .map(|md| find_oversized_feature_rows(&md))
+            .unwrap_or_default();
+
         NucleusHealthReport {
             index_bytes,
             index_budget: self.byte_budget,
             budget_exceeded: index_bytes > self.byte_budget,
             orphaned_notes,
             broken_links,
+            oversized_feature_rows,
             total_notes: existing_notes.len(),
             indexed_notes: referenced_notes.len(),
+            index_pointers,
         }
     }
 }
@@ -376,6 +430,7 @@ mod tests {
         assert!(!report.budget_exceeded);
         assert_eq!(report.total_notes, 1);
         assert_eq!(report.indexed_notes, 1);
+        assert_eq!(report.index_pointers, 1);
     }
 
     #[test]
@@ -427,6 +482,27 @@ mod tests {
 
         assert_eq!(report.orphaned_notes.len(), 0);
         assert_eq!(report.broken_links, vec!["notes/missing-target.md".to_string()]);
+    }
+
+    #[test]
+    fn test_nucleus_linter_detects_oversized_features_md_rows() {
+        let dir = tempdir().unwrap();
+        let nucleus = dir.path();
+        std::fs::create_dir_all(nucleus.join("notes")).unwrap();
+        std::fs::write(nucleus.join("index.md"), "# Index\n").unwrap();
+
+        let big_desc = "x".repeat(FEATURE_ROW_MAX_CHARS);
+        let features = format!(
+            "| Feature | Description | Status | Entrypoints |\n|---|---|---|---|\n\
+             | **Compact** | Short row | Live | `a.rs` |\n\
+             | **Bloated Rail** | {big_desc} | Live | `b.rs` |\n"
+        );
+        std::fs::write(nucleus.join("features.md"), features).unwrap();
+
+        let report = NucleusIntegrityLinter::default_budget().lint(nucleus);
+        assert!(!report.is_healthy());
+        assert_eq!(report.oversized_feature_rows.len(), 1);
+        assert!(report.oversized_feature_rows[0].starts_with("Bloated Rail ("));
     }
 }
 

@@ -241,6 +241,49 @@ impl WorkspaceScan {
     }
 }
 
+pub(crate) fn reconcile_oversized_feature_rows_in_report(
+    report: &mut hadron_gatekeeper::RepoHealthReport,
+    features_md: Option<&str>,
+) -> bool {
+    let next = features_md
+        .map(hadron_gatekeeper::nucleus_linter::find_oversized_feature_rows)
+        .unwrap_or_default();
+    if report.nucleus_oversized_feature_rows == next {
+        return false;
+    }
+    let other_issues = report
+        .nucleus_issues
+        .saturating_sub(report.nucleus_oversized_feature_rows.len());
+    report.nucleus_oversized_feature_rows = next;
+    report.nucleus_issues = other_issues + report.nucleus_oversized_feature_rows.len();
+    report.healthy = report.is_healthy();
+    true
+}
+
+/// Apply a background `RepoHealthReport` snapshot when present, or reconcile
+/// `nucleus_oversized_feature_rows` on the existing report only when `features.md`
+/// changed since the previous poll.
+pub(crate) fn apply_repo_health_poll(
+    current: &mut Option<hadron_gatekeeper::RepoHealthReport>,
+    scanned: Option<hadron_gatekeeper::RepoHealthReport>,
+    features_md: Option<&str>,
+    features_md_changed: bool,
+) -> bool {
+    if let Some(health) = scanned {
+        if current.as_ref() != Some(&health) {
+            *current = Some(health);
+            return true;
+        }
+        return false;
+    }
+    if features_md_changed {
+        if let Some(report) = current.as_mut() {
+            return reconcile_oversized_feature_rows_in_report(report, features_md);
+        }
+    }
+    false
+}
+
 type FieldWriteJob = Box<dyn FnOnce() -> Result<(), String> + Send + 'static>;
 
 #[derive(Clone, Default)]
@@ -1147,11 +1190,13 @@ impl super::Chamber {
                         changed = true;
                     }
                 }
+                let mut features_md_changed = false;
                 if scan.nucleus_docs != self.cached_nucleus_docs
                     || scan.nucleus_fingerprint != self.cached_nucleus_fingerprint
                 {
                     let was_initial = self.cached_nucleus_fingerprint == 0
                         && self.cached_nucleus_docs == (None, None, None);
+                    features_md_changed = scan.nucleus_docs.0 != self.cached_nucleus_docs.0;
                     self.cached_nucleus_docs = scan.nucleus_docs;
                     self.cached_nucleus_fingerprint = scan.nucleus_fingerprint;
                     if !was_initial && self.right_rail_tab == RightRailTab::Visualizer {
@@ -1298,11 +1343,13 @@ impl super::Chamber {
                     }
                 }
 
-                if let Some(health) = scan.repo_health {
-                    if self.repo_health_report.as_ref() != Some(&health) {
-                        self.repo_health_report = Some(health);
-                        changed = true;
-                    }
+                if apply_repo_health_poll(
+                    &mut self.repo_health_report,
+                    scan.repo_health,
+                    self.cached_nucleus_docs.0.as_deref(),
+                    features_md_changed,
+                ) {
+                    changed = true;
                 }
 
                 if let Some(remote) = scan.remote_tracking {
@@ -2952,5 +2999,84 @@ mod tests {
             Some(&new_wt_overlap),
             Some(&branch_diff),
         ));
+    }
+
+    #[test]
+    fn workspace_scan_populates_oversized_feature_rows_and_reconcile_updates_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let nucleus = root.join(".hadron").join("nucleus");
+        std::fs::create_dir_all(&nucleus).unwrap();
+        std::fs::write(nucleus.join("index.md"), "# Memory index\n").unwrap();
+
+        let long_desc = "x".repeat(hadron_gatekeeper::nucleus_linter::FEATURE_ROW_MAX_CHARS + 25);
+        let bloated_md = format!(
+            "# Feature Map\n| Feature | Description | Status | Entrypoint |\n|---|---|---|---|\n| **Oversized Feature** | {long_desc} | Active | `crates/hadron-chamber/src/lib.rs` |\n"
+        );
+        std::fs::write(nucleus.join("features.md"), &bloated_md).unwrap();
+
+        let scan = WorkspaceScan::gather(
+            root,
+            &std::collections::HashSet::new(),
+            false,
+            false,
+            true,
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("WorkspaceScan::gather should return Some");
+        let mut report = scan.repo_health.expect("scan_health=true should gather RepoHealthReport");
+        assert_eq!(report.nucleus_oversized_feature_rows.len(), 1);
+        assert!(
+            report.nucleus_oversized_feature_rows[0].starts_with("Oversized Feature ("),
+            "unexpected oversized row label: {:?}",
+            report.nucleus_oversized_feature_rows
+        );
+        assert!(!report.is_healthy());
+        assert_eq!(report.nucleus_issues, 1);
+
+        // No-op reconcile returns false.
+        assert!(!reconcile_oversized_feature_rows_in_report(&mut report, Some(&bloated_md)));
+
+        // Trimming features.md clears oversized rows and restores healthy status when no other issues exist.
+        let clean_md = "# Feature Map\n| Feature | Description | Status | Entrypoint |\n|---|---|---|---|\n| **Compact Feature** | Short | Active | `crates/hadron-chamber/src/lib.rs` |\n";
+        assert!(reconcile_oversized_feature_rows_in_report(&mut report, Some(clean_md)));
+        assert!(report.nucleus_oversized_feature_rows.is_empty());
+        assert_eq!(report.nucleus_issues, 0);
+        assert!(report.healthy);
+
+        // Re-adding an oversized row while preserving another existing nucleus issue increments cleanly.
+        report.nucleus_broken_links.push("notes/missing.md".to_string());
+        report.nucleus_issues = 1;
+        report.healthy = false;
+        assert!(reconcile_oversized_feature_rows_in_report(&mut report, Some(&bloated_md)));
+        assert_eq!(report.nucleus_oversized_feature_rows.len(), 1);
+        assert_eq!(report.nucleus_issues, 2);
+        assert!(!report.healthy);
+
+        // Gating in apply_repo_health_poll: when features.md did NOT change since the
+        // previous poll and scan.repo_health is None, skip rescanning even if the stored
+        // report differs from disk text.
+        let mut stored = Some(report.clone());
+        assert!(!apply_repo_health_poll(&mut stored, None, Some(clean_md), false));
+        assert_eq!(stored.as_ref().unwrap().nucleus_oversized_feature_rows.len(), 1);
+        assert_eq!(stored.as_ref().unwrap().nucleus_issues, 2);
+
+        // Once features_md_changed is true, apply_repo_health_poll reconciles immediately.
+        assert!(apply_repo_health_poll(&mut stored, None, Some(clean_md), true));
+        assert!(stored.as_ref().unwrap().nucleus_oversized_feature_rows.is_empty());
+        assert_eq!(stored.as_ref().unwrap().nucleus_issues, 1);
+
+        // Identical scanned report is a no-op; changed scanned report replaces it.
+        let same_scan = stored.clone();
+        assert!(!apply_repo_health_poll(&mut stored, same_scan, Some(clean_md), false));
+        let mut updated_scan = stored.clone().unwrap();
+        updated_scan.has_cargo_lock_drift = true;
+        updated_scan.healthy = false;
+        assert!(apply_repo_health_poll(&mut stored, Some(updated_scan), Some(clean_md), false));
+        assert!(stored.as_ref().unwrap().has_cargo_lock_drift);
     }
 }

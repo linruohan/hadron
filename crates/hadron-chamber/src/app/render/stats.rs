@@ -1174,8 +1174,8 @@ impl super::Chamber {
             let reliability_note = if reliability_issues == 0 {
                 "clean".to_string()
             } else {
-                let severe = report.reliability.turn_errors + report.reliability.worktree_errors;
-                let soft = reliability_issues.saturating_sub(severe);
+                let severe = severe_reliability_error_count(&report.reliability);
+                let soft = reliability_warning_count(&report.reliability);
                 format!("{severe} err · {soft} adv")
             };
 
@@ -1262,7 +1262,7 @@ impl super::Chamber {
                             reliability_issues.to_string(),
                             reliability_color,
                             Some(&reliability_note),
-                            Some("Runtime reliability errors, retries, quota skips, and gate advisories."),
+                            Some("Runtime reliability errors, orchestrator halts/recoveries, retries, quota skips, and gate advisories."),
                         )),
                 );
 
@@ -1346,7 +1346,7 @@ impl super::Chamber {
 
             for (level, line) in reliability_display.items {
                 let item_color = eval_health_level_color(level);
-                card = card.child(div().text_xs().text_color(item_color).child(line));
+                card = card.child(div().min_w_0().text_xs().text_color(item_color).child(line));
             }
 
             for inc in report.double_wake_incidents.iter().take(2) {
@@ -1644,6 +1644,10 @@ fn eval_current_vs_archive_baseline(
         - (archives_report.reliability.turn_errors as f64 / n);
     let worktree_errors_per_session_delta = current.reliability.worktree_errors as f64
         - (archives_report.reliability.worktree_errors as f64 / n);
+    let orchestrator_halts_per_session_delta = current.reliability.orchestrator_halts as f64
+        - (archives_report.reliability.orchestrator_halts as f64 / n);
+    let audit_blocks_per_session_delta = current.gate.audit_blocks as f64
+        - (archives_report.gate.audit_blocks as f64 / n);
     Some(super::EvalBaselineComparison {
         archived_sessions,
         rate_delta,
@@ -1651,6 +1655,8 @@ fn eval_current_vs_archive_baseline(
         reliability_per_session_delta,
         turn_errors_per_session_delta,
         worktree_errors_per_session_delta,
+        orchestrator_halts_per_session_delta,
+        audit_blocks_per_session_delta,
     })
 }
 
@@ -1745,7 +1751,8 @@ fn eval_trend_pills(baseline: &super::EvalBaselineComparison) -> Vec<EvalTrendPi
     let rel_delta = baseline.reliability_per_session_delta;
     let rel_str = format_signed_count_delta(rel_delta);
     let severe_increase = baseline.turn_errors_per_session_delta >= COUNT_DELTA_DEADBAND
-        || baseline.worktree_errors_per_session_delta >= COUNT_DELTA_DEADBAND;
+        || baseline.worktree_errors_per_session_delta >= COUNT_DELTA_DEADBAND
+        || baseline.orchestrator_halts_per_session_delta >= COUNT_DELTA_DEADBAND;
     let rel_pill = if !rel_delta.is_finite() || rel_delta.abs() < COUNT_DELTA_DEADBAND {
         EvalTrendPill {
             label: "Reliability 0".to_string(),
@@ -1775,6 +1782,19 @@ fn eval_trend_pills(baseline: &super::EvalBaselineComparison) -> Vec<EvalTrendPi
         }
     };
     pills.push(rel_pill);
+
+    let audit_delta = baseline.audit_blocks_per_session_delta;
+    if audit_delta.is_finite() && audit_delta.abs() >= COUNT_DELTA_DEADBAND {
+        let audit_str = format_signed_count_delta(audit_delta);
+        pills.push(EvalTrendPill {
+            label: format!("Audit {audit_str}"),
+            tone: if audit_delta < 0.0 {
+                EvalTrendTone::Improved
+            } else {
+                EvalTrendTone::Regressed
+            },
+        });
+    }
 
     if let Some(turn_lat_delta) = baseline.rate_delta.turn_latency_p50_delta {
         if let Some(pill) = format_latency_trend_pill("Turn p50", turn_lat_delta) {
@@ -1900,42 +1920,109 @@ struct ReliabilityHealthDisplay {
     items: Vec<(EvalHealthLevel, String)>,
 }
 
-fn reliability_issue_count(r: &hadron_gluon::eval::RuntimeReliabilitySummary) -> usize {
-    r.turn_errors
-        + r.stream_error_retries
+fn severe_reliability_error_count(r: &hadron_gluon::eval::RuntimeReliabilitySummary) -> usize {
+    r.turn_errors + r.worktree_errors + r.orchestrator_halts
+}
+
+fn reliability_warning_count(r: &hadron_gluon::eval::RuntimeReliabilitySummary) -> usize {
+    r.stream_error_retries
         + r.quota_depleted_skips
-        + r.worktree_errors
         + r.liveness_advisories
         + r.evidence_claim_advisories
+        + r.orchestrator_recoveries
+}
+
+fn reliability_issue_count(r: &hadron_gluon::eval::RuntimeReliabilitySummary) -> usize {
+    severe_reliability_error_count(r) + reliability_warning_count(r)
 }
 
 fn has_severe_reliability_error(r: &hadron_gluon::eval::RuntimeReliabilitySummary) -> bool {
-    r.turn_errors > 0 || r.worktree_errors > 0
+    severe_reliability_error_count(r) > 0
+}
+
+const RELIABILITY_BREAKDOWN_LIMIT: usize = 6;
+
+/// Format a descending-by-count (tie-breaking alphabetically) breakdown map for UI display.
+fn format_reliability_breakdown(
+    counts: &std::collections::BTreeMap<String, usize>,
+    limit: usize,
+) -> Option<String> {
+    if limit == 0 {
+        return None;
+    }
+    let mut entries: Vec<(&str, usize)> = counts
+        .iter()
+        .filter(|(_, &v)| v > 0)
+        .map(|(k, &v)| (k.as_str(), v))
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let shown: Vec<String> = entries
+        .iter()
+        .take(limit)
+        .map(|(k, v)| format!("{k}: {v}"))
+        .collect();
+    let extra = entries.len().saturating_sub(limit);
+    Some(if extra > 0 {
+        format!("{} (+{extra} more)", shown.join(", "))
+    } else {
+        shown.join(", ")
+    })
+}
+
+fn push_reliability_breakdown_item(
+    items: &mut Vec<(EvalHealthLevel, String)>,
+    level: EvalHealthLevel,
+    label: &str,
+    count: usize,
+    breakdown: &std::collections::BTreeMap<String, usize>,
+) {
+    let breakdown_sum: usize = breakdown.values().sum();
+    let total = if count > 0 { count } else { breakdown_sum };
+    if total == 0 {
+        return;
+    }
+    let line = match format_reliability_breakdown(breakdown, RELIABILITY_BREAKDOWN_LIMIT) {
+        Some(detail) => format!("• {label}: {total} ({detail})"),
+        None => format!("• {label}: {total}"),
+    };
+    items.push((level, line));
 }
 
 fn eval_reliability_display(
     r: &hadron_gluon::eval::RuntimeReliabilitySummary,
 ) -> ReliabilityHealthDisplay {
     let summary = format!(
-        "Reliability: {} turn err · {} stream retries · {} quota skips · {} worktree err · {} liveness adv · {} evidence adv",
+        "Reliability: {} turn err · {} stream retries · {} quota skips · {} worktree err · {} liveness adv · {} evidence adv · {} orch recoveries · {} orch halts",
         r.turn_errors,
         r.stream_error_retries,
         r.quota_depleted_skips,
         r.worktree_errors,
         r.liveness_advisories,
         r.evidence_claim_advisories,
+        r.orchestrator_recoveries,
+        r.orchestrator_halts,
     );
     let mut items = Vec::new();
-    if r.turn_errors > 0 {
-        items.push((
-            EvalHealthLevel::Alert,
-            format!("• Turn errors: {}", r.turn_errors),
-        ));
-    }
+    push_reliability_breakdown_item(
+        &mut items,
+        EvalHealthLevel::Alert,
+        "Turn errors",
+        r.turn_errors,
+        &r.turn_errors_by_class,
+    );
     if r.worktree_errors > 0 {
         items.push((
             EvalHealthLevel::Alert,
             format!("• Worktree errors: {}", r.worktree_errors),
+        ));
+    }
+    if r.orchestrator_halts > 0 {
+        items.push((
+            EvalHealthLevel::Alert,
+            format!("• Orchestrator halts: {}", r.orchestrator_halts),
         ));
     }
     if r.stream_error_retries > 0 {
@@ -1950,18 +2037,26 @@ fn eval_reliability_display(
             format!("• Quota depleted skips: {}", r.quota_depleted_skips),
         ));
     }
-    if r.liveness_advisories > 0 {
+    if r.orchestrator_recoveries > 0 {
         items.push((
             EvalHealthLevel::Warning,
-            format!("• Rule 1 liveness advisories: {}", r.liveness_advisories),
+            format!("• Orchestrator recoveries: {}", r.orchestrator_recoveries),
         ));
     }
-    if r.evidence_claim_advisories > 0 {
-        items.push((
-            EvalHealthLevel::Warning,
-            format!("• Evidence claim advisories: {}", r.evidence_claim_advisories),
-        ));
-    }
+    push_reliability_breakdown_item(
+        &mut items,
+        EvalHealthLevel::Warning,
+        "Rule 1 liveness advisories",
+        r.liveness_advisories,
+        &r.liveness_advisory_symbols,
+    );
+    push_reliability_breakdown_item(
+        &mut items,
+        EvalHealthLevel::Warning,
+        "Evidence claim advisories",
+        r.evidence_claim_advisories,
+        &r.evidence_advisory_reasons,
+    );
     ReliabilityHealthDisplay { summary, items }
 }
 
@@ -2681,14 +2776,199 @@ mod tests {
         );
         let alert_display = eval_reliability_display(&report.reliability);
         assert_eq!(alert_display.items.len(), 6);
-        assert_eq!(alert_display.items[0], (EvalHealthLevel::Alert, "• Turn errors: 2".to_string()));
-        assert_eq!(alert_display.items[1], (EvalHealthLevel::Alert, "• Worktree errors: 1".to_string()));
+        assert_eq!(
+            alert_display.items[0],
+            (EvalHealthLevel::Alert, "• Turn errors: 2".to_string())
+        );
+        assert_eq!(
+            alert_display.items[1],
+            (EvalHealthLevel::Alert, "• Worktree errors: 1".to_string())
+        );
         assert!(alert_display.summary.contains("2 turn err"));
         assert!(alert_display.summary.contains("2 stream retries"));
         assert!(alert_display.summary.contains("1 quota skips"));
         assert!(alert_display.summary.contains("1 worktree err"));
         assert!(alert_display.summary.contains("3 liveness adv"));
         assert!(alert_display.summary.contains("1 evidence adv"));
+    }
+
+    #[test]
+    fn eval_reliability_display_surfaces_breakdowns_and_uses_theme_tokens() {
+        use super::{
+            eval_health_level_color, eval_reliability_display, format_reliability_breakdown,
+            EvalHealthLevel,
+        };
+        use crate::theme;
+        use hadron_gluon::eval::RuntimeReliabilitySummary;
+        use std::collections::BTreeMap;
+
+        let reliability = RuntimeReliabilitySummary {
+            turn_errors: 4,
+            liveness_advisories: 3,
+            evidence_claim_advisories: 2,
+            turn_errors_by_class: BTreeMap::from([
+                ("TurnTimeout".to_string(), 1),
+                ("HardQuota(CreditsExhausted)".to_string(), 2),
+                ("NonRetryable".to_string(), 1),
+            ]),
+            liveness_advisory_symbols: BTreeMap::from([
+                ("zeta_fn".to_string(), 1),
+                ("alpha_fn".to_string(), 2),
+            ]),
+            evidence_advisory_reasons: BTreeMap::from([
+                ("missing_command_output".to_string(), 2),
+                ("zero_count_ignored".to_string(), 0),
+            ]),
+            ..Default::default()
+        };
+
+        let display = eval_reliability_display(&reliability);
+        assert_eq!(
+            display.items,
+            vec![
+                (
+                    EvalHealthLevel::Alert,
+                    "• Turn errors: 4 (HardQuota(CreditsExhausted): 2, NonRetryable: 1, TurnTimeout: 1)".to_string(),
+                ),
+                (
+                    EvalHealthLevel::Warning,
+                    "• Rule 1 liveness advisories: 3 (alpha_fn: 2, zeta_fn: 1)".to_string(),
+                ),
+                (
+                    EvalHealthLevel::Warning,
+                    "• Evidence claim advisories: 2 (missing_command_output: 2)".to_string(),
+                ),
+            ]
+        );
+
+        let many = BTreeMap::from([
+            ("a".to_string(), 1),
+            ("b".to_string(), 2),
+            ("c".to_string(), 3),
+            ("d".to_string(), 4),
+            ("e".to_string(), 5),
+            ("f".to_string(), 6),
+            ("g".to_string(), 7),
+        ]);
+        assert_eq!(
+            format_reliability_breakdown(&many, 6).as_deref(),
+            Some("g: 7, f: 6, e: 5, d: 4, c: 3, b: 2 (+1 more)")
+        );
+        assert_eq!(format_reliability_breakdown(&many, 0), None);
+
+        // Verify breakdown colors resolve via theme tokens under both dark and light presets.
+        let _guard = theme::lock_obsidian_theme();
+        let dark_alert = eval_health_level_color(display.items[0].0);
+        let dark_warn = eval_health_level_color(display.items[1].0);
+        assert_eq!(dark_alert, theme::error());
+        assert_eq!(dark_warn, theme::warning());
+
+        theme::set_active_preset(crate::config::ThemePreset::Daylight);
+        let light_alert = eval_health_level_color(display.items[0].0);
+        let light_warn = eval_health_level_color(display.items[1].0);
+        assert_eq!(light_alert, theme::error());
+        assert_eq!(light_warn, theme::warning());
+        assert_ne!(light_alert, dark_alert);
+        assert_ne!(light_warn, dark_warn);
+    }
+
+    #[test]
+    fn eval_reliability_surfaces_orchestrator_recoveries_and_halts_with_theme_tokens() {
+        use super::{
+            eval_health_badge, eval_health_level_color, eval_reliability_display,
+            has_severe_reliability_error, reliability_issue_count, reliability_warning_count,
+            EvalHealthLevel,
+        };
+        use crate::theme;
+        use hadron_gluon::eval::{
+            GateSummary, RuntimeReliabilitySummary, SpendTotals, TrajectoryEvalReport,
+            EVAL_SCHEMA_VERSION,
+        };
+
+        let mut report = TrajectoryEvalReport {
+            schema_version: EVAL_SCHEMA_VERSION,
+            total_events: 12,
+            total_turns: 4,
+            human_messages: 2,
+            broadcast_count: 0,
+            double_wake_incidents: vec![],
+            skill_histogram: std::collections::BTreeMap::new(),
+            turns_without_skill: 0,
+            skill_misfires: vec![],
+            selector_version_drift: vec![],
+            legacy_misfires_prevented: 0,
+            spend: SpendTotals::default(),
+            cache_hit_ratio: Some(0.85),
+            gate: GateSummary::default(),
+            reliability: RuntimeReliabilitySummary {
+                orchestrator_recoveries: 2,
+                ..Default::default()
+            },
+            turn_latency: Default::default(),
+            gate_latency: Default::default(),
+            per_quark: Default::default(),
+        };
+
+        // Recoveries alone are Warning-level advisories (never severe alerts).
+        assert_eq!(reliability_warning_count(&report.reliability), 2);
+        assert_eq!(reliability_issue_count(&report.reliability), 2);
+        assert!(!has_severe_reliability_error(&report.reliability));
+        assert_eq!(
+            eval_health_badge(Some(&report), None),
+            ("2 advisory".to_string(), EvalHealthLevel::Warning)
+        );
+        let rec_display = eval_reliability_display(&report.reliability);
+        assert!(rec_display.summary.contains("2 orch recoveries"));
+        assert!(rec_display.summary.contains("0 orch halts"));
+        assert_eq!(
+            rec_display.items,
+            vec![(
+                EvalHealthLevel::Warning,
+                "• Orchestrator recoveries: 2".to_string(),
+            )]
+        );
+
+        // Orchestrator halts elevate reliability and badge severity to Alert.
+        report.reliability.orchestrator_halts = 1;
+        assert_eq!(reliability_warning_count(&report.reliability), 2);
+        assert_eq!(reliability_issue_count(&report.reliability), 3);
+        assert!(has_severe_reliability_error(&report.reliability));
+        assert_eq!(
+            eval_health_badge(Some(&report), None),
+            ("3 alert(s)".to_string(), EvalHealthLevel::Alert)
+        );
+        let halt_display = eval_reliability_display(&report.reliability);
+        assert!(halt_display.summary.contains("2 orch recoveries"));
+        assert!(halt_display.summary.contains("1 orch halts"));
+        assert_eq!(
+            halt_display.items,
+            vec![
+                (
+                    EvalHealthLevel::Alert,
+                    "• Orchestrator halts: 1".to_string(),
+                ),
+                (
+                    EvalHealthLevel::Warning,
+                    "• Orchestrator recoveries: 2".to_string(),
+                ),
+            ]
+        );
+
+        // Verify Alert/Warning tokens resolve via theme::error()/theme::warning() across dark & light presets.
+        let _guard = theme::lock_obsidian_theme();
+        let dark_halt = eval_health_level_color(halt_display.items[0].0);
+        let dark_rec = eval_health_level_color(halt_display.items[1].0);
+        assert_eq!(dark_halt, theme::error());
+        assert_eq!(dark_rec, theme::warning());
+        assert_ne!(dark_halt, theme::danger());
+
+        theme::set_active_preset(crate::config::ThemePreset::Daylight);
+        let light_halt = eval_health_level_color(halt_display.items[0].0);
+        let light_rec = eval_health_level_color(halt_display.items[1].0);
+        assert_eq!(light_halt, theme::error());
+        assert_eq!(light_rec, theme::warning());
+        assert_ne!(light_halt, dark_halt);
+        assert_ne!(light_rec, dark_rec);
     }
 
     #[test]
@@ -3253,6 +3533,8 @@ mod tests {
             reliability_per_session_delta: 0.0,
             turn_errors_per_session_delta: 0.0,
             worktree_errors_per_session_delta: 0.0,
+            orchestrator_halts_per_session_delta: 0.0,
+            audit_blocks_per_session_delta: 0.0,
         };
         let pills = eval_trend_pills(&baseline);
         assert!(pills.contains(&EvalTrendPill {
@@ -3276,6 +3558,156 @@ mod tests {
             label: "Gate p50 +1.4s".into(),
             tone: EvalTrendTone::Warning,
         }));
+    }
+
+    #[test]
+    fn eval_trend_pills_escalate_orchestrator_halts_and_surface_audit_blocks_with_theme_tokens() {
+        use super::{
+            eval_current_vs_archive_baseline, eval_trend_pills, eval_trend_tone_color,
+            EvalTrendPill, EvalTrendTone,
+        };
+        use crate::theme;
+        use hadron_gluon::eval::{
+            GateSummary, RuntimeReliabilitySummary, SpendTotals, TrajectoryEvalReport,
+            EVAL_SCHEMA_VERSION,
+        };
+
+        let make_report = |audit_blocks: usize, reliability: RuntimeReliabilitySummary| {
+            TrajectoryEvalReport {
+                schema_version: EVAL_SCHEMA_VERSION,
+                total_events: 20,
+                total_turns: 4,
+                human_messages: 1,
+                broadcast_count: 0,
+                double_wake_incidents: vec![],
+                skill_histogram: std::collections::BTreeMap::new(),
+                turns_without_skill: 0,
+                skill_misfires: vec![],
+                selector_version_drift: vec![],
+                legacy_misfires_prevented: 0,
+                spend: SpendTotals::default(),
+                cache_hit_ratio: Some(0.8),
+                gate: GateSummary {
+                    passed: 2,
+                    blocked: audit_blocks,
+                    audit_blocks,
+                    pass_rate: Some(1.0),
+                    ..Default::default()
+                },
+                reliability,
+                turn_latency: Default::default(),
+                gate_latency: Default::default(),
+                per_quark: Default::default(),
+            }
+        };
+
+        let nz = |n| std::num::NonZeroUsize::new(n).unwrap();
+
+        // 1. Flat total reliability count (1 soft advisory -> 1 orchestrator halt) must escalate to Regressed,
+        //    and an increase in audit blocks per session must surface an Audit Regressed pill.
+        let hist = make_report(
+            1, // 0.5/session across 2 archives
+            RuntimeReliabilitySummary {
+                liveness_advisories: 2, // 1.0/session
+                orchestrator_halts: 0,
+                ..Default::default()
+            },
+        );
+        let cur_halt_and_audit = make_report(
+            2, // +1.5 vs 0.5/session
+            RuntimeReliabilitySummary {
+                liveness_advisories: 0,
+                orchestrator_halts: 1, // +1.0/session, total rel delta = 0
+                ..Default::default()
+            },
+        );
+        let cmp = eval_current_vs_archive_baseline(nz(2), &hist, &cur_halt_and_audit)
+            .expect("baseline must be computed");
+        assert!((cmp.orchestrator_halts_per_session_delta - 1.0).abs() < 1e-6);
+        assert!((cmp.audit_blocks_per_session_delta - 1.5).abs() < 1e-6);
+        let pills = eval_trend_pills(&cmp);
+        assert!(
+            pills.contains(&EvalTrendPill {
+                label: "Reliability 0".into(),
+                tone: EvalTrendTone::Regressed,
+            }),
+            "flat reliability count with increased orchestrator_halts must be Regressed: {pills:?}"
+        );
+        assert!(
+            pills.contains(&EvalTrendPill {
+                label: "Audit +1.5".into(),
+                tone: EvalTrendTone::Regressed,
+            }),
+            "audit block increase must surface Regressed Audit pill: {pills:?}"
+        );
+
+        // 2. Lower total reliability count (5 advisories -> 1 halt) must cap tone at Warning (never Improved),
+        //    while fewer audit blocks surfaces an Improved Audit pill.
+        let hist_many = make_report(
+            4, // 2.0/session across 2 archives
+            RuntimeReliabilitySummary {
+                liveness_advisories: 10, // 5.0/session
+                orchestrator_halts: 0,
+                ..Default::default()
+            },
+        );
+        let cur_fewer_rel_with_halt = make_report(
+            0, // -2.0/session
+            RuntimeReliabilitySummary {
+                liveness_advisories: 0,
+                orchestrator_halts: 1, // +1.0/session, total rel delta = -4
+                ..Default::default()
+            },
+        );
+        let cmp_mixed = eval_current_vs_archive_baseline(nz(2), &hist_many, &cur_fewer_rel_with_halt)
+            .expect("baseline must be computed");
+        let mixed_pills = eval_trend_pills(&cmp_mixed);
+        assert!(
+            mixed_pills.contains(&EvalTrendPill {
+                label: "Reliability -4".into(),
+                tone: EvalTrendTone::Warning,
+            }),
+            "lower total reliability with increased orchestrator_halts must be Warning: {mixed_pills:?}"
+        );
+        assert!(
+            mixed_pills.contains(&EvalTrendPill {
+                label: "Audit -2".into(),
+                tone: EvalTrendTone::Improved,
+            }),
+            "fewer audit blocks must surface Improved Audit pill: {mixed_pills:?}"
+        );
+
+        // 3. Zero/deadband audit delta omits Audit pill cleanly, and dark/light theme tokens resolve properly.
+        let cur_zero_audit = make_report(0, RuntimeReliabilitySummary::default());
+        let hist_zero_audit = make_report(0, RuntimeReliabilitySummary::default());
+        let cmp_zero = eval_current_vs_archive_baseline(nz(1), &hist_zero_audit, &cur_zero_audit)
+            .expect("baseline must be computed");
+        assert!(
+            eval_trend_pills(&cmp_zero)
+                .iter()
+                .all(|p| !p.label.starts_with("Audit ")),
+            "zero audit delta must omit Audit pill"
+        );
+
+        let _guard = theme::lock_obsidian_theme();
+        assert!(theme::is_dark());
+        let dark_regressed = eval_trend_tone_color(EvalTrendTone::Regressed);
+        let dark_warning = eval_trend_tone_color(EvalTrendTone::Warning);
+        let dark_improved = eval_trend_tone_color(EvalTrendTone::Improved);
+        assert_eq!(dark_regressed, theme::error());
+        assert_eq!(dark_warning, theme::warning());
+        assert_eq!(dark_improved, theme::success());
+
+        theme::set_active_preset(crate::config::ThemePreset::Daylight);
+        assert!(!theme::is_dark());
+        assert_eq!(eval_trend_tone_color(EvalTrendTone::Regressed), theme::error());
+        assert_eq!(eval_trend_tone_color(EvalTrendTone::Warning), theme::warning());
+        assert_eq!(eval_trend_tone_color(EvalTrendTone::Improved), theme::success());
+        assert_ne!(
+            dark_improved,
+            eval_trend_tone_color(EvalTrendTone::Improved),
+            "light mode trend colors must follow light-mode theme::* polarity"
+        );
     }
 
     #[test]
