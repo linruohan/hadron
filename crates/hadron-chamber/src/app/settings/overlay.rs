@@ -229,6 +229,83 @@ impl super::Chamber {
             }
         }
 
+        // Batch "Check All CLI Versions" action when CLI quarks exist
+        let cli_targets = super::collect_cli_version_targets(&self.team, &self.global);
+        if !cli_targets.is_empty() {
+            let cli_probing_any =
+                super::any_cli_probe_in_flight(&self.cli_version_probes, &cli_targets);
+            let cli_updates_avail =
+                super::count_cli_updates_available(&self.cli_version_probes, &cli_targets);
+            let mut check_all_btn = h_flex()
+                .id("settings-check-all-cli-versions")
+                .items_center()
+                .justify_center()
+                .gap_1p5()
+                .w_full()
+                .px_2()
+                .py_1()
+                .mt_2()
+                .rounded_md()
+                .border_1()
+                .border_color(if cli_updates_avail > 0 {
+                    gpui::Hsla::from(theme::warning())
+                } else {
+                    theme::hairline_border()
+                })
+                .bg(theme::bg_surface())
+                .tooltip(|window, cx| {
+                    Tooltip::new("Check installed and latest versions for all CLI quarks")
+                        .build(window, cx)
+                })
+                .child(
+                    Icon::new(if cli_probing_any {
+                        IconName::LoaderCircle
+                    } else {
+                        IconName::Redo
+                    })
+                    .xsmall()
+                    .text_color(theme::text_secondary()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::text_secondary())
+                        .truncate()
+                        .child(if cli_probing_any {
+                            "Checking CLIs…"
+                        } else {
+                            "Check All CLI Versions"
+                        }),
+                )
+                .when(cli_updates_avail > 0, |row| {
+                    row.child(
+                        div()
+                            .px_1p5()
+                            .rounded_full()
+                            .bg(theme::bg_surface_raised())
+                            .border_1()
+                            .border_color(theme::warning())
+                            .text_size(px(10.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::warning())
+                            .flex_shrink_0()
+                            .child(format!("{cli_updates_avail}")),
+                    )
+                });
+            if cli_probing_any {
+                check_all_btn = check_all_btn.cursor_default().opacity(0.6);
+            } else {
+                check_all_btn = check_all_btn
+                    .hover(|s| s.bg(theme::bg_elevated()).border_color(theme::accent()))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.start_all_cli_version_probes(cx);
+                    }));
+            }
+            nav = nav.child(check_all_btn);
+        }
+
         // "+ Add Quark" quick action at the bottom of sidebar roster list
         nav = nav.child(
             h_flex()
@@ -691,6 +768,17 @@ impl super::Chamber {
                         model_card_content,
                     ));
 
+                    if let SettingsTarget::Quark(qid) = &target {
+                        let cli_spec_opt = super::effective_cli_spec_for_id(
+                            &self.team,
+                            &self.global,
+                            qid.as_str(),
+                        );
+                        if let Some(cli_spec) = cli_spec_opt {
+                            view = view.child(self.cli_version_card(qid, &cli_spec, cx));
+                        }
+                    }
+
                     // 3. Governance & Security Card
                     let gov_card_content = v_flex()
                         .gap_3()
@@ -789,11 +877,21 @@ impl super::Chamber {
             .child(header)
             .child(
                 div()
-                    .id("settings-fields-scroll")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .child(fields),
+                    .min_w_0()
+                    .relative()
+                    .child(
+                        div()
+                            .id("settings-fields-scroll")
+                            .size_full()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.settings_fields_scroll)
+                            .pr_2()
+                            .child(fields),
+                    )
+                    .vertical_scrollbar(&self.settings_fields_scroll),
             )
             .child(footer);
 
@@ -1038,11 +1136,28 @@ impl super::Chamber {
                         .is_some();
                     let effective_state =
                         effective_presence_state(r.state, r.adopted, r.enabled, has_activity);
+                    let cli_update_avail =
+                        super::cli_seat_has_update_available(&self.cli_version_probes, qid);
+                    let update_dot_id =
+                        SharedString::from(format!("settings-cli-update-dot-{qid}"));
                     Some(
                         h_flex()
                             .items_center()
                             .gap_1p5()
                             .flex_shrink_0()
+                            .when(cli_update_avail, |row| {
+                                row.child(
+                                    div()
+                                        .id(update_dot_id)
+                                        .size(px(7.0))
+                                        .rounded_full()
+                                        .bg(theme::warning())
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("CLI binary update available")
+                                                .build(window, cx)
+                                        }),
+                                )
+                            })
                             .child(
                                 div()
                                     .px_1()
@@ -3195,6 +3310,289 @@ where
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CliVersionBadgeTone {
+    Success,
+    Warning,
+    Info,
+    Error,
+    Muted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CliVersionDisplaySummary {
+    pub installed_text: String,
+    pub badge_text: String,
+    pub badge_tone: CliVersionBadgeTone,
+    pub detail_note: Option<String>,
+    pub detail_is_error: bool,
+    pub is_probing: bool,
+    pub is_updating: bool,
+}
+
+pub(super) fn cli_version_badge_summary(
+    state: &super::CliVersionProbeState,
+) -> CliVersionDisplaySummary {
+    use hadron_gluon::adapter::cli_version::CliVersionStatus;
+    match state {
+        super::CliVersionProbeState::Idle => CliVersionDisplaySummary {
+            installed_text: "Not checked".to_string(),
+            badge_text: "Idle".to_string(),
+            badge_tone: CliVersionBadgeTone::Muted,
+            detail_note: None,
+            detail_is_error: false,
+            is_probing: false,
+            is_updating: false,
+        },
+        super::CliVersionProbeState::Probing => CliVersionDisplaySummary {
+            installed_text: "Checking…".to_string(),
+            badge_text: "Checking…".to_string(),
+            badge_tone: CliVersionBadgeTone::Info,
+            detail_note: None,
+            detail_is_error: false,
+            is_probing: true,
+            is_updating: false,
+        },
+        super::CliVersionProbeState::Updating => CliVersionDisplaySummary {
+            installed_text: "Updating…".to_string(),
+            badge_text: "Updating…".to_string(),
+            badge_tone: CliVersionBadgeTone::Info,
+            detail_note: None,
+            detail_is_error: false,
+            is_probing: false,
+            is_updating: true,
+        },
+        super::CliVersionProbeState::Error(msg) => CliVersionDisplaySummary {
+            installed_text: "Update failed".to_string(),
+            badge_text: "Error".to_string(),
+            badge_tone: CliVersionBadgeTone::Error,
+            detail_note: Some(msg.clone()),
+            detail_is_error: true,
+            is_probing: false,
+            is_updating: false,
+        },
+        super::CliVersionProbeState::Ready(report) => {
+            let installed_text = report
+                .installed
+                .as_ref()
+                .map(|v| format!("v{v}"))
+                .or_else(|| report.installed_raw.clone())
+                .unwrap_or_else(|| "Not found".to_string());
+            let (badge_text, badge_tone) = match report.status {
+                CliVersionStatus::UpToDate => (
+                    "Up to date".to_string(),
+                    CliVersionBadgeTone::Success,
+                ),
+                CliVersionStatus::UpdateAvailable => {
+                    let label = match (&report.installed, &report.latest) {
+                        (Some(cur), Some(lat)) => format!("v{cur} \u{2192} v{lat}"),
+                        (_, Some(lat)) => format!("Update v{lat}"),
+                        _ => "Update available".to_string(),
+                    };
+                    (label, CliVersionBadgeTone::Warning)
+                }
+                CliVersionStatus::InstalledOnly => {
+                    ("Installed".to_string(), CliVersionBadgeTone::Info)
+                }
+                CliVersionStatus::NotFound => {
+                    ("Not found".to_string(), CliVersionBadgeTone::Error)
+                }
+            };
+            CliVersionDisplaySummary {
+                installed_text,
+                badge_text,
+                badge_tone,
+                detail_note: report.error.clone().or_else(|| report.note.clone()),
+                detail_is_error: report.error.is_some(),
+                is_probing: false,
+                is_updating: false,
+            }
+        }
+    }
+}
+
+fn cli_version_tone_color(tone: CliVersionBadgeTone) -> gpui::Rgba {
+    match tone {
+        CliVersionBadgeTone::Success => theme::success(),
+        CliVersionBadgeTone::Warning => theme::warning(),
+        CliVersionBadgeTone::Info => theme::accent(),
+        CliVersionBadgeTone::Error => theme::error(),
+        CliVersionBadgeTone::Muted => theme::text_muted(),
+    }
+}
+
+impl super::Chamber {
+    pub(super) fn cli_version_card(
+        &self,
+        seat_id: &str,
+        spec: &hadron_lattice::CliSpec,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let state = self
+            .cli_version_probes
+            .get(seat_id)
+            .cloned()
+            .unwrap_or_default();
+        let summary = cli_version_badge_summary(&state);
+        let badge_color = cli_version_tone_color(summary.badge_tone);
+        let update_cmd_display = spec.effective_update_command_display();
+        let update_available = matches!(
+            &state,
+            super::CliVersionProbeState::Ready(r)
+                if r.status == hadron_gluon::adapter::cli_version::CliVersionStatus::UpdateAvailable
+        );
+        let busy = summary.is_probing || summary.is_updating;
+        let can_update = update_cmd_display.is_some() && !busy;
+
+        let seat_id_check = seat_id.to_string();
+        let spec_check = spec.clone();
+        let check_btn = {
+            let btn = crate::app::widgets::chip_button(gpui::SharedString::from(format!(
+                "cli-version-check-{seat_id}"
+            )))
+            .child(
+                Icon::new(if summary.is_probing {
+                    IconName::LoaderCircle
+                } else {
+                    IconName::Redo
+                })
+                .xsmall(),
+            )
+            .child(if summary.is_probing { "Checking…" } else { "Check" })
+            .tooltip(|window, cx| {
+                Tooltip::new("Check installed and latest CLI version").build(window, cx)
+            });
+            if busy {
+                btn.cursor_default().opacity(0.55)
+            } else {
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    this.start_cli_version_probe(&seat_id_check, spec_check.clone(), cx);
+                }))
+            }
+        };
+
+        let seat_id_update = seat_id.to_string();
+        let spec_update = spec.clone();
+        let update_tooltip = update_cmd_display
+            .as_ref()
+            .map(|cmd| format!("Run update command: {cmd}"))
+            .unwrap_or_else(|| "No automatic update command configured for this CLI".to_string());
+        let update_btn = {
+            let mut btn = crate::app::widgets::chip_button(gpui::SharedString::from(format!(
+                "cli-version-update-{seat_id}"
+            )))
+            .child(
+                Icon::new(if summary.is_updating {
+                    IconName::LoaderCircle
+                } else {
+                    IconName::ArrowUp
+                })
+                .xsmall(),
+            )
+            .child(if summary.is_updating {
+                "Updating…"
+            } else {
+                "Update CLI"
+            })
+            .tooltip(move |window, cx| Tooltip::new(update_tooltip.clone()).build(window, cx));
+            if update_available && can_update {
+                btn = btn.border_color(theme::accent()).text_color(theme::accent());
+            }
+            if can_update {
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    this.start_cli_update(&seat_id_update, spec_update.clone(), cx);
+                }))
+            } else {
+                btn.cursor_default().opacity(0.55)
+            }
+        };
+
+        let left_info = v_flex()
+            .flex_1()
+            .min_w(px(180.0))
+            .gap_1()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(theme::bg_surface_raised())
+                            .border_1()
+                            .border_color(theme::hairline_border())
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .child(spec.program.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::text())
+                            .child(summary.installed_text),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(theme::bg_surface_raised())
+                            .border_1()
+                            .border_color(badge_color)
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(badge_color)
+                            .child(summary.badge_text),
+                    ),
+            )
+            .when_some(update_cmd_display, |v, cmd_disp| {
+                v.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .truncate()
+                        .child(format!("Update command: {cmd_disp}")),
+                )
+            })
+            .when_some(summary.detail_note, |v, note| {
+                v.child(
+                    div()
+                        .text_xs()
+                        .text_color(if summary.detail_is_error {
+                            theme::error()
+                        } else {
+                            theme::text_muted()
+                        })
+                        .child(note),
+                )
+            });
+
+        settings_card_section(
+            "CLI Binary Version",
+            Some(IconName::SquareTerminal),
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .flex_wrap()
+                .child(left_info)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .flex_shrink_0()
+                        .child(check_btn)
+                        .child(update_btn),
+                ),
+        )
+    }
+}
+
 #[cfg(test)]
 mod overlay_tests {
     use super::*;
@@ -3439,6 +3837,175 @@ mod overlay_tests {
                 && nav_block.contains(".w(px(3.0))")
                 && nav_block.contains(".cursor_pointer()"),
             "settings_nav_row must match aligned geometry and cursor_pointer"
+        );
+    }
+
+    #[test]
+    fn cli_version_badge_summary_formats_all_states_and_statuses() {
+        use hadron_gluon::adapter::cli_version::{CliVersionReport, CliVersionStatus, SemVer};
+
+        let idle = cli_version_badge_summary(&super::super::CliVersionProbeState::Idle);
+        assert_eq!(idle.installed_text, "Not checked");
+        assert_eq!(idle.badge_text, "Idle");
+        assert_eq!(idle.badge_tone, CliVersionBadgeTone::Muted);
+
+        let probing = cli_version_badge_summary(&super::super::CliVersionProbeState::Probing);
+        assert!(probing.is_probing);
+        assert_eq!(probing.badge_text, "Checking…");
+
+        let updating = cli_version_badge_summary(&super::super::CliVersionProbeState::Updating);
+        assert!(updating.is_updating);
+        assert_eq!(updating.badge_text, "Updating…");
+
+        let err = cli_version_badge_summary(&super::super::CliVersionProbeState::Error(
+            "exit code 1".to_string(),
+        ));
+        assert_eq!(err.badge_tone, CliVersionBadgeTone::Error);
+        assert!(err.detail_is_error);
+        assert_eq!(err.detail_note.as_deref(), Some("exit code 1"));
+
+        let up_to_date = cli_version_badge_summary(&super::super::CliVersionProbeState::Ready(
+            CliVersionReport {
+                program: "claude".to_string(),
+                installed: Some(SemVer { major: 1, minor: 2, patch: 3, prerelease: None }),
+                installed_raw: Some("1.2.3".to_string()),
+                latest: Some(SemVer { major: 1, minor: 2, patch: 3, prerelease: None }),
+                latest_raw: Some("1.2.3".to_string()),
+                status: CliVersionStatus::UpToDate,
+                update_command_display: Some("claude update".to_string()),
+                note: None,
+                error: None,
+            },
+        ));
+        assert_eq!(up_to_date.installed_text, "v1.2.3");
+        assert_eq!(up_to_date.badge_text, "Up to date");
+        assert_eq!(up_to_date.badge_tone, CliVersionBadgeTone::Success);
+
+        let update_avail = cli_version_badge_summary(&super::super::CliVersionProbeState::Ready(
+            CliVersionReport {
+                program: "claude".to_string(),
+                installed: Some(SemVer { major: 1, minor: 2, patch: 3, prerelease: None }),
+                installed_raw: Some("1.2.3".to_string()),
+                latest: Some(SemVer { major: 1, minor: 3, patch: 0, prerelease: None }),
+                latest_raw: Some("1.3.0".to_string()),
+                status: CliVersionStatus::UpdateAvailable,
+                update_command_display: Some("claude update".to_string()),
+                note: None,
+                error: None,
+            },
+        ));
+        assert_eq!(update_avail.badge_text, "v1.2.3 \u{2192} v1.3.0");
+        assert_eq!(update_avail.badge_tone, CliVersionBadgeTone::Warning);
+
+        let installed_only = cli_version_badge_summary(&super::super::CliVersionProbeState::Ready(
+            CliVersionReport {
+                program: "agy".to_string(),
+                installed: Some(SemVer { major: 0, minor: 9, patch: 1, prerelease: None }),
+                installed_raw: Some("0.9.1".to_string()),
+                latest: None,
+                latest_raw: None,
+                status: CliVersionStatus::InstalledOnly,
+                update_command_display: Some("agy update".to_string()),
+                note: None,
+                error: None,
+            },
+        ));
+        assert_eq!(installed_only.badge_text, "Installed");
+        assert_eq!(installed_only.badge_tone, CliVersionBadgeTone::Info);
+
+        let not_found = cli_version_badge_summary(&super::super::CliVersionProbeState::Ready(
+            CliVersionReport {
+                program: "missing".to_string(),
+                installed: None,
+                installed_raw: None,
+                latest: None,
+                latest_raw: None,
+                status: CliVersionStatus::NotFound,
+                update_command_display: None,
+                note: None,
+                error: Some("failed to run 'missing'".to_string()),
+            },
+        ));
+        assert_eq!(not_found.installed_text, "Not found");
+        assert_eq!(not_found.badge_text, "Not found");
+        assert_eq!(not_found.badge_tone, CliVersionBadgeTone::Error);
+        assert!(not_found.detail_is_error);
+    }
+
+    #[test]
+    fn settings_batch_cli_probe_helpers_and_sidebar_update_indicator() {
+        use hadron_gluon::adapter::cli_version::{CliVersionReport, CliVersionStatus, SemVer};
+        use hadron_lattice::{CliSpec, Flavor, QuarkId, Seat, Team, Transport};
+        use std::collections::HashMap;
+
+        let mut repo_seat =
+            Seat::cli(QuarkId::new("cli-agy"), "antigravity", "gemini-4-hydrogen", Flavor::Worker);
+        repo_seat.cli = Some(CliSpec::generic("agy-repo".to_string(), vec![]));
+
+        let mut global_override =
+            Seat::cli(QuarkId::new("cli-agy"), "antigravity", "gemini-4-hydrogen", Flavor::Worker);
+        global_override.cli = Some(CliSpec::generic("agy-global".to_string(), vec![]));
+
+        let global_catalogue_cli =
+            Seat::cli(QuarkId::new("cli-claude"), "claude", "claude-sonnet-4-5", Flavor::Worker);
+
+        let mut global_acp =
+            Seat::cli(QuarkId::new("acp-agy"), "antigravity", "gemini", Flavor::Worker);
+        global_acp.transport = Transport::Acp;
+
+        let team = Team {
+            quarks: vec![repo_seat],
+            ..Default::default()
+        };
+        let global = Team {
+            quarks: vec![global_override, global_catalogue_cli, global_acp],
+            ..Default::default()
+        };
+
+        let targets = super::super::collect_cli_version_targets(&team, &global);
+        let ids: Vec<&str> = targets.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, vec!["cli-agy", "cli-claude"]);
+        assert_eq!(targets[0].1.program, "agy-repo", "repo override must win over global");
+        assert_eq!(targets[1].1.program, "claude", "catalogue CLI seat must be included");
+
+        let mut probes = HashMap::new();
+        assert!(!super::super::cli_seat_has_update_available(&probes, "cli-agy"));
+        assert_eq!(super::super::count_cli_updates_available(&probes, &targets), 0);
+        assert!(!super::super::any_cli_probe_in_flight(&probes, &targets));
+
+        probes.insert(
+            "cli-agy".to_string(),
+            super::super::CliVersionProbeState::Probing,
+        );
+        assert!(super::super::any_cli_probe_in_flight(&probes, &targets));
+
+        probes.insert(
+            "cli-claude".to_string(),
+            super::super::CliVersionProbeState::Ready(CliVersionReport {
+                program: "claude".to_string(),
+                installed: Some(SemVer { major: 1, minor: 0, patch: 0, prerelease: None }),
+                installed_raw: Some("1.0.0".to_string()),
+                latest: Some(SemVer { major: 1, minor: 1, patch: 0, prerelease: None }),
+                latest_raw: Some("1.1.0".to_string()),
+                status: CliVersionStatus::UpdateAvailable,
+                update_command_display: Some("claude update".to_string()),
+                note: None,
+                error: None,
+            }),
+        );
+        assert!(super::super::cli_seat_has_update_available(&probes, "cli-claude"));
+        assert!(!super::super::cli_seat_has_update_available(&probes, "cli-agy"));
+        assert_eq!(super::super::count_cli_updates_available(&probes, &targets), 1);
+
+        // Source-wiring guard: sidebar exposes batch Check All button and per-quark update dot.
+        let src = include_str!("overlay.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            prod.contains("settings-check-all-cli-versions")
+                && prod.contains("start_all_cli_version_probes")
+                && prod.contains("settings-cli-update-dot-")
+                && prod.contains("cli_seat_has_update_available"),
+            "Settings sidebar must wire batch Check All CLI Versions trigger and per-quark update dot"
         );
     }
 }

@@ -5,6 +5,53 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.2] - 2026-12-16
+
+### Added
+- **Native Upstream Inline `ChatTokenPlugin` for 5 Foreground-Only Chat Token Colors (`hadron-chamber`)**:
+  - Added `ChatTokenPlugin` (`MarkdownPlugin::render_inline` -> `InlineElement` in `crates/hadron-chamber/src/app/chat_tokens.rs`), registered in `OnceLock`-cached `chamber_markdown_extensions()` (`crates/hadron-chamber/src/mermaid/plugin.rs`), rendering `@mentions` (`[@Name](hadron-mention:Name)`) in bold `theme::mention()`, `/commands` (`[/cmd](hadron-cmd:cmd)`) in bold `theme::command()`, and `file://` links (`[label](file://... "title")`) in clickable `theme::file_link()` with hover underline and full-path tooltip — all foreground-only with no background boxes and plain-text copy fidelity (`@Name`, `/cmd`, file label).
+  - Added dark/light WCAG-checked `theme::mention()` (`#f472b6` / `#be185d`) and `theme::command()` (`#2dd4bf` / `#0f766e`) tokens in `crates/hadron-chamber/src/theme.rs` (reused by `diagram_palette()`), restored `Theme::link = theme::link()` (blue `#38bdf8` / `#0969da`) for `https://` web links in `crates/hadron-chamber/src/app/mod.rs`, and retained `style.inline_code` (`theme::accent()` on `theme::bg_elevated()`) for `` `inline code` ``.
+  - Replaced HTML `<mark>` pill and inline-code command rewrites in `crates/hadron-chamber/src/app/mentions.rs` and removed theme-color cache invalidation from `ParsedMarkdownCache` in `crates/hadron-chamber/src/app/render/chat.rs`.
+- **Built-In `/upgrade` Command & Skill + `/release` & `/evolve` Dependency Freshness Hooks (`hadron-gluon`, `hadron-chamber`, `docs`)**:
+  - Added built-in `upgrade` skill (`crates/hadron-gluon/invariants/skills/upgrade.md`, `crates/hadron-gluon/src/skills.rs`, `crates/hadron-gluon/testdata/builtins_index_snapshot.txt`) providing a 3-tier semver risk policy across ecosystems (safe patch/minor auto-apply behind full gates, breaking major plan/explicit opt-in, exact/git pin lag reporting, plus `--check` read-only mode), wired into `COMMANDS` (`crates/hadron-chamber/src/text.rs`), `app/input.rs`, and `docs/commands.md`.
+  - Added a read-only pre-flight dependency and security advisory check to the built-in `release` skill (`crates/hadron-gluon/invariants/skills/release.md`) so releases flag critical CVEs or major lag without auto-mutating manifests inside `/release`.
+
+### Changed
+- **Upgrade to crates.io `gpui 0.3.0`, `gpui-component 1.0.0`, `gpui-kit-assets 1.0.0` & Rust 1.100 MSRV (`hadron-chamber`, `hadron-forge`, `deps`, `docs`)**:
+  - Migrated `hadron-chamber` from git-pinned `gpui 0.2.2` / `gpui-component 0.5.2` to official crates.io releases `gpui = "=0.3.0"`, `gpui_platform = "=0.3.0"`, `gpui-component = "1.0.0"`, `gpui-base = "1.0.0"`, `gpui-kit-assets = "1.0.0"`, and dev `gpui_renderer_wgpu = "=0.3.0"` (zero `git+` dependencies remaining in `Cargo.lock`).
+  - Unified workspace `tree-sitter` on `0.27` (`crates/hadron-forge/Cargo.toml`), bumped workspace `rust-version = "1.100"` in `Cargo.toml` (`gpui-macros 0.3.0` requires `str::trim_prefix`), and adapted Chamber APIs (`Textarea`/`TextareaState`, `ScrollbarMode`, `gpui_base::TextSelection`, `WindowBounds::centered`, async `open_window`, `CosmicTextSystem`, `Root` border alignment, `ScrollEvent`/`on_scroll`) while retaining `StuckSelectionGuard` as defence-in-depth (`crates/hadron-chamber/src/window_frame.rs`).
+  - Updated MSRV and upstream GPUI documentation in `README.md`, `docs/development/building-from-source.md`, `docs/architecture/engineering-deep-dive.md`, and `docs/architecture/system-diagrams.md`.
+
+### Fixed
+- **Concurrent CLI Version Probe Timeout Headroom (`hadron-gluon`)**:
+  - Raised the shared probe timeout in `probe_cli_versions_concurrent_executes_real_probes_and_bounded_timeouts` (`crates/hadron-gluon/src/adapter/cli_version.rs`) from `120ms` to `2s` (with `< 15s` elapsed guard and diagnostics) to prevent flakes under loaded parallel builds while still verifying bounded timeout cancellation.
+
+## [0.34.1] - 2026-12-16
+
+### Added
+- **CLI Quark Binary Version Probing, `/cli` Chat Command & Headless `hadron cli` (`hadron-gluon`, `hadron-chamber`)**:
+  - Added `crates/hadron-gluon/src/adapter/cli_version.rs` providing CLI version metadata, bounded installed/latest probing (`probe_cli_version`, `probe_cli_versions_concurrent` with bounded worker pool and panic-resilient shared per-index results), SSOT `effective_cli_spec_for_seat`, and user-triggered bounded updates (`run_cli_update`).
+  - Added the `CLI Binary Version` settings card with off-thread `Check All` batch probing (`start_all_cli_version_probes` in `crates/hadron-chamber/src/app/settings/acp_probe.rs`), `/cli [status | update [@Quark | all]]` chat command (`crates/hadron-chamber/src/text.rs`, `app/actions/commands.rs`), and headless `hadron cli [status | update (<id>|all)] [--repo <path>] [--team <path>] [--json]` with type-safe `CliUpdateTarget` (`crates/hadron-chamber/src/{headless_runner,launcher}.rs`, `docs/commands.md`, `README.md`).
+- **File Tree Inline Image/GIF Previews & Settings Scroll Reset (`hadron-chamber`)**:
+  - Added typed `WorkspaceFilePreview` supporting inline image and animated GIF rendering, binary summary cards, bounded `512 KiB` text previews, and Settings category scroll-offset resets (`crates/hadron-chamber/src/{workspace_io,app/render/terminal,app/settings/overlay}.rs`).
+- **Modular `crates_graph.rs` & Full Visualizer Pan/Zoom Parity (`hadron-chamber`)**:
+  - Extracted `VisualizerMode::Dependencies` (`crates_and_modules_view` and its layout/filter/inspector helpers and tests) from `visualizer.rs` into dedicated `crates/hadron-chamber/src/app/render/crates_graph.rs`, adding scroll-wheel zoom, left-drag pan, inline `#crates-canvas-legend` zoom/`Reset` controls, and double-click canvas reset parity.
+  - Restored `Visualizer > Nucleus Graph` canvas `.size_full()` sizing and added 2D pan/zoom/reset controls (`crates/hadron-chamber/src/app/render/nucleus_graph.rs`), and polished titlebar project badge parity and `Stats` clarity (`crates/hadron-chamber/src/app/render/{titlebar,stats}.rs`).
+
+### Changed
+- **SSOT `NucleusHealthReport::warnings()` Wiring (`hadron-gatekeeper`, `hadron-forge`)**:
+  - Wired `NucleusHealthReport::warnings()` into `RepoMonitor::check_repo` (`RepoHealthReport.nucleus_warnings` in `crates/hadron-gatekeeper/src/repo_monitor.rs`) and `hadron-forge::nucleus_lint::lint_nucleus` (`crates/hadron-forge/src/nucleus_lint.rs`), deduplicating budget and oversized `features.md` row warning formatting.
+- **Consolidated `widgets.rs` & `visualizer.rs` SSOT Source Guards (`hadron-chamber`)**:
+  - Extended `visualiser_evolution_ssot_widgets_palettes_scrollbars_and_icons_stay_wired` and the `v_resizable(` prohibition in `crates/hadron-chamber/src/app/widgets.rs` to cover `crates_graph.rs`, and scoped `visualizer.rs` source guards to production code before `\n#[cfg(test)]\nmod tests`.
+
+### Fixed
+- **Stuck `TextView` Hover Auto-Selection & Cross-Canvas `MouseUp` Deselection (`hadron-chamber`)**:
+  - Added `StuckSelectionGuard` (`crates/hadron-chamber/src/window_frame.rs`) to prevent GPUI `TextView` hover auto-selection from sticking after a window click.
+  - Guarded `on_mouse_up` canvas deselection with `had_canvas_mouse_down && !was_drag`, stopped `MouseDownEvent`+`MouseUpEvent` propagation on node cards and control pills, added `.on_mouse_up_out` drag cleanup across `crates_graph.rs`, `features_graph.rs`, `nucleus_graph.rs`, and `visualizer.rs`, and eliminated the global Swarm 3D drag atomic in favor of per-`Chamber` state (`crates/hadron-chamber/src/app/mod.rs`).
+- **Bounded Modal Scroll Viewports & Guard Hardening (`hadron-chamber`, `hadron-gatekeeper`, `hadron-gluon`)**:
+  - Introduced `modal_scroll_viewport` across Changelog (`#changelog-list`), Keyboard Shortcuts (`#shortcuts-list`), and Project Switcher (`#switcher-projects-list`) overlays (`crates/hadron-chamber/src/app/render/overlays.rs`) with GPUI layout tests.
+  - Hardened empty-turn hard-quota error detection in `crates/hadron-gluon/src/adapter/cli.rs` (clearing stale `last_hard_quota_hint` on `line_marks_tool_recovery`), fixed `claim_auditor.rs` to flag `--skip` / `--skip=` after `--` and avoid false mismatch messages when report and gate commands match, and stripped string/comment shadow literals from source guards (`crates/hadron-gatekeeper/src/claim_auditor.rs`).
+
 ## [0.34.0] - 2026-12-15
 
 ### Added

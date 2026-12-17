@@ -1107,24 +1107,27 @@ pub fn quark_constellation_colors() -> [Rgba; 4] {
 }
 /// Eight-hue diagram/chart palette led by the active theme's semantic tokens.
 pub fn diagram_palette() -> [Rgba; 8] {
-    let (slot5, slot7) = if is_dark() {
-        (rgb(0x2dd4bf), rgb(0xf472b6))
-    } else {
-        (rgb(0x0f766e), rgb(0xbe185d))
-    };
     [
         info(),
         success(),
         warning(),
         accent_secondary(),
         error(),
-        slot5,
+        command(),
         text_secondary(),
-        slot7,
+        mention(),
     ]
 }
 pub fn danger() -> Rgba {
     rgb(0xef4444) // standard red — window close-button hover
+}
+/// Chat `@mention` foreground color — rose-pink `#f472b6` on dark, `#be185d` on light.
+pub fn mention() -> Rgba {
+    if is_dark() { rgb(0xf472b6) } else { rgb(0xbe185d) }
+}
+/// Chat `/command` foreground color — teal `#2dd4bf` on dark, `#0f766e` on light.
+pub fn command() -> Rgba {
+    if is_dark() { rgb(0x2dd4bf) } else { rgb(0x0f766e) }
 }
 /// Markdown link colour in chat — default palette blue #38bdf8 on dark, #0969da on light.
 pub fn link() -> Rgba {
@@ -1404,6 +1407,221 @@ mod tests {
         assert_eq!(halo_error(), Hsla::from(rgb(0x446688)));
     }
 
+    /// Strips `//` line comments, `/* ... */` block comments, and Rust string literals
+    /// (`"..."`, `b"..."`, `r#"..."#`, `br#"..."#`) while preserving newline counts so
+    /// 1-based line numbers remain exact for source-guard diagnostics.
+    fn strip_comments_and_string_literals_preserving_lines(src: &str) -> String {
+        let mut out = String::with_capacity(src.len());
+        let bytes = src.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            // Line comment: skip until newline (keep '\n' in main loop).
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            // Block comment (supports nesting): preserve newlines.
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                i += 2;
+                let mut depth = 1usize;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        if bytes[i] == b'\n' {
+                            out.push('\n');
+                        }
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            let prev_is_ident =
+                i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            // Char or byte literal (`'a'`, `'\''`, `'"'`, `'\u{...}'`, `b'"'`): keep verbatim
+            // so `'"'` does not open a string literal, while ignoring lifetimes (`'a`).
+            let char_quote = if bytes[i] == b'\'' {
+                Some(i)
+            } else if !prev_is_ident
+                && bytes[i] == b'b'
+                && i + 1 < bytes.len()
+                && bytes[i + 1] == b'\''
+            {
+                Some(i + 1)
+            } else {
+                None
+            };
+            if let Some(q_idx) = char_quote {
+                let char_end = if q_idx + 1 < bytes.len() && bytes[q_idx + 1] == b'\\' {
+                    let mut j = q_idx + 2;
+                    if j < bytes.len() {
+                        let esc = src[j..].chars().next().expect("valid utf-8");
+                        j += esc.len_utf8();
+                        while j < bytes.len()
+                            && bytes[j] != b'\''
+                            && bytes[j] != b'\n'
+                            && j - q_idx <= 12
+                        {
+                            let ch = src[j..].chars().next().expect("valid utf-8");
+                            j += ch.len_utf8();
+                        }
+                        (j < bytes.len() && bytes[j] == b'\'').then_some(j + 1)
+                    } else {
+                        None
+                    }
+                } else if q_idx + 1 < bytes.len() {
+                    let ch = src[q_idx + 1..].chars().next().expect("valid utf-8");
+                    let after = q_idx + 1 + ch.len_utf8();
+                    (ch != '\'' && ch != '\n' && ch != '\r' && bytes.get(after) == Some(&b'\''))
+                        .then_some(after + 1)
+                } else {
+                    None
+                };
+                if let Some(end) = char_end {
+                    out.push_str(&src[i..end]);
+                    i = end;
+                    continue;
+                }
+            }
+            // Raw or byte-raw string literal: r"...", r#"..."#, br"...", br#"..."#.
+            let raw_start = if !prev_is_ident && bytes[i] == b'r' {
+                Some(i + 1)
+            } else if !prev_is_ident
+                && bytes[i] == b'b'
+                && i + 1 < bytes.len()
+                && bytes[i + 1] == b'r'
+            {
+                Some(i + 2)
+            } else {
+                None
+            };
+            if let Some(mut j) = raw_start {
+                let mut hashes = 0usize;
+                while j < bytes.len() && bytes[j] == b'#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    j += 1;
+                    let mut newlines = 0usize;
+                    while j < bytes.len() {
+                        if bytes[j] == b'\n' {
+                            newlines += 1;
+                        }
+                        if bytes[j] == b'"' {
+                            let mut k = j + 1;
+                            let mut matched = 0usize;
+                            while matched < hashes && k < bytes.len() && bytes[k] == b'#' {
+                                matched += 1;
+                                k += 1;
+                            }
+                            if matched == hashes {
+                                j = k;
+                                break;
+                            }
+                        }
+                        j += 1;
+                    }
+                    out.push_str("\"\"");
+                    for _ in 0..newlines {
+                        out.push('\n');
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            // Byte string literal `b"..."` or normal string literal `"..."`.
+            let str_quote = if bytes[i] == b'"' {
+                Some(i)
+            } else if !prev_is_ident
+                && bytes[i] == b'b'
+                && i + 1 < bytes.len()
+                && bytes[i + 1] == b'"'
+            {
+                Some(i + 1)
+            } else {
+                None
+            };
+            if let Some(q_idx) = str_quote {
+                i = q_idx + 1;
+                let mut newlines = 0usize;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        if bytes[i + 1] == b'\n' {
+                            newlines += 1;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'\n' {
+                        newlines += 1;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push_str("\"\"");
+                for _ in 0..newlines {
+                    out.push('\n');
+                }
+                continue;
+            }
+            let ch = src[i..].chars().next().expect("valid utf-8");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+
+    fn find_banned_shadow_calls(path_label: &str, src: &str) -> Vec<String> {
+        let stripped = strip_comments_and_string_literals_preserving_lines(src);
+        let mut hits = Vec::new();
+        for (idx, line) in stripped.lines().enumerate() {
+            if line.contains(concat!(".shadow_", "lg(")) || line.contains(concat!(".shadow_", "sm("))
+            {
+                hits.push(format!("{path_label}:{}", idx + 1));
+            }
+        }
+        hits
+    }
+
+    #[test]
+    fn test_zero_banned_shadows_strips_strings_and_comments_and_catches_real_calls() {
+        let safe_prose = concat!(
+            "// .shadow_", "lg(cx)\n",
+            "/* block .shadow_", "sm(cx)\n",
+            "   still inside comment .shadow_", "lg() */\n",
+            "const RELEASE_NOTE: &str = \"blocked .shadow_", "lg( and .shadow_", "sm( in UI\";\n",
+            "const RAW_NOTE: &str = r#\"multiline\n.shadow_", "lg(foo)\"#;\n",
+            "let quote_char = '\"';\n",
+            "let ok = div().bg(theme::glass_card());\n",
+        );
+        assert!(
+            find_banned_shadow_calls("releases.rs", safe_prose).is_empty(),
+            "comments and string literals must not trigger shadow guard"
+        );
+
+        let real_calls = concat!(
+            "const NOTE: &str = \"line 1\nline 2 .shadow_", "lg(safe)\";\n",
+            "fn bad(d: Div) {\n",
+            "    let a = d.shadow_", "lg();\n",
+            "    let b = d.shadow_", "sm();\n",
+            "}\n",
+        );
+        assert_eq!(
+            find_banned_shadow_calls("bad.rs", real_calls),
+            vec!["bad.rs:4".to_string(), "bad.rs:5".to_string()]
+        );
+    }
+
     #[test]
     fn test_semantic_chrome_tokens_and_zero_banned_shadows() {
         let _guard = lock_obsidian_theme();
@@ -1426,17 +1644,7 @@ mod tests {
                     walk_rs(&p, hits);
                 } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
                     if let Ok(content) = std::fs::read_to_string(&p) {
-                        for (idx, line) in content.lines().enumerate() {
-                            let trimmed = line.trim_start();
-                            if trimmed.starts_with("//") {
-                                continue;
-                            }
-                            if trimmed.contains(concat!(".shadow_", "lg("))
-                                || trimmed.contains(concat!(".shadow_", "sm("))
-                            {
-                                hits.push(format!("{}:{}", p.display(), idx + 1));
-                            }
-                        }
+                        hits.extend(find_banned_shadow_calls(&p.display().to_string(), &content));
                     }
                 }
             }
@@ -2079,6 +2287,60 @@ mod tests {
         assert_eq!(light_diagram[7], rgb(0xbe185d));
         assert!(contrast_ratio(light_diagram[5], paper) >= 4.5);
         assert!(contrast_ratio(light_diagram[7], paper) >= 4.5);
+    }
+
+    #[test]
+    fn chat_token_colors_are_distinct_and_readable_across_dark_and_light_themes() {
+        let _guard = lock_obsidian_theme();
+
+        // Obsidian (dark) preset: 5 distinct chat token foreground colors.
+        assert_eq!(mention(), rgb(0xf472b6));
+        assert_eq!(command(), rgb(0x2dd4bf));
+        assert_eq!(file_link(), rgb(0xe5c07b));
+        assert_eq!(link(), rgb(0x38bdf8));
+        let dark_tokens = [mention(), command(), file_link(), link(), accent()];
+        let dark_bg = bg_surface();
+        for (i, a) in dark_tokens.iter().enumerate() {
+            assert!(
+                contrast_ratio(*a, dark_bg) >= 4.5,
+                "dark chat token index {i} failed >=4.5:1 contrast on bg_surface"
+            );
+            for (j, b) in dark_tokens.iter().enumerate() {
+                if i != j {
+                    assert_ne!(a, b, "dark chat tokens {i} and {j} must be distinct");
+                }
+            }
+        }
+
+        // Daylight Paper (light) preset: 5 distinct high-contrast chat token colors.
+        set_active_preset(crate::config::ThemePreset::Daylight);
+        assert_eq!(mention(), rgb(0xbe185d));
+        assert_eq!(command(), rgb(0x0f766e));
+        assert_eq!(file_link(), rgb(0x9a6700));
+        assert_eq!(link(), rgb(0x0969da));
+        let light_bg = bg_surface();
+        for (i, c) in [mention(), command(), file_link(), link()].iter().enumerate() {
+            assert!(
+                contrast_ratio(*c, light_bg) >= 4.5,
+                "light chat token index {i} failed >=4.5:1 contrast on bg_surface (got {:.2})",
+                contrast_ratio(*c, light_bg)
+            );
+        }
+        // With Daylight Paper custom theme active, accent() also switches to deep violet (#7c3aed).
+        set_active_custom_theme(Some(crate::config::ThemeDefinition::preset_daylight()));
+        let light_tokens = [mention(), command(), file_link(), link(), accent()];
+        for (i, a) in light_tokens.iter().enumerate() {
+            assert!(
+                contrast_ratio(*a, light_bg) >= 4.5,
+                "light chat token index {i} failed >=4.5:1 contrast on bg_surface (got {:.2})",
+                contrast_ratio(*a, light_bg)
+            );
+            for (j, b) in light_tokens.iter().enumerate() {
+                if i != j {
+                    assert_ne!(a, b, "light chat tokens {i} and {j} must be distinct");
+                }
+            }
+        }
     }
 }
 

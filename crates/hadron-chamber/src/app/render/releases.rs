@@ -23,6 +23,36 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.2",
+        date: Some("2026-12-16"),
+        added: &[
+            "Native Inline ChatTokenPlugin for 5 Foreground-Only Chat Token Colors (hadron-chamber): Added ChatTokenPlugin (MarkdownPlugin::render_inline) in chat_tokens.rs and OnceLock-cached chamber_markdown_extensions() so @mentions (bold pink), /commands (bold teal), and clickable file:// links with tooltips (amber) render foreground-only with no background pills and plain-text copy fidelity, while restoring blue https:// web links and preserving purple inline code",
+            "Built-In /upgrade Command & Skill + /release Dep Freshness Check (hadron-gluon, hadron-chamber, docs): Added /upgrade skill with 3-tier semver risk classification (safe auto-apply behind full gates, breaking major plan/opt-in, exact/git pin lag reporting, and --check read-only mode) plus a read-only pre-flight dependency and CVE advisory step in /release",
+        ],
+        changed: &[
+            "Crates.io gpui 0.3.0 & gpui-component 1.0.0 Upgrade + Rust 1.100 MSRV (hadron-chamber, hadron-forge, deps, docs): Migrated off git-pinned gpui 0.2.2 / gpui-component 0.5.2 to crates.io gpui 0.3.0, gpui-component 1.0.0, gpui-base 1.0.0, and gpui-kit-assets 1.0.0 (zero git deps in Cargo.lock), unified tree-sitter 0.27, bumped MSRV to Rust 1.100, adapted Chamber 1.0 APIs with StuckSelectionGuard defence-in-depth, and updated MSRV/GPUI docs",
+        ],
+        fixed: &[
+            "Concurrent CLI Version Probe Test Headroom (hadron-gluon): Raised probe_cli_versions_concurrent timeout from 120ms to 2s with elapsed bounds and diagnostics in cli_version.rs to avoid flakes under loaded parallel test runs",
+        ],
+    },
+    Release {
+        version: "0.34.1",
+        date: Some("2026-12-16"),
+        added: &[
+            "CLI Quark Version Probing, /cli Command & Headless hadron cli (hadron-gluon, hadron-chamber): Added cli_version.rs with concurrent panic-resilient probing, SSOT effective_cli_spec_for_seat, bounded user-triggered updates, Settings CLI Binary Version batch Check All card, /cli chat command, and headless hadron cli status|update with type-safe CliUpdateTarget",
+            "File Tree Image/GIF Previews & Settings Scroll Reset (hadron-chamber): Added typed WorkspaceFilePreview with inline image/GIF rendering, binary summary cards, bounded 512 KiB text previews, and Settings category scroll-offset reset",
+            "Modular crates_graph.rs & Full Visualizer Pan/Zoom Parity (hadron-chamber): Extracted Visualizer Dependencies into crates_graph.rs with scroll-wheel zoom, left-drag pan, inline Reset controls, and double-click reset parity; restored Nucleus Graph canvas sizing and pan/zoom controls; polished titlebar project badge and Stats clarity",
+        ],
+        changed: &[
+            "SSOT NucleusHealthReport::warnings() Wiring & Visualizer Guards (hadron-gatekeeper, hadron-forge, hadron-chamber): Wired NucleusHealthReport::warnings() into RepoMonitor and hadron-forge::nucleus_lint, and extended widgets.rs and visualizer.rs SSOT and v_resizable source guards across crates_graph.rs",
+        ],
+        fixed: &[
+            "Stuck TextView Hover Selection & Cross-Canvas MouseUp Deselection (hadron-chamber): Added StuckSelectionGuard to stop stuck TextView hover selection after window clicks; gated canvas MouseUp deselection on had_canvas_mouse_down && !was_drag with card/pill MouseDown+MouseUp stop_propagation and per-Chamber drag state across all visualizer canvases",
+            "Bounded Modal Scroll Viewports, Empty-Turn Quota & Claim Auditor Hardening (hadron-chamber, hadron-gluon, hadron-gatekeeper): Migrated Changelog, Shortcuts, and Project Switcher overlays onto modal_scroll_viewport; hardened empty-turn hard-quota detection with tool-recovery hint clearing; flagged --skip filters and guarded identical gate commands in claim_auditor",
+        ],
+    },
+    Release {
         version: "0.34.0",
         date: Some("2026-12-15"),
         added: &[

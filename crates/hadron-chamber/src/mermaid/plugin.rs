@@ -8,8 +8,6 @@ use gpui::{
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
 };
 #[cfg(feature = "gui")]
-use gpui_component::WindowExt as _;
-#[cfg(feature = "gui")]
 use gpui_component::text::{
     MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin, markdown_ast,
 };
@@ -354,7 +352,7 @@ impl MarkdownPlugin for BadgePlugin {
                 })
                 .when_some(link_url, |this, url| {
                     this.on_click(move |_, window, cx| {
-                        window.end_text_selection(cx);
+                        gpui_base::TextSelection::end(window, cx);
                         cx.stop_propagation();
                         if url.starts_with("http://") || url.starts_with("https://") {
                             crate::sys::open_path_or_url(&url);
@@ -687,12 +685,22 @@ impl MarkdownPlugin for ImagePlugin {
     }
 }
 
-/// Returns the standard MarkdownExtensions registry configured with Mermaid, Badge pills, and Image rendering.
+/// Returns the standard MarkdownExtensions registry configured with inline chat token colors,
+/// Mermaid diagrams, Badge pills, and Image rendering.
+///
+/// Cached in a `OnceLock` so callers keep the same internal `revision()` across frames,
+/// allowing `gpui_base::TextViewState::set_markdown_extensions` to short-circuit cleanly.
 #[cfg(feature = "gui")]
 pub fn chamber_markdown_extensions() -> MarkdownExtensions {
-    MarkdownExtensions::default()
-        .plugin(MermaidPlugin)
-        .plugin(BadgePlugin)
-        .plugin(ImagePlugin)
+    static EXTENSIONS: std::sync::OnceLock<MarkdownExtensions> = std::sync::OnceLock::new();
+    EXTENSIONS
+        .get_or_init(|| {
+            MarkdownExtensions::default()
+                .plugin(crate::app::chat_tokens::ChatTokenPlugin::default())
+                .plugin(MermaidPlugin)
+                .plugin(BadgePlugin)
+                .plugin(ImagePlugin)
+        })
+        .clone()
 }
 

@@ -23,10 +23,11 @@ use gpui_component::chart::AreaChart;
 use gpui_component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_component::input::{
     Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveRight, MoveUp, Paste,
+    Textarea, TextareaState,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
-pub use gpui_component::scroll::{ScrollableElement, Scrollbar, ScrollbarShow};
+pub use gpui_component::scroll::{ScrollableElement, Scrollbar, ScrollbarMode};
 use gpui_component::switch::Switch;
 // tab imports removed
 // tag imports removed
@@ -188,6 +189,7 @@ pub enum WorkspaceMode {
 pub(crate) mod toasts;
 use toasts::{ToastKind, ToastManager};
 
+pub(crate) mod chat_tokens;
 mod mentions;
 pub(crate) use mentions::StepStatus;
 use mentions::{parse_plan_overview, parse_plan_tasks, resolve_mention_names_with_files};
@@ -377,7 +379,7 @@ struct Chamber {
     /// can inject a `MemoryStore` instead — the chamber itself never sees which.
     secret_store: Box<dyn hadron_lattice::secrets::SecretStore>,
     /// The human's message box at the foot of the chat column.
-    input: Entity<InputState>,
+    input: Entity<TextareaState>,
     /// The prompt history list for Up/Down arrow recall in the chat prompt.
     pub(super) prompt_history: Vec<String>,
     /// Active position in `prompt_history` when navigating with Up/Down arrows.
@@ -423,6 +425,7 @@ struct Chamber {
     pub(super) visualizer_hovered_quark: Option<String>,
     pub(super) visualizer_show_catalogue: bool,
     visualizer_last_mouse: Option<gpui::Point<gpui::Pixels>>,
+    visualizer_drag_moved: bool,
     pub(super) visualizer_anim_secs: f32,
     pub(super) visualizer_crates_dock_height: f32,
     pub(super) visualizer_crates_inspector_height: f32,
@@ -436,6 +439,11 @@ struct Chamber {
     pub(super) visualizer_crate_filter_input: Entity<InputState>,
     pub(super) visualizer_crate_filter_query: String,
     pub(super) visualizer_crates_only_modified: bool,
+    pub(super) visualizer_crates_zoom: f32,
+    pub(super) visualizer_crates_pan: (f32, f32),
+    pub(super) visualizer_crates_last_mouse: Option<gpui::Point<gpui::Pixels>>,
+    pub(super) visualizer_crates_drag_moved: bool,
+    pub(super) visualizer_crates_canvas_size: std::cell::Cell<(f32, f32)>,
     pub(super) visualizer_features_filter_input: Entity<InputState>,
     pub(super) visualizer_features_query: String,
     pub(super) visualizer_features_modified_only: bool,
@@ -462,6 +470,8 @@ struct Chamber {
     pub(super) nucleus_graph_pitch: f32,
     pub(super) nucleus_graph_last_mouse: Option<gpui::Point<gpui::Pixels>>,
     pub(super) nucleus_graph_drag_moved: bool,
+    pub(super) nucleus_graph_drag_mode: render::nucleus_graph::NucleusDragMode,
+    pub(super) nucleus_graph_drag_action: Option<render::nucleus_graph::NucleusDragMode>,
     pub(super) nucleus_graph_canvas_center: std::cell::Cell<(f32, f32)>,
     pub(super) nucleus_graph_hovered_note: Option<String>,
     pub(super) nucleus_notes_scroll: ScrollHandle,
@@ -652,6 +662,9 @@ struct Chamber {
     /// Whether the Settings overlay is showing, and which identity it edits.
     settings_open: bool,
     settings_target: SettingsTarget,
+    /// Scroll position for the Settings detail pane (`#settings-fields-scroll`),
+    /// reset to top whenever `settings_target` transitions or Settings reopens.
+    pub(super) settings_fields_scroll: ScrollHandle,
     /// Settings editor fields (display name + image path for the current target).
     settings_name: Entity<InputState>,
     settings_path: Entity<InputState>,
@@ -774,6 +787,8 @@ struct Chamber {
     acp_model_probe: Option<AcpModelProbe>,
     /// Monotonic generation counter guarding async ACP/CLI model probes against stale overwrites.
     acp_probe_seq: u64,
+    /// Per-seat cached CLI binary version probe and update state for `Transport::Cli` seats.
+    cli_version_probes: std::collections::HashMap<String, settings::CliVersionProbeState>,
     /// Native SelectState dropdown for Settings Model list of an ACP quark.
     acp_model_select_state: Entity<SelectState<ModelSelectDelegate>>,
     acp_model_select_key: Option<(String, Vec<String>)>,
@@ -893,7 +908,7 @@ struct Chamber {
     pub(super) update_state: UpdateState,
     pub(super) update_poll_generation: u64,
     pub(super) last_update_check_at: Option<std::time::Instant>,
-    file_tree_open: Option<(String, String)>,
+    file_tree_open: Option<crate::sys::WorkspaceFilePreview>,
     file_tree_expanded: std::collections::HashSet<String>,
     pub(super) file_tree_clipboard: Option<FileTreeClipboard>,
     pub(super) file_tree_pending_op: Option<FileTreePendingOp>,
@@ -1177,7 +1192,7 @@ impl Chamber {
         // see `completion-menu-draws-out-of-bounds`). The chat completions are our
         // own card instead (`completion_card_overlay`), driven from `InputEvent`.
         let input = cx.new(|cx| {
-            InputState::new(window, cx)
+            TextareaState::new(window, cx)
                 .auto_grow(1, 12)
                 .submit_on_enter(true)
                 .placeholder("Type @quark a message…  (Enter to send · Shift+Enter for newline)")
@@ -2390,6 +2405,7 @@ impl Chamber {
             visualizer_hovered_quark: None,
             visualizer_show_catalogue: true,
             visualizer_last_mouse: None,
+            visualizer_drag_moved: false,
             visualizer_anim_secs: 0.0,
             visualizer_crates_dock_height: render::visualizer::CRATES_DOCK_DEFAULT_HEIGHT,
             visualizer_crates_inspector_height: render::visualizer::CRATES_INSPECTOR_DEFAULT_HEIGHT,
@@ -2403,6 +2419,11 @@ impl Chamber {
             visualizer_crate_filter_input,
             visualizer_crate_filter_query: String::new(),
             visualizer_crates_only_modified: false,
+            visualizer_crates_zoom: 1.0,
+            visualizer_crates_pan: (0.0, 0.0),
+            visualizer_crates_last_mouse: None,
+            visualizer_crates_drag_moved: false,
+            visualizer_crates_canvas_size: std::cell::Cell::new((0.0, 0.0)),
             visualizer_features_filter_input,
             visualizer_features_query: String::new(),
             visualizer_features_modified_only: false,
@@ -2428,6 +2449,8 @@ impl Chamber {
             nucleus_graph_pitch: render::nucleus_graph::NUCLEUS_DEFAULT_PITCH,
             nucleus_graph_last_mouse: None,
             nucleus_graph_drag_moved: false,
+            nucleus_graph_drag_mode: render::nucleus_graph::NucleusDragMode::Orbit,
+            nucleus_graph_drag_action: None,
             nucleus_graph_canvas_center: std::cell::Cell::new((0.0, 0.0)),
             nucleus_graph_hovered_note: None,
             nucleus_notes_scroll: ScrollHandle::new(),
@@ -2552,6 +2575,7 @@ impl Chamber {
             processes_scroll: ScrollHandle::new(),
             settings_open: false,
             settings_target: SettingsTarget::Human,
+            settings_fields_scroll: ScrollHandle::new(),
             settings_name,
             settings_path,
             settings_model,
@@ -2611,6 +2635,7 @@ impl Chamber {
             wizard_state: WizardState::None,
             acp_model_probe: None,
             acp_probe_seq: 0,
+            cli_version_probes: std::collections::HashMap::new(),
             acp_model_select_state,
             acp_model_select_key: None,
             http_model_probe: None,
@@ -3322,16 +3347,17 @@ impl Chamber {
         t.tokens.tab_bar_segmented = gpui::Hsla::from(bg_surf_raised).into();
         t.danger = theme::error().into();
         t.danger_foreground = theme::text().into();
-        t.link = theme::file_link().into();
-        t.link_hover = theme::file_link().into();
-        t.link_active = theme::file_link().into();
-        t.scrollbar_show = ScrollbarShow::Hover;
+        t.link = theme::link().into();
+        t.link_hover = theme::link_hover().into();
+        t.link_active = theme::link_active().into();
+        t.scrollbar_mode = ScrollbarMode::Hover;
         t.scrollbar = gpui::rgba(0x00000000).into();
         t.scrollbar_thumb = theme::scrollbar_thumb().into();
         t.scrollbar_thumb_hover = theme::scrollbar_thumb_hover().into();
         t.tokens.scrollbar_thumb = gpui::Hsla::from(theme::scrollbar_thumb()).into();
         t.tokens.scrollbar_thumb_hover = gpui::Hsla::from(theme::scrollbar_thumb_hover()).into();
         t.window_border = theme::window_border().into();
+        t.window_radius = crate::window_frame::FRAME_RADIUS;
         t.tokens.background = gpui::Hsla::from(bg_surf).into();
         t.mode = mode;
         t.highlight_theme = widgets::github_syntax_theme();
@@ -3394,8 +3420,12 @@ pub(crate) fn handle_chat_link_click(
     _window: &mut gpui::Window,
     cx: &mut gpui::App,
 ) {
-    // `hadron://mention/…` links exist only to colour `@mention`s; never open them.
-    if event.is_right_click() || url.starts_with("hadron://") {
+    // `hadron://` / `hadron-mention:` / `hadron-cmd:` links are synthetic token markers; never open them.
+    if event.is_right_click()
+        || url.starts_with("hadron://")
+        || url.starts_with(chat_tokens::MENTION_SCHEME)
+        || url.starts_with(chat_tokens::COMMAND_SCHEME)
+    {
         return;
     }
     if let Some((path, line)) = resolve_link_for_active_workspace(url.as_ref()) {
@@ -3513,14 +3543,14 @@ pub fn run(field_path: Option<String>, chamber_lock_file: Option<std::fs::File>)
         // can't position itself, and `displays()` may enumerate nothing — so the
         // origin check must not be able to veto the size.
         let default_size = gpui::size(px(1440.0), px(900.0));
-        let mut bounds = WindowBounds::centered(default_size, cx);
+        let mut bounds = WindowBounds::centered(None, default_size, cx);
         if let Some(wb) = &prefs.window_bounds {
             let size = gpui::size(px(wb.width), px(wb.height));
             let origin = gpui::point(px(wb.x), px(wb.y));
 
             // Keep the saved size regardless — centered is the honest fallback for
             // a position we can't place.
-            bounds = WindowBounds::centered(size, cx);
+            bounds = WindowBounds::centered(None, size, cx);
 
             // Only place the window at its saved origin if a display actually
             // covers it, so an unplugged monitor can't strand it offscreen.
@@ -3572,10 +3602,10 @@ pub fn run(field_path: Option<String>, chamber_lock_file: Option<std::fs::File>)
                 // stay opaque for the fork's `Select` popups (see the palette block).
                 cx.new(|cx| {
                     Root::new(chamber, window, cx)
-                        .bordered(false)
                         .bg(gpui::transparent_black())
                 })
             })
+            .await
             .expect("failed to open window");
         })
         .detach();
@@ -3763,7 +3793,7 @@ mod tests {
     /// registered family resolves a bold face distinct from its regular.
     #[test]
     fn the_bundled_ui_and_mono_families_each_resolve_a_real_bold() {
-        let text_system = std::sync::Arc::new(gpui_wgpu::CosmicTextSystem::new("fallback"));
+        let text_system = std::sync::Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("fallback"));
         let mut cx = gpui::HeadlessAppContext::new(text_system);
         cx.update(|cx| {
             cx.text_system().add_fonts(crate::fonts::embedded()).expect("register bundled fonts");

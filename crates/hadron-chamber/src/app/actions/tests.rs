@@ -2795,3 +2795,208 @@ mod theme_polarity_tests {
         }
     }
 }
+
+#[test]
+fn cli_version_probes_state_transitions_and_seat_resolution() {
+    use crate::app::settings::{
+        begin_cli_update, begin_cli_version_probe, effective_cli_spec_for_id,
+        effective_cli_spec_for_seat, finish_cli_update, finish_cli_version_probe,
+        should_auto_probe_cli_version, CliVersionProbeState,
+    };
+    use hadron_gluon::adapter::cli_version::{
+        CliUpdateResult, CliVersionReport, CliVersionStatus, SemVer,
+    };
+    use hadron_lattice::{AcpCommand, Flavor, QuarkId, Seat, Transport};
+    use std::collections::HashMap;
+
+    let mut probes: HashMap<String, CliVersionProbeState> = HashMap::new();
+    assert!(should_auto_probe_cli_version(&probes, "cli-agy", "agy"));
+
+    // Probing prevents duplicate concurrent probes or updates.
+    assert!(begin_cli_version_probe(&mut probes, "cli-agy"));
+    assert_eq!(probes.get("cli-agy"), Some(&CliVersionProbeState::Probing));
+    assert!(!begin_cli_version_probe(&mut probes, "cli-agy"));
+    assert!(!begin_cli_update(&mut probes, "cli-agy"));
+    assert!(!should_auto_probe_cli_version(&probes, "cli-agy", "agy"));
+
+    let report_v1 = CliVersionReport {
+        program: "agy".to_string(),
+        installed: Some(SemVer {
+            major: 1,
+            minor: 0,
+            patch: 0,
+            prerelease: None,
+        }),
+        installed_raw: Some("1.0.0".to_string()),
+        latest: None,
+        latest_raw: None,
+        status: CliVersionStatus::InstalledOnly,
+        update_command_display: Some("agy update".to_string()),
+        note: None,
+        error: None,
+    };
+    finish_cli_version_probe(&mut probes, "cli-agy", report_v1.clone());
+    assert_eq!(
+        probes.get("cli-agy"),
+        Some(&CliVersionProbeState::Ready(report_v1))
+    );
+    // Same executable already Ready skips auto-probe; different executable re-probes.
+    assert!(!should_auto_probe_cli_version(&probes, "cli-agy", "agy"));
+    assert!(should_auto_probe_cli_version(&probes, "cli-agy", "claude"));
+
+    // Explicit update transitions Ready -> Updating -> Error on failure, then Ready on success.
+    assert!(begin_cli_update(&mut probes, "cli-agy"));
+    assert_eq!(probes.get("cli-agy"), Some(&CliVersionProbeState::Updating));
+    assert!(!begin_cli_version_probe(&mut probes, "cli-agy"));
+    assert!(!begin_cli_update(&mut probes, "cli-agy"));
+
+    let failed_update = CliUpdateResult {
+        ok: false,
+        summary: "network timeout".to_string(),
+        report_after: CliVersionReport {
+            program: "agy".to_string(),
+            installed: None,
+            installed_raw: None,
+            latest: None,
+            latest_raw: None,
+            status: CliVersionStatus::NotFound,
+            update_command_display: Some("agy update".to_string()),
+            note: None,
+            error: Some("failed".to_string()),
+        },
+    };
+    finish_cli_update(&mut probes, "cli-agy", &failed_update);
+    assert_eq!(
+        probes.get("cli-agy"),
+        Some(&CliVersionProbeState::Error("network timeout".to_string()))
+    );
+    assert!(should_auto_probe_cli_version(&probes, "cli-agy", "agy"));
+
+    assert!(begin_cli_update(&mut probes, "cli-agy"));
+    let ok_report = CliVersionReport {
+        program: "agy".to_string(),
+        installed: Some(SemVer {
+            major: 1,
+            minor: 1,
+            patch: 0,
+            prerelease: None,
+        }),
+        installed_raw: Some("1.1.0".to_string()),
+        latest: None,
+        latest_raw: None,
+        status: CliVersionStatus::InstalledOnly,
+        update_command_display: Some("agy update".to_string()),
+        note: None,
+        error: None,
+    };
+    let ok_update = CliUpdateResult {
+        ok: true,
+        summary: "Update command 'agy update' completed".to_string(),
+        report_after: ok_report.clone(),
+    };
+    finish_cli_update(&mut probes, "cli-agy", &ok_update);
+    assert_eq!(
+        probes.get("cli-agy"),
+        Some(&CliVersionProbeState::Ready(ok_report))
+    );
+
+    // Seat CliSpec resolution: preset CLI, custom command CLI, non-CLI ACP.
+    let cli_agy = Seat::cli(QuarkId::new("cli-agy"), "agy", "gemini", Flavor::Worker);
+    assert_eq!(
+        effective_cli_spec_for_seat(&cli_agy).map(|s| s.program),
+        Some("agy".to_string())
+    );
+
+    let mut custom_cli =
+        Seat::cli(QuarkId::new("cli-codex"), "codex", "gpt-5", Flavor::Worker);
+    custom_cli.command = Some(AcpCommand {
+        program: "codex".to_string(),
+        args: vec![],
+    });
+    assert_eq!(
+        effective_cli_spec_for_seat(&custom_cli)
+            .and_then(|s| s.effective_update_command_display()),
+        Some("npm install -g @openai/codex@latest".to_string())
+    );
+
+    let mut acp_seat = cli_agy.clone();
+    acp_seat.transport = Transport::Acp;
+    assert!(effective_cli_spec_for_seat(&acp_seat).is_none());
+
+    // Catalogue fallback: un-adopted global CLI seats must also resolve for Settings and /cli.
+    let mut repo_team = hadron_lattice::Team::default();
+    repo_team.quarks.push(cli_agy.clone());
+    let mut global_team = hadron_lattice::Team::default();
+    global_team.quarks.push(custom_cli.clone());
+    assert_eq!(
+        effective_cli_spec_for_id(&repo_team, &global_team, "cli-agy").map(|s| s.program),
+        Some("agy".to_string())
+    );
+    assert_eq!(
+        effective_cli_spec_for_id(&repo_team, &global_team, "cli-codex").map(|s| s.program),
+        Some("codex".to_string())
+    );
+    assert!(effective_cli_spec_for_id(&repo_team, &global_team, "unknown-seat").is_none());
+}
+
+#[test]
+fn probe_cli_targets_concurrent_preserves_target_order_and_updates_probe_map() {
+    use crate::app::actions::commands::probe_cli_targets_concurrent;
+    use crate::app::settings::{
+        begin_cli_version_probe, finish_cli_version_probe, CliVersionProbeState,
+    };
+    use hadron_gluon::adapter::cli_version::CliVersionStatus;
+    use hadron_lattice::CliSpec;
+    use std::collections::HashMap;
+
+    let mut targets = Vec::new();
+    #[cfg(unix)]
+    {
+        let mut echo_a = CliSpec::generic("echo".into(), vec![]);
+        echo_a.version_args = Some(vec!["1.2.3".into()]);
+        targets.push(("cli-a".to_string(), "Alpha".to_string(), echo_a));
+    }
+    targets.push((
+        "cli-missing".to_string(),
+        "Missing".to_string(),
+        CliSpec::generic("hadron-nonexistent-cli-binary-xyz".into(), vec![]),
+    ));
+    #[cfg(unix)]
+    {
+        let mut echo_b = CliSpec::generic("echo".into(), vec![]);
+        echo_b.version_args = Some(vec!["4.5.6".into()]);
+        targets.push(("cli-b".to_string(), "Beta".to_string(), echo_b));
+    }
+
+    let mut probes: HashMap<String, CliVersionProbeState> = HashMap::new();
+    for (id, _, _) in &targets {
+        assert!(begin_cli_version_probe(&mut probes, id));
+    }
+
+    let results = probe_cli_targets_concurrent(targets, std::path::Path::new("."));
+    for (id, _, report) in &results {
+        finish_cli_version_probe(&mut probes, id, report.clone());
+    }
+
+    #[cfg(unix)]
+    {
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].0, "cli-a");
+        assert_eq!(results[0].2.status, CliVersionStatus::InstalledOnly);
+        assert_eq!(results[1].0, "cli-missing");
+        assert_eq!(results[1].2.status, CliVersionStatus::NotFound);
+        assert_eq!(results[2].0, "cli-b");
+        assert_eq!(results[2].2.status, CliVersionStatus::InstalledOnly);
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, "cli-missing");
+        assert_eq!(results[0].2.status, CliVersionStatus::NotFound);
+    }
+
+    assert!(matches!(
+        probes.get("cli-missing"),
+        Some(CliVersionProbeState::Ready(r)) if r.status == CliVersionStatus::NotFound
+    ));
+}

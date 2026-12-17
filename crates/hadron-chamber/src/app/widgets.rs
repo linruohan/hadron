@@ -341,7 +341,10 @@ pub(super) fn drag_region(id: &'static str) -> impl IntoElement {
         .flex_1()
         .h_full()
         .window_control_area(WindowControlArea::Drag)
-        .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            gpui_component::GlobalState::suppress_text_selection(cx);
+            window.start_window_move();
+        })
 }
 
 pub(super) fn effective_presence_state(
@@ -1597,11 +1600,10 @@ pub(super) fn markdown_style(ui_font_size: Option<f32>, word_wrap: bool) -> gpui
         cb.overflow.x = Some(gpui::Overflow::Scroll);
     }
     style.code_block = cb;
-    // Inline code and `/command` tokens (rewritten to `` **`/cmd`** `` by
-    // `mentions::resolve_mention_names_with_human`): upstream `TextView` paints inline
-    // code with `theme::accent()` (purple `#a87ffb` on `#1f1f1f`), clickable `@file`
-    // links with `cx.theme().link` (`theme::file_link()`, yellow `#e5c07b`), and
-    // resolved `@mention`s with a pink `<mark color="#f472b640">` pill highlight.
+    // Chat token styling is split across five foreground-only categories:
+    // `@mention` (`hadron-mention:`), `/command` (`hadron-cmd:`), and `file://` links are
+    // painted without background by `ChatTokenPlugin`, `https://` links use `theme::link()`,
+    // and inline code uses `style.inline_code` (`theme::accent()` on `theme::bg_elevated()`).
     style.inline_code = gpui::HighlightStyle {
         color: Some(theme::accent().into()),
         background_color: Some(theme::bg_elevated().into()),
@@ -1627,9 +1629,10 @@ pub(super) fn session_card() -> gpui::Div {
 pub(super) fn progress_meter(frac: f32, fill: impl Into<gpui::Fill>) -> impl IntoElement {
     div()
         .w_full()
-        .h(px(3.0))
+        .h(px(4.0))
         .rounded_full()
-        .bg(theme::bg_base())
+        .bg(theme::bg_surface_raised())
+        .overflow_hidden()
         .child(
             div()
                 .h_full()
@@ -1640,7 +1643,7 @@ pub(super) fn progress_meter(frac: f32, fill: impl Into<gpui::Fill>) -> impl Int
 }
 
 /// A KPI tile: a big value over a small label, for the session totals row.
-pub(super) fn stat_tile(label: &str, value: String, accent: gpui::Rgba) -> impl IntoElement {
+pub(super) fn stat_tile(label: &str, value: String, accent: gpui::Rgba) -> gpui::Div {
     stat_tile_with_note(label, value, accent, None, None)
 }
 
@@ -1651,7 +1654,7 @@ pub(super) fn stat_tile_with_note(
     accent: gpui::Rgba,
     badge: Option<&str>,
     tooltip_text: Option<&str>,
-) -> impl IntoElement {
+) -> gpui::Div {
     let has_badge = badge.is_some();
     let badge_str = badge.unwrap_or("").to_string();
     let tt_str = tooltip_text.unwrap_or("").to_string();
@@ -1661,9 +1664,9 @@ pub(super) fn stat_tile_with_note(
         .gap_1()
         .p_3()
         .rounded_lg()
-        .bg(theme::term_bg())
+        .bg(theme::glass_card())
         .border_1()
-        .border_color(theme::glass_highlight())
+        .border_color(theme::hairline_border())
         .child(
             h_flex()
                 .items_center()
@@ -1753,7 +1756,7 @@ mod tests {
         let mut highlighter = SyntaxHighlighter::new("rust");
         let rope = Rope::from_str(code);
         highlighter.update(None, &rope, None);
-        let styles = highlighter.styles(&(0..code.len()), &theme);
+        let styles = highlighter.styles(&(0..code.len()), theme.as_ref());
         assert!(!styles.is_empty(), "Highlighter should return parsed token styles for Rust");
 
         let kw_style = theme.style("keyword").unwrap();
@@ -2451,6 +2454,7 @@ mod draft_tests {
         let prod_only = |src: &'static str| src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
 
         let visualizer = prod_only(include_str!("render/visualizer.rs"));
+        let crates_graph = prod_only(include_str!("render/crates_graph.rs"));
         let nucleus_graph = prod_only(include_str!("render/nucleus_graph.rs"));
         let canvas = prod_only(include_str!("render/canvas.rs"));
 
@@ -2460,12 +2464,23 @@ mod draft_tests {
                 && visualizer.contains("widgets::capsule_tab_pill("),
             "visualizer.rs must route mode tabs through SSOT capsule_tab_bar/pill"
         );
-        assert!(
-            nucleus_graph.contains("widgets::filter_pill("),
-            "nucleus_graph.rs must route filter tabs through SSOT widgets::filter_pill"
-        );
+        for (name, src) in [("crates_graph", crates_graph), ("nucleus_graph", nucleus_graph)] {
+            assert!(
+                src.contains("widgets::filter_pill("),
+                "{name} must route filter toggles/tabs through SSOT widgets::filter_pill"
+            );
+            assert!(
+                src.contains("widgets::empty_state("),
+                "{name} must route loading/empty states through SSOT widgets::empty_state"
+            );
+            assert!(
+                src.contains(".vertical_scrollbar("),
+                "{name} must attach persistent vertical scrollbars to scrollable drawers/docks"
+            );
+        }
         for (name, src) in [
             ("visualizer", visualizer),
+            ("crates_graph", crates_graph),
             ("nucleus_graph", nucleus_graph),
             ("canvas", canvas),
         ] {
@@ -2492,15 +2507,11 @@ mod draft_tests {
                 "{name} must not use raw lightning/close glyphs"
             );
         }
-        for (name, src) in [("visualizer", visualizer), ("nucleus_graph", nucleus_graph)] {
-            assert!(
-                src.contains("widgets::empty_state("),
-                "{name} must route loading/empty states through SSOT widgets::empty_state"
-            );
-            assert!(
-                src.contains(".vertical_scrollbar("),
-                "{name} must attach persistent vertical scrollbars to scrollable drawers/docks"
-            );
+        for (name, src) in [
+            ("visualizer", visualizer),
+            ("crates_graph", crates_graph),
+            ("nucleus_graph", nucleus_graph),
+        ] {
             assert!(
                 src.contains(".size_full()"),
                 "{name} must keep explicit .size_full() on viewport canvases"
@@ -2510,10 +2521,12 @@ mod draft_tests {
                 "{name} must use bg_elevated/glass_card/accent_soft instead of tab_bar_bg"
             );
         }
-        assert!(
-            visualizer.contains("SwarmCanvasPalette::for_theme()"),
-            "visualizer.rs must paint Swarm 3D / Dependencies via polarity-aware SwarmCanvasPalette"
-        );
+        for (name, src) in [("visualizer", visualizer), ("crates_graph", crates_graph)] {
+            assert!(
+                src.contains("SwarmCanvasPalette::for_theme()"),
+                "{name} must paint Swarm 3D / Dependencies via polarity-aware SwarmCanvasPalette"
+            );
+        }
         assert!(
             nucleus_graph.contains("NucleusCanvasPalette::for_theme()"),
             "nucleus_graph.rs must paint Nucleus Graph via polarity-aware NucleusCanvasPalette"
@@ -3121,6 +3134,7 @@ mod draft_tests {
             );
 
             if path.ends_with("visualizer.rs")
+                || path.ends_with("crates_graph.rs")
                 || path.ends_with("nucleus_graph.rs")
                 || path.ends_with("features_graph.rs")
             {
