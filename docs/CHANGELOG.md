@@ -5,6 +5,71 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.5] - 2026-12-17
+
+### Added
+- **SSOT `run_bounded_with_stdin` & Shared `wsl_sh_script_command` (`hadron-lattice`, `hadron-forge`, `hadron-gluon`, `hadron-gatekeeper`)**:
+  - Added `hadron_lattice::sys::process::run_bounded_with_stdin` (sharing process-group, priority, draining, and deadline enforcement with `run_bounded`, re-exported from `hadron_lattice::sys` and `hadron_forge::exec`) and replaced the 75-line hand-rolled `try_wait()` loop in `crates/hadron-gluon/src/statusline.rs` (`chain_to_with_timeout`).
+  - Removed `crates/hadron-gluon/src/statusline.rs` from `InvariantLinter`'s `is_backend_wait_exempt_path` allowlist (`crates/hadron-gatekeeper/src/invariant_linter.rs`) so all `statusline.rs` subprocess waits are structurally guarded at the merge gate.
+  - Added SSOT `hadron_lattice::wsl::wsl_sh_script_command` (enforcing `CREATE_NO_WINDOW` on Windows and direct `sh -c` in `linux_cwd` on Unix), adopted it across `crates/hadron-gluon/src/snapshot.rs` and `crates/hadron-gluon/src/worktree.rs`, delegated `hadron-forge/src/exec.rs::parse_wsl_unc_path` to `hadron_lattice::wsl::parse_wsl_unc_path`, and applied `CREATE_NO_WINDOW` on `wsl.exe` in `exec.rs` and `snapshot.rs::git_with_env`.
+
+### Changed
+- **Modularized `hadron-gluon/src/cli/` (`hadron-gluon`)**:
+  - Split the 3,725-line `crates/hadron-gluon/src/cli.rs` monolith into cohesive submodules `crates/hadron-gluon/src/cli/{mod,eval,audit_diff,rules,tests}.rs` with zero behavioral change, preserving all `pub` (`run`, `run_eval_cli`, `run_audit_diff_cli`, `run_rules_cli`, `run_hook_cli`) and `pub(crate)` entrypoints.
+- **Pruned Superseded Canvas `include_str!` Source Guards (`hadron-chamber`)**:
+  - Removed redundant `had_canvas_mouse_down` `include_str!` assertions in `crates/hadron-chamber/src/app/render/{features_graph,nucleus_graph}.rs` now structurally enforced by `InvariantLinter::lint_diff`, while retaining overlay/toolbar `stop_propagation()` and double-click reset tests.
+
+### Fixed
+- **Duplicate Spec Task ID Rejection & Workspace Production `.unwrap()`/`.expect()` Panic Elimination (`hadron-forge`, `hadron-lattice`, `hadron-gluon`, `hadron-gatekeeper`, `hadron-chamber`)**:
+  - Fixed `validate_task_dag` (`crates/hadron-forge/src/spec_compiler.rs`) to explicitly reject duplicate task IDs (`Duplicate task ID: Task N`) instead of misclassifying them as cycles, and eliminated all `.unwrap()` calls across `spec_compiler.rs` and `TaskGraph::compute_waves` (`crates/hadron-lattice/src/task_graph.rs`).
+  - Replaced avoidable production `.expect()` calls across `crates/hadron-gluon/src/{engine.rs,engine/run.rs,adapter/acp/session.rs,rpc_server/dispatcher.rs}` and `crates/hadron-gatekeeper/src/liveness.rs`, plus the final 2 non-test `.expect()` calls in `hadron-chamber` (`headless_runner.rs::cargo_install_argv` with compile-time length assertion + `split_last` guard, and `app/settings/providers.rs::unique_seat_id` with a checked `u64` loop), leaving `0` production `.expect(` calls across `crates/hadron-chamber/src/`.
+
+## [0.34.4] - 2026-12-17
+
+### Added
+- **Affected-Crate Pre-Flight Gate Parity, Typed `NarrowedScope` Remediation & `NucleusIntegrity` in `audit-diff` (`hadron-forge`, `hadron-forge-mcp`, `hadron-gatekeeper`, `hadron-gluon`)**:
+  - Aligned `run_preflight_gate` / `run_preflight_gate_with_scope` (`crates/hadron-forge/src/gate.rs`) and `hadron_forge_preflight_gate` (`crates/hadron-forge-mcp/src/tools/gate.rs`) with `hadron-gluon`'s affected-crate scoping via `resolve_affected_workspace_crates` and changed-crate entrypoint touching, failing closed to `--workspace` on root/manifest/lockfile/non-member edits and exposing `full_workspace: Option<bool>` for full workspace sweeps.
+  - Added typed `NarrowedScope` (`BinOnly`, `LibOnly`, `TestTargetOnly`, `PositionalFilter`, `NoFailFast`) on `ClaimAuditReport` (`crates/hadron-gatekeeper/src/{claim_auditor,lib}.rs`) and wired all 5 variants into `format_scope_mismatch_remediation` (`crates/hadron-gluon/src/engine/merge.rs`).
+  - Added SSOT `nucleus_health_warnings_for_repo` (`crates/hadron-gatekeeper/src/lib.rs`) surfacing `NucleusIntegrityLinter::for_repo` findings (oversized `features.md` rows, broken links, orphaned notes, budget overflow) as non-blocking strict-aware warnings in `hadron-gluon audit-diff` (Markdown/JSON/GitHub/SARIF in `crates/hadron-gluon/src/cli.rs`) and `hadron_forge_audit_diff` (`crates/hadron-forge-mcp/src/tools/gate.rs`).
+- **Promoted Canvas & Global `AtomicBool` `InvariantLinter` Merge-Gate Guards (`hadron-gatekeeper`, `hadron-chamber`)**:
+  - Added `Chamber Render Global AtomicBool Guard` and `Chamber Canvas MouseUp Deselect Guard` to `InvariantLinter::lint_diff` (`crates/hadron-gatekeeper/src/invariant_linter.rs`) with full `app/render/**/*.rs` corpus verification and nested `app/render/git/*.rs` coverage, and pruned superseded `include_str!` `had_canvas_mouse_down` / `SWARM_3D_DRAG_MOVED` string assertions in `crates/hadron-chamber/src/app/render/{visualizer,crates_graph}.rs`.
+
+### Changed
+- **Modularized `app/render/git/` & Completed `gpui_component::clipboard::Clipboard` Rollout (`hadron-chamber`)**:
+  - Split the 5,496-line `crates/hadron-chamber/src/app/render/git.rs` monolith into cohesive submodules `crates/hadron-chamber/src/app/render/git/{mod,graph,diff,remote,tests}.rs` and updated `include_str!` source guards across `git/tests.rs`, `nucleus_graph.rs`, and `widgets.rs`.
+  - Upgraded the remaining 7 hand-rolled copy buttons across `git/diff.rs` (`Path` and lazy `value_fn` `Patch`), `nucleus_graph.rs`, `features_graph.rs`, `chat.rs`, `settings/acp_probe.rs`, and `settings/http_probe.rs` (unified via SSOT `probe_error_copy_row`) to native `gpui_component::clipboard::Clipboard::new` while preserving WSL system clipboard sync and toast feedback.
+- **SSOT `gluon.lock` Liveness Probe (`hadron-chamber`)**:
+  - Consolidated three duplicated PID + Unix `flock` lock probes across `launcher.rs`, `headless_runner.rs`, and `app/reload.rs` into a single audited `sys::probe_gluon_running` helper in `crates/hadron-chamber/src/sys.rs`.
+- **Compatible `Cargo.lock` Dependency & Security Refresh (`deps`)**:
+  - Refreshed 265 compatible non-breaking packages in `Cargo.lock` (including `agent-client-protocol 1.3.0`, `hyper 1.13.1`, `h2 0.4.21`, `tokio-rustls 0.26.6`, `webpki-roots 1.0.12`, `notify 8.2.2`, `keyring 4.2.0`, `serde_json 1.0.157`, `blake3 1.8.9`, and `windows-sys 0.101.0`) while preserving exact `gpui 0.3.0` / `gpui-component 1.0.0` pins and verifying Windows MSVC cross-target compilation.
+
+### Fixed
+- **Latent Production `.unwrap()` Panic Vectors (`hadron-chamber`, `hadron-gluon`)**:
+  - Replaced `a.partial_cmp(b).unwrap()` with `f32::total_cmp` in `crates/hadron-chamber/src/mermaid/layout.rs`, eliminated `layout_res.unwrap()` in `crates/hadron-chamber/src/mermaid/render.rs`, and replaced `e.to.as_ref().unwrap()` with `find_map` in `crates/hadron-gluon/src/router/mod.rs`.
+
+## [0.34.3] - 2026-12-17
+
+### Added
+- **Native `gpui-component 1.0` Virtualized `Diff` Viewer in `Git` & `Mission > Artifacts` (`hadron-chamber`)**:
+  - Upgraded `Git > Changes`, branch, and commit diff inspection (`crates/hadron-chamber/src/app/render/git.rs`, `crates/hadron-chamber/src/app/mod.rs`) and `Mission > Artifacts` `UnifiedDiff` previews (`crates/hadron-chamber/src/app/render/artifacts.rs`) to native virtualized `gpui_component::diff::{Diff, DiffState}` with `Unified`/`Split` mode toggles, word-level inline emphasis (`DiffInlineUnit::Word`), `DiffHoverHighlight::Both`, tree-sitter syntax highlighting synced to `widgets::github_syntax_theme()`, opaque `.bg(theme::bg_surface())` sticky headers, bounded viewport heights, drag-select/`Ctrl+C` copy, and graceful fallbacks for binary or malformed patches.
+  - Added file-type icons (`file_icon_path`) with truncated paths, compact `Path`/`Patch`/`Open` chips, and `Kbd::label` (`j`/`k`/`Enter`) navigation hints in `Git`, plus static `gpui_component::collapsible::Collapsible` sections (no `.motion_id`, preserving Lavapipe zero-animation performance) for `Git > Remote` (`Actions`, `Security Warnings`, `Pull Requests`, `Issues`).
+- **Native `gpui-component 1.0` `Kbd`, `Empty` & `Clipboard` Adoption Across Chamber Chrome (`hadron-chamber`)**:
+  - Backed SSOT `widgets::empty_state` with `gpui_component::empty::Empty` and added `widgets::kbd_hint` backed by `gpui_component::kbd::Kbd::label` (`crates/hadron-chamber/src/app/widgets.rs`), upgrading shortcut keycaps, empty states, and copy buttons across `overlays.rs`, `roster.rs`, `selector.rs`, `crates_graph.rs`, `artifacts.rs`, `gate_explorer.rs`, and `diff_inspector.rs` (preserving WSL system clipboard writes and toast feedback) and aligning cards/chips on `widgets::session_card()` / `widgets::chip_button()`.
+
+### Changed
+- **Full `gpui-component 1.0` `Theme` Token Sync & Contrast-Aware Foregrounds (`hadron-chamber`)**:
+  - Expanded `Chamber::apply_theme_and_typography` (`crates/hadron-chamber/src/app/mod.rs`) to sync the complete `gpui_component::ThemeColor`, `ThemeTokens`, and `gpui_base::Theme` projection via `Theme::update` with contrast-checked semantic foregrounds across all 8 Hadron dark and `Daylight Paper` light presets.
+- **Parallel Windows CI Split (`ci.yml`)**:
+  - Split `windows-headless-and-backend` in `.github/workflows/ci.yml` into parallel `windows-headless` (removing the redundant `cargo check` before `cargo build`) and `windows-backend` (`timeout-minutes: 45`) jobs with disjoint Rust caches to eliminate recurring 35-minute Windows CI timeouts.
+- **Dead-Code & Warning Cleanup (`hadron-chamber`)**:
+  - Removed unused `theme::file_link_hex()` (`crates/hadron-chamber/src/theme.rs`), updated the stale `log_row` doc comment (`crates/hadron-chamber/src/app/widgets.rs`), and scoped the `ForceDirectedGraph` import in `crates/hadron-chamber/src/app/render/nucleus_graph.rs` to `#[cfg(test)]`.
+
+### Fixed
+- **`Swarm Eval` & `Stats` KPI Tile Overflow (`hadron-chamber`)**:
+  - Moved `stat_tile_with_note` badges onto a wrapped row beneath `value` with `.min_w_0()` across tile, value, badge, and label (`crates/hadron-chamber/src/app/widgets.rs`), widened `swarm_eval_kpi_grid` tiles to `px(140.0)`, wrapped the scope-tabs + health-pill header row, and constrained `swarm_eval_reliability_box` and `swarm_eval_dream_box` (`crates/hadron-chamber/src/app/render/stats.rs`), verified with narrow-Inspector (`360px` / `440px`) headless `#[gpui::test]` layout bounds assertions.
+- **Duplicate `git_diff_filter_input` Mounting & Per-Frame `ForceDirectedGraph` Physics in `Git` (`hadron-chamber`)**:
+  - Guarded `working_diff` filter rendering via `should_mount_working_diff_filter` so `git_diff_filter_input` is never mounted twice when `commit_diff_panel` and `working_diff` both display multiple files, and removed the gratuitous per-frame `ForceDirectedGraph::step_simulation` loop in `Git > Remote` (`crates/hadron-chamber/src/app/render/git.rs`).
+
 ## [0.34.2] - 2026-12-16
 
 ### Added

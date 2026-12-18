@@ -141,6 +141,8 @@ pub const CARGO_INSTALL_ARGV: &[&str] = &[
     "hadron",
 ];
 
+const _: () = assert!(CARGO_INSTALL_ARGV.len() >= 2);
+
 /// Disk-backed update directory (`~/.hadron/update/`), off tmpfs.
 pub fn update_dir() -> Option<PathBuf> {
     Some(hadron_lattice::user_hadron_dir()?.join("update"))
@@ -154,19 +156,19 @@ pub fn update_build_dir() -> Option<PathBuf> {
 /// Builds the full `cargo install` argument vector with optional `--tag` and `--target-dir`
 /// placed strictly before the final package spec (SSOT shared between CLI and GUI updaters).
 pub fn cargo_install_argv(tag: Option<&str>, build_dir: Option<&Path>) -> Vec<String> {
-    let (pkg, head) = CARGO_INSTALL_ARGV
-        .split_last()
-        .expect("CARGO_INSTALL_ARGV carries at least a program and a package");
-    let mut argv: Vec<String> = head.iter().map(|s| s.to_string()).collect();
-    if let Some(t) = tag {
-        argv.push("--tag".into());
-        argv.push(t.into());
+    let mut argv: Vec<String> = Vec::with_capacity(CARGO_INSTALL_ARGV.len() + 4);
+    if let Some((pkg, head)) = CARGO_INSTALL_ARGV.split_last() {
+        argv.extend(head.iter().map(|s| (*s).to_string()));
+        if let Some(t) = tag {
+            argv.push("--tag".into());
+            argv.push(t.into());
+        }
+        if let Some(dir) = build_dir {
+            argv.push("--target-dir".into());
+            argv.push(dir.to_string_lossy().into_owned());
+        }
+        argv.push((*pkg).to_string());
     }
-    if let Some(dir) = build_dir {
-        argv.push("--target-dir".into());
-        argv.push(dir.to_string_lossy().into_owned());
-    }
-    argv.push(pkg.to_string());
     argv
 }
 
@@ -1450,33 +1452,7 @@ pub fn parse_headless_command(args: &[String]) -> Option<HeadlessCommand> {
 
 /// Returns `true` if a live `hadron-gluon` daemon holds `gluon.lock` for `field_dir`.
 pub(crate) fn is_gluon_running(field_dir: &Path) -> bool {
-    let lock_path = field_dir.join("gluon.lock");
-    if !lock_path.exists() {
-        return false;
-    }
-    if let Some(pid) = crate::sys::read_lock_pid(&lock_path) {
-        if hadron_lattice::sys::inspect::is_process_alive_in_dir(pid, field_dir) {
-            return true;
-        }
-    }
-    #[cfg(unix)]
-    {
-        if let Ok(file) = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-        {
-            use std::os::unix::io::AsRawFd;
-            let fd = file.as_raw_fd();
-            let lock_res = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-            if lock_res == 0 {
-                unsafe { libc::flock(fd, libc::LOCK_UN) };
-            } else {
-                return true;
-            }
-        }
-    }
-    false
+    crate::sys::probe_gluon_running(field_dir)
 }
 
 /// Evaluates `field.jsonl` events after `submission_id` to determine whether the swarm has

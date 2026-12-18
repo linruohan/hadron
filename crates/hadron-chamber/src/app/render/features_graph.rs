@@ -1485,28 +1485,23 @@ impl super::Chamber {
                             )
                         })
                         .when_some(copy_target, |row, rel_path| {
+                            let chamber = cx.entity();
                             row.child(
-                                widgets::chip_button(("feature-ep-copy", ix))
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .tooltip(|window, cx| {
-                                        Tooltip::new("Copy repository-relative path")
-                                            .build(window, cx)
-                                    })
-                                    .child(Icon::new(IconName::Copy).xsmall())
-                                    .child("Copy Path")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        crate::sys::copy_to_system_clipboard(&rel_path);
-                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                            rel_path.clone(),
-                                        ));
-                                        this.show_toast(
-                                            ToastKind::Success,
-                                            format!("Copied {rel_path}"),
-                                            Some(2),
-                                            cx,
-                                        );
-                                    })),
+                                gpui_component::clipboard::Clipboard::new(("feature-ep-copy", ix))
+                                    .label("Copy Path")
+                                    .tooltip("Copy repository-relative path")
+                                    .value(rel_path)
+                                    .on_copied(move |copied, _window, cx| {
+                                        crate::sys::copy_to_system_clipboard(copied.as_ref());
+                                        let _ = chamber.update(cx, |this, cx| {
+                                            this.show_toast(
+                                                ToastKind::Success,
+                                                format!("Copied {copied}"),
+                                                Some(2),
+                                                cx,
+                                            );
+                                        });
+                                    }),
                             )
                         })
                         .into_any_element()
@@ -2051,7 +2046,9 @@ mod tests {
     }
 
     #[test]
-    fn features_canvas_controls_and_cards_stop_mouse_up_and_gate_deselect() {
+    fn features_canvas_controls_and_cards_stop_mouse_bubbling_and_reset() {
+        // Canvas `had_canvas_mouse_down` deselection gating is structurally enforced by
+        // `InvariantLinter` at the merge gate.
         let src = include_str!("features_graph.rs");
         let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
 
@@ -2080,11 +2077,8 @@ mod tests {
 
         let container_window = &prod[container_idx..prod.len().min(container_idx + 2600)];
         assert!(
-            container_window.contains("if ev.click_count >= 2")
-                && container_window
-                    .contains("let had_canvas_mouse_down = this.visualizer_features_last_mouse.take().is_some();")
-                && container_window.contains("if had_canvas_mouse_down"),
-            "#features-canvas-container must support double-click reset and gate on_mouse_up deselect on had_canvas_mouse_down"
+            container_window.contains("if ev.click_count >= 2"),
+            "#features-canvas-container must support double-click reset"
         );
     }
 }

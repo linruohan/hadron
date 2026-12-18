@@ -23,6 +23,51 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.5",
+        date: Some("2026-12-17"),
+        added: &[
+            "SSOT run_bounded_with_stdin & Shared wsl_sh_script_command (hadron-lattice, hadron-forge, hadron-gluon, hadron-gatekeeper): Added run_bounded_with_stdin in hadron_lattice::sys::process, rewrote statusline::chain_to_with_timeout to use it, removed statusline.rs from InvariantLinter's backend wait allowlist, unified WSL shell script helpers in wsl_sh_script_command for snapshot.rs and worktree.rs, delegated exec::parse_wsl_unc_path, and enforced CREATE_NO_WINDOW on wsl.exe",
+        ],
+        changed: &[
+            "Modularized hadron-gluon/src/cli/ (hadron-gluon): Split the 3,725-line cli.rs monolith into cli/{mod,eval,audit_diff,rules,tests}.rs with zero behavioral change and preserved pub/pub(crate) entrypoints",
+            "Pruned Superseded Canvas Source Guards (hadron-chamber): Removed redundant had_canvas_mouse_down include_str! assertions in features_graph.rs and nucleus_graph.rs (enforced structurally by InvariantLinter) while retaining overlay stop_propagation and double-click reset tests",
+        ],
+        fixed: &[
+            "Duplicate Spec Task ID Rejection & Production Panic Elimination (hadron-forge, hadron-lattice, hadron-gluon, hadron-gatekeeper, hadron-chamber): Fixed validate_task_dag to reject duplicate task IDs instead of misreporting cycles, removed all unwrap calls in spec_compiler.rs and TaskGraph::compute_waves, and eliminated production expect calls across gluon, gatekeeper, and the final two non-test sites in hadron-chamber (headless_runner.rs and settings/providers.rs)",
+        ],
+    },
+    Release {
+        version: "0.34.4",
+        date: Some("2026-12-17"),
+        added: &[
+            "Affected-Crate Pre-Flight Gate Parity, Typed NarrowedScope & NucleusIntegrity in audit-diff (hadron-forge, hadron-forge-mcp, hadron-gatekeeper, hadron-gluon): Scoped run_preflight_gate and hadron_forge_preflight_gate to affected workspace crates with changed-crate entrypoint touching and full_workspace override, added typed NarrowedScope covering all 5 narrowed test classes in merge-gate remediation, and surfaced NucleusIntegrityLinter advisories in hadron-gluon audit-diff and hadron_forge_audit_diff",
+            "Promoted Canvas & Global AtomicBool InvariantLinter Guards (hadron-gatekeeper, hadron-chamber): Added Chamber Render Global AtomicBool Guard and Chamber Canvas MouseUp Deselect Guard across app/render/**/*.rs at the merge gate and pruned superseded include_str! canvas assertions in visualizer.rs and crates_graph.rs",
+        ],
+        changed: &[
+            "Modularized app/render/git/ & Complete Clipboard Rollout (hadron-chamber): Split 5,496-line git.rs into git/{mod,graph,diff,remote,tests}.rs and upgraded the remaining 7 copy controls across git/diff.rs, nucleus_graph.rs, features_graph.rs, chat.rs, acp_probe.rs, and http_probe.rs to native gpui_component::clipboard::Clipboard while preserving WSL clipboard sync and toasts",
+            "SSOT gluon.lock Liveness Probe & Compatible Cargo.lock Refresh (hadron-chamber, deps): Unified three duplicated PID/flock probes into sys::probe_gluon_running and refreshed 265 compatible Cargo.lock packages (agent-client-protocol 1.3.0, hyper 1.13.1, h2 0.4.21, tokio-rustls 0.26.6, webpki-roots 1.0.12, windows-sys 0.101.0) while preserving gpui 0.3.0 / gpui-component 1.0.0 pins",
+        ],
+        fixed: &[
+            "Latent Production Unwrap Panic Vectors (hadron-chamber, hadron-gluon): Replaced float partial_cmp unwrap with f32::total_cmp in mermaid/layout.rs, matched Option directly in mermaid/render.rs, and removed e.to unwrap in router/mod.rs",
+        ],
+    },
+    Release {
+        version: "0.34.3",
+        date: Some("2026-12-17"),
+        added: &[
+            "Native gpui-component 1.0 Virtualized Diff Viewer in Git & Artifacts (hadron-chamber): Upgraded Git > Changes, Branches, Commit diffs, and Mission > Artifacts UnifiedDiff previews to virtualized gpui_component::diff::Diff with Unified/Split toggles, word-level inline emphasis, syntax highlighting, opaque sticky headers, bounded viewports, drag-select/Ctrl+C copy, graceful binary/malformed fallbacks, file icons with truncated paths, Kbd j/k/Enter hints, and static Collapsible sections in Git > Remote",
+            "Native Kbd, Empty & Clipboard Chrome Adoption (hadron-chamber): Backed SSOT widgets::empty_state with Empty and added widgets::kbd_hint backed by Kbd::label; upgraded overlays, roster, project selector, dependencies graph, artifacts, gate explorer, and 3-way diff inspector with Clipboard copy feedback (preserving WSL clipboard + toasts) and session_card/chip_button alignment",
+        ],
+        changed: &[
+            "Full gpui-component 1.0 Theme Token Sync (hadron-chamber): Expanded apply_theme_and_typography to sync complete ThemeColor, ThemeTokens, and gpui_base::Theme tokens via Theme::update with contrast-aware semantic foregrounds across all 8 dark and Daylight Paper light presets",
+            "Parallel Windows CI Split & Cleanup (ci.yml, hadron-chamber): Split Windows CI into parallel windows-headless (dropping redundant cargo check) and windows-backend (45m timeout) jobs with disjoint caches; pruned unused theme::file_link_hex() and scoped nucleus_graph ForceDirectedGraph import to cfg(test)",
+        ],
+        fixed: &[
+            "Swarm Eval & Stats KPI Tile Overflow (hadron-chamber): Moved stat_tile_with_note badges onto a wrapped row beneath value with min_w_0 across tile elements, widened Swarm Eval KPI tiles to 140px, wrapped scope/health headers, and constrained reliability/dream boxes with headless 360px/440px GPUI bounds tests",
+            "Duplicate Git Filter Input Mounting & Per-Frame ForceDirectedGraph Loop (hadron-chamber): Guarded working_diff filter mounting via should_mount_working_diff_filter when commit_diff_panel is also open and removed gratuitous per-frame ForceDirectedGraph::step_simulation work from Git > Remote",
+        ],
+    },
+    Release {
         version: "0.34.2",
         date: Some("2026-12-16"),
         added: &[

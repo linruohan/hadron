@@ -929,12 +929,41 @@ pub(super) fn empty_hint(text: &'static str) -> impl IntoElement {
     div().text_sm().text_color(theme::text_muted()).child(text)
 }
 
-/// Shared empty-state card with optional vector icon, title, and muted detail copy.
+/// Shared empty-state card backed by native `gpui_component::empty::Empty` with
+/// optional vector icon, title, and muted detail copy.
 pub(super) fn empty_state(
     icon: Option<IconName>,
     title: impl Into<gpui::SharedString>,
     detail: impl Into<gpui::SharedString>,
 ) -> gpui::Div {
+    let mut header = gpui_component::empty::EmptyHeader::new()
+        .gap_1p5()
+        .title(
+            gpui_component::empty::EmptyTitle::new()
+                .text_xs()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(theme::text())
+                .child(title.into()),
+        )
+        .description(
+            gpui_component::empty::EmptyDescription::new()
+                .text_xs()
+                .text_color(theme::text_muted())
+                .child(detail.into()),
+        );
+    if let Some(ic) = icon {
+        header = header.media(
+            gpui_component::empty::EmptyMedia::new()
+                .with_variant(gpui_component::empty::EmptyMediaVariant::Icon)
+                .mb_0()
+                .rounded_full()
+                .bg(theme::bg_elevated())
+                .border_1()
+                .border_color(theme::hairline_border())
+                .text_color(theme::text_muted())
+                .child(Icon::new(ic).small().text_color(theme::text_muted())),
+        );
+    }
     v_flex()
         .w_full()
         .p_4()
@@ -945,32 +974,25 @@ pub(super) fn empty_state(
         .bg(theme::glass_card())
         .border_1()
         .border_color(theme::hairline_border())
-        .when_some(icon, |this, ic| {
-            this.child(
-                div()
-                    .p_2()
-                    .rounded_full()
-                    .bg(theme::bg_elevated())
-                    .border_1()
-                    .border_color(theme::hairline_border())
-                    .child(Icon::new(ic).small().text_color(theme::text_muted())),
-            )
-        })
         .child(
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(theme::text())
-                .text_center()
-                .child(title.into()),
+            gpui_component::empty::Empty::new()
+                .flex_none()
+                .p_0()
+                .gap_1p5()
+                .header(header),
         )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme::text_muted())
-                .text_center()
-                .child(detail.into()),
-        )
+}
+
+/// Shared outlined keyboard-shortcut badge backed by native `gpui_component::kbd::Kbd::label`.
+pub(super) fn kbd_hint(label: impl Into<gpui::SharedString>) -> gpui_component::kbd::Kbd {
+    gpui_component::kbd::Kbd::label(label)
+        .outline()
+        .px_1p5()
+        .py_0p5()
+        .rounded_sm()
+        .bg(theme::bg_surface_raised())
+        .border_color(theme::hairline_border())
+        .text_color(theme::text_secondary())
 }
 
 /// Shared filter pill with stable 1px border geometry, soft accent selection, and hover wash.
@@ -1219,9 +1241,8 @@ pub(super) fn task_row(
 /// the Chat tab is where a message is read in full.
 ///
 /// Metadata cells (`@from`, `@to`, time, kind) use `TextView::html` rather than
-/// `TextView::markdown` because `markdown.rs`'s `push_mention_and_command_marks` forces an
-/// inline `pink-400` color mark onto every `@token`, overriding the parent `div().text_color(...)`
-/// and making every quark name in the Event Log render the same pink instead of its own color.
+/// `TextView::markdown` so they render verbatim in the parent `div().text_color(...)`
+/// (preserving each quark's own identity color) without triggering Markdown parsing.
 pub(super) fn log_row<Tz: chrono::TimeZone>(
     ix: usize,
     m: &MessageRow,
@@ -1659,30 +1680,48 @@ pub(super) fn stat_tile_with_note(
     let badge_str = badge.unwrap_or("").to_string();
     let tt_str = tooltip_text.unwrap_or("").to_string();
 
+    let tile_sel = label.to_string();
+    let val_sel = label.to_string();
+    let badge_sel = label.to_string();
+    let label_sel = label.to_string();
+
     v_flex()
         .flex_1()
+        .min_w_0()
         .gap_1()
         .p_3()
         .rounded_lg()
         .bg(theme::glass_card())
         .border_1()
         .border_color(theme::hairline_border())
+        .when(cfg!(test), |this| {
+            this.debug_selector(move || format!("stat-tile-{tile_sel}"))
+        })
         .child(
-            h_flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_lg()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(accent)
-                        .child(value),
-                )
-                .when(has_badge, |this| {
-                    let badge_id = SharedString::from(format!("stat-badge-{}", label));
-                    this.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_lg()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(accent)
+                .when(cfg!(test), |this| {
+                    this.debug_selector(move || format!("stat-tile-value-{val_sel}"))
+                })
+                .child(value),
+        )
+        .when(has_badge, |this| {
+            let badge_id = SharedString::from(format!("stat-badge-{}", label));
+            this.child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(
                         div()
                             .id(badge_id)
+                            .max_w_full()
+                            .min_w_0()
                             .px_1p5()
                             .py_0p5()
                             .rounded_full()
@@ -1692,18 +1731,26 @@ pub(super) fn stat_tile_with_note(
                             .text_xs()
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(theme::warning())
+                            .when(cfg!(test), |this| {
+                                this.debug_selector(move || format!("stat-tile-badge-{badge_sel}"))
+                            })
                             .child(badge_str)
                             .tooltip(move |window, cx| {
                                 Tooltip::new(SharedString::from(tt_str.clone())).build(window, cx)
                             }),
-                    )
-                }),
-        )
+                    ),
+            )
+        })
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .text_xs()
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(theme::text_muted())
+                .when(cfg!(test), |this| {
+                    this.debug_selector(move || format!("stat-tile-label-{label_sel}"))
+                })
                 .child(label.to_string()),
         )
 }
@@ -2335,7 +2382,14 @@ mod draft_tests {
         let chat = include_str!("render/chat.rs");
         let roster = include_str!("render/roster.rs");
         let terminal = include_str!("render/terminal.rs");
-        let git = include_str!("render/git.rs");
+        let git_owned = [
+            include_str!("render/git/mod.rs"),
+            include_str!("render/git/graph.rs"),
+            include_str!("render/git/diff.rs"),
+            include_str!("render/git/remote.rs"),
+        ]
+        .join("\n");
+        let git = git_owned.as_str();
         let stats = include_str!("render/stats.rs");
         let selector = include_str!("render/selector.rs");
         let overlay = include_str!("settings/overlay.rs");
@@ -2377,7 +2431,14 @@ mod draft_tests {
     fn round2_inspector_modernisation_ssot_pills_chips_empty_states_and_icons_stay_wired() {
         let artifacts = include_str!("render/artifacts.rs");
         let gate_explorer = include_str!("render/gate_explorer.rs");
-        let git = include_str!("render/git.rs");
+        let git_owned = [
+            include_str!("render/git/mod.rs"),
+            include_str!("render/git/graph.rs"),
+            include_str!("render/git/diff.rs"),
+            include_str!("render/git/remote.rs"),
+        ]
+        .join("\n");
+        let git = git_owned.as_str();
         let terminal = include_str!("render/terminal.rs");
         let diff_inspector = include_str!("render/diff_inspector.rs");
         let dag_visualizer = include_str!("render/dag_visualizer.rs");
@@ -2718,6 +2779,15 @@ mod draft_tests {
         out
     }
 
+    fn git_render_sources() -> [&'static str; 4] {
+        [
+            include_str!("render/git/mod.rs"),
+            include_str!("render/git/graph.rs"),
+            include_str!("render/git/diff.rs"),
+            include_str!("render/git/remote.rs"),
+        ]
+    }
+
     fn prod_code_only(src: &str) -> String {
         strip_comments_and_string_literals(prod_code_slice(src), true)
     }
@@ -2728,9 +2798,17 @@ mod draft_tests {
 
     #[test]
     fn git_and_diff_inspector_ssot_widgets_and_no_raw_glyphs() {
-        let git_code = prod_code_only(include_str!("render/git.rs"));
+        let git_code = git_render_sources()
+            .into_iter()
+            .map(prod_code_only)
+            .collect::<Vec<_>>()
+            .join("\n");
         let diff_code = prod_code_only(include_str!("render/diff_inspector.rs"));
-        let git_str = prod_code_with_strings(include_str!("render/git.rs"));
+        let git_str = git_render_sources()
+            .into_iter()
+            .map(prod_code_with_strings)
+            .collect::<Vec<_>>()
+            .join("\n");
         let diff_str = prod_code_with_strings(include_str!("render/diff_inspector.rs"));
 
         for (name, code, with_str) in [
@@ -2764,8 +2842,9 @@ mod draft_tests {
             "git.rs must route branch/snapshot toggles through SSOT widgets::filter_pill"
         );
         assert!(
-            git_code.contains("IconName::Copy") && git_code.contains("IconName::Redo"),
-            "git.rs must use vector IconName::Copy and IconName::Redo"
+            (git_code.contains("IconName::Copy") || git_code.contains("Clipboard::new"))
+                && git_code.contains("IconName::Redo"),
+            "git.rs must use vector IconName::Copy or native Clipboard::new and IconName::Redo"
         );
     }
 
@@ -2812,12 +2891,14 @@ mod draft_tests {
             "stats.rs must use vector IconName::Check for milestone and healthy status icons"
         );
         assert!(
-            gate_code.contains("IconName::Copy") && gate_code.contains("IconName::Close"),
-            "gate_explorer.rs must use vector IconName::Copy and IconName::Close for Copy Log / Clear"
+            (gate_code.contains("IconName::Copy") || gate_code.contains("Clipboard::new"))
+                && gate_code.contains("IconName::Close"),
+            "gate_explorer.rs must use vector IconName::Copy or native Clipboard::new and IconName::Close for Copy Log / Clear"
         );
         assert!(
-            artifacts_code.contains("IconName::Copy") && artifacts_code.contains("IconName::Close"),
-            "artifacts.rs must use vector IconName::Copy and IconName::Close for preview actions"
+            (artifacts_code.contains("IconName::Copy") || artifacts_code.contains("Clipboard::new"))
+                && artifacts_code.contains("IconName::Close"),
+            "artifacts.rs must use vector IconName::Copy or native Clipboard::new and IconName::Close for preview actions"
         );
         assert!(
             dag_code.contains("IconName::Check"),
@@ -2867,9 +2948,10 @@ mod draft_tests {
         assert!(
             nucleus_code.contains("IconName::Minus")
                 && nucleus_code.contains("IconName::Plus")
-                && nucleus_code.contains("IconName::Copy")
+                && (nucleus_code.contains("IconName::Copy")
+                    || nucleus_code.contains("Clipboard::new"))
                 && nucleus_code.contains("IconName::File"),
-            "nucleus_graph.rs must use vector IconName::Minus/Plus for zoom and Copy/File for note inspector actions"
+            "nucleus_graph.rs must use vector IconName::Minus/Plus for zoom and Copy/Clipboard/File for note inspector actions"
         );
         assert!(
             !nucleus_str.contains(".child(\"−\")") && !nucleus_str.contains(".child(\"+\")"),
@@ -2890,12 +2972,20 @@ mod draft_tests {
         let scrubber_code = prod_code_only(include_str!("render/scrubber.rs"));
         let overlays_code = prod_code_only(include_str!("render/overlays.rs"));
         let providers_code = prod_code_only(include_str!("settings/providers.rs"));
-        let git_code = prod_code_only(include_str!("render/git.rs"));
+        let git_code = git_render_sources()
+            .into_iter()
+            .map(prod_code_only)
+            .collect::<Vec<_>>()
+            .join("\n");
 
         let scrubber_str = prod_code_with_strings(include_str!("render/scrubber.rs"));
         let overlays_str = prod_code_with_strings(include_str!("render/overlays.rs"));
         let providers_str = prod_code_with_strings(include_str!("settings/providers.rs"));
-        let git_str = prod_code_with_strings(include_str!("render/git.rs"));
+        let git_str = git_render_sources()
+            .into_iter()
+            .map(prod_code_with_strings)
+            .collect::<Vec<_>>()
+            .join("\n");
 
         for (name, src) in [
             ("scrubber", &scrubber_code),
@@ -3016,7 +3106,7 @@ mod draft_tests {
                 && fg_code.contains("IconName::Redo")
                 && fg_code.contains("IconName::Minus")
                 && fg_code.contains("IconName::Plus")
-                && fg_code.contains("IconName::Copy")
+                && (fg_code.contains("IconName::Copy") || fg_code.contains("Clipboard::new"))
                 && fg_code.contains("IconName::File")
                 && fg_code.contains("IconName::Search"),
             "features_graph.rs must route widgets and icons through SSOT primitives"
@@ -3033,7 +3123,7 @@ mod draft_tests {
                 && chat_code.contains("widgets::empty_state(")
                 && chat_code.contains("IconName::Close")
                 && chat_code.contains("IconName::Search")
-                && chat_code.contains("IconName::Copy")
+                && (chat_code.contains("IconName::Copy") || chat_code.contains("Clipboard::new"))
                 && chat_code.contains("IconName::ArrowDown"),
             "chat.rs must route tabs, actions, and icons through SSOT primitives"
         );

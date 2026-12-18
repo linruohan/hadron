@@ -78,13 +78,12 @@ pub(crate) fn nucleus_note_open_target(
 }
 
 pub use crate::workspace_io::{
-    run_nucleus_remediation, CachedNucleusGraph, ForceDirectedGraph, ForceEdge,
-    NucleusRemediationOp,
+    run_nucleus_remediation, CachedNucleusGraph, ForceEdge, NucleusRemediationOp,
 };
 #[cfg(test)]
 use crate::workspace_io::{
     create_stub_note, delete_orphan_note, index_orphan_note, remove_dead_link_from_markdown,
-    remove_dead_link_from_note,
+    remove_dead_link_from_note, ForceDirectedGraph,
 };
 
 /// Sequence counter guarding background Nucleus remediation/health-check tasks so
@@ -2073,27 +2072,23 @@ impl super::Chamber {
                         .child(n.path.clone()),
                 );
             if let Some(copy_path) = repo_rel_path {
+                let chamber = cx.entity();
                 header_actions = header_actions.child(
-                    widgets::chip_button("copy-nucleus-note-path")
-                        .px_1p5()
-                        .py_0p5()
-                        .child(Icon::new(IconName::Copy).xsmall())
-                        .child("Copy")
-                        .tooltip(|window, cx| {
-                            Tooltip::new("Copy repository-relative note path").build(window, cx)
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            crate::sys::copy_to_system_clipboard(&copy_path);
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                copy_path.clone(),
-                            ));
-                            this.show_toast(
-                                ToastKind::Success,
-                                format!("Copied {copy_path}"),
-                                Some(2),
-                                cx,
-                            );
-                        })),
+                    gpui_component::clipboard::Clipboard::new("copy-nucleus-note-path")
+                        .label("Copy")
+                        .tooltip("Copy repository-relative note path")
+                        .value(copy_path)
+                        .on_copied(move |copied, _window, cx| {
+                            crate::sys::copy_to_system_clipboard(copied.as_ref());
+                            let _ = chamber.update(cx, |this, cx| {
+                                this.show_toast(
+                                    ToastKind::Success,
+                                    format!("Copied {copied}"),
+                                    Some(2),
+                                    cx,
+                                );
+                            });
+                        }),
                 );
             }
             if let Some(target_path) = open_target {
@@ -2721,7 +2716,10 @@ mod tests {
             ("chat.rs", include_str!("chat.rs")),
             ("artifacts.rs", include_str!("artifacts.rs")),
             ("gate_explorer.rs", include_str!("gate_explorer.rs")),
-            ("git.rs", include_str!("git.rs")),
+            ("git/mod.rs", include_str!("git/mod.rs")),
+            ("git/graph.rs", include_str!("git/graph.rs")),
+            ("git/diff.rs", include_str!("git/diff.rs")),
+            ("git/remote.rs", include_str!("git/remote.rs")),
             ("terminal.rs", include_str!("terminal.rs")),
             ("diff_inspector.rs", include_str!("diff_inspector.rs")),
             ("dag_visualizer.rs", include_str!("dag_visualizer.rs")),
@@ -3294,6 +3292,8 @@ mod tests {
 
     #[test]
     fn nucleus_canvas_controls_stop_mouse_up_bubbling_to_canvas_selection_clear() {
+        // Canvas `had_canvas_mouse_down` deselection gating is structurally enforced by
+        // `InvariantLinter` at the merge gate.
         let src = include_str!("nucleus_graph.rs");
         let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap_or(src);
         let controls_idx = prod
@@ -3304,11 +3304,6 @@ mod tests {
             controls_window.contains(".on_mouse_up(")
                 && controls_window.contains("cx.stop_propagation()"),
             "#nucleus-canvas-controls must stop MouseUpEvent propagation so toolbar clicks do not bubble to canvas deselect"
-        );
-        assert!(
-            prod.contains("let had_canvas_mouse_down = this.nucleus_graph_last_mouse.is_some();")
-                && prod.contains("if had_canvas_mouse_down && !this.nucleus_graph_drag_moved"),
-            "canvas_container on_mouse_up must ignore MouseUpEvents that did not originate on the canvas"
         );
     }
 }

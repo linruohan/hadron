@@ -1216,34 +1216,36 @@ impl super::Chamber {
                                                 .child(crate_rel_dir),
                                         )
                                         .when_some(copy_payload, |row, (copy_path, toast_msg)| {
+                                            let chamber = cx.entity();
+                                            let clip_id = gpui::SharedString::from(format!(
+                                                "copy-crate-path-{c_name}"
+                                            ));
                                             row.child(
-                                                widgets::chip_button("copy-crate-path")
-                                                    .tooltip(|window, cx| {
-                                                        Tooltip::new("Copy relative crate path")
-                                                            .build(window, cx)
-                                                    })
+                                                div()
                                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                         cx.stop_propagation()
                                                     })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        crate::sys::copy_to_system_clipboard(
-                                                            &copy_path,
-                                                        );
-                                                        cx.write_to_clipboard(
-                                                            gpui::ClipboardItem::new_string(
-                                                                copy_path.clone(),
-                                                            ),
-                                                        );
-                                                        this.show_toast(
-                                                            ToastKind::Success,
-                                                            toast_msg.clone(),
-                                                            Some(2),
-                                                            cx,
-                                                        );
-                                                    }))
-                                                    .child(Icon::new(IconName::Copy).xsmall())
-                                                    .child("Copy Path"),
+                                                    .child(
+                                                        gpui_component::clipboard::Clipboard::new(
+                                                            clip_id,
+                                                        )
+                                                        .label("Copy Path")
+                                                        .tooltip("Copy relative crate path")
+                                                        .value(copy_path)
+                                                        .on_copied(move |copied, _window, cx| {
+                                                            crate::sys::copy_to_system_clipboard(
+                                                                copied.as_ref(),
+                                                            );
+                                                            chamber.update(cx, |this, cx| {
+                                                                this.show_toast(
+                                                                    ToastKind::Success,
+                                                                    toast_msg.clone(),
+                                                                    Some(2),
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                    ),
                                             )
                                         })
                                         .child(
@@ -1620,7 +1622,9 @@ mod tests {
     }
 
     #[test]
-    fn crates_canvas_guards_mouse_up_deselect_and_supports_pan_zoom_reset() {
+    fn crates_canvas_overlays_stop_bubbling_and_canvas_supports_pan_zoom_reset() {
+        // Canvas `had_canvas_mouse_down` deselection gating is structurally enforced by
+        // `InvariantLinter` at the merge gate.
         let src = include_str!("crates_graph.rs");
         let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap_or(src);
 
@@ -1652,8 +1656,7 @@ mod tests {
             "#crates-canvas-legend must stop MouseDown/MouseUp propagation and expose zoom + Reset controls"
         );
 
-        // Canvas container must support double-click reset, drag pan, scroll zoom, on_mouse_up_out,
-        // and gate on_mouse_up deselection on `had_canvas_mouse_down && !was_drag`.
+        // Canvas container must support double-click reset, drag pan, scroll zoom, and on_mouse_up_out.
         let canvas_idx = prod
             .find(".id(\"crates-canvas-container\")")
             .expect("#crates-canvas-container must exist");
@@ -1661,12 +1664,9 @@ mod tests {
         assert!(
             canvas_window.contains("ev.click_count >= 2")
                 && canvas_window.contains(".on_mouse_move(")
-                && canvas_window.contains("let had_canvas_mouse_down = this.visualizer_crates_last_mouse.take().is_some();")
-                && canvas_window.contains("if had_canvas_mouse_down")
-                && canvas_window.contains("&& !was_drag")
                 && canvas_window.contains(".on_mouse_up_out(")
                 && canvas_window.contains(".on_scroll("),
-            "#crates-canvas-container must support pan/zoom/double-click reset and gate on_mouse_up on had_canvas_mouse_down"
+            "#crates-canvas-container must support pan/zoom/double-click reset and mouse-up-out cleanup"
         );
     }
 }
