@@ -5,6 +5,50 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.7] - 2026-12-18
+
+### Changed
+- **Modularized `engine/run/` & `chamber/vcs/` (`hadron-gluon`, `hadron-chamber`)**:
+  - Split the 4,271-line `crates/hadron-gluon/src/engine/run.rs` monolith into `crates/hadron-gluon/src/engine/run/{mod,in_flight,dispatch,join,tests}.rs`, replacing 6 hand-synchronized in-flight maps with a single typed `InFlight` table (`HashMap<(QuarkId, Lane), Slot>` with `Phase::Turn | Phase::Gate`) wired across `run/mod.rs`, `reboot.rs`, and `engine/tests.rs`.
+  - Split the 4,520-line `crates/hadron-chamber/src/vcs.rs` monolith into `crates/hadron-chamber/src/vcs/{mod,diff,branches,graph,github,tests}.rs` preserving the exact `crate::vcs::*` re-export surface.
+- **Unified Non-WSL Deferred Startup & Cached `resolved_team` (`hadron-chamber`)**:
+  - Unified non-WSL `Chamber::new` (`crates/hadron-chamber/src/app/mod.rs`) onto the deferred background startup path (`StartupReadinessInput::deferred_initial()`, immediate initial `FieldPoll`/`WorkspaceScan`, and background archive/skill/theme loading) matching WSL startup responsiveness.
+  - Cached `resolved_team` on `Chamber` (updated on `Chamber::new`, `reproject`, and `reload_if_changed`) to eliminate per-row `resolve_team` cloning in `chat.rs`.
+- **Tightened `InvariantLinter` Allowlists (`hadron-gatekeeper`, `hadron-forge`)**:
+  - Removed obsolete `is_mcp_root_join_exempt_path` and dead `InvariantLinter::lint_file`, migrated `crates/hadron-forge/src/nucleus.rs` to `hadron_lattice::wsl::git_command` (dropping its WSL exemption), and expanded `is_backend_subprocess_guarded_path` to cover `workspace_io.rs`, `wsl.rs`, `symbols.rs`, and `crates/hadron-chamber/src/vcs/`.
+
+### Fixed
+- **Single-Quark Panic Isolation & Truthful Checkpoint / Archive Reporting (`hadron-gluon`)**:
+  - Switched `run_until_quiesce` to `JoinSet::join_next_with_id` so a panicking turn marks only the panicking quark as `Error` instead of erroring every concurrent sibling, and aligned the pre-turn lease radar path (`engine/run/mod.rs`) with `.hadron/locks/intent_locks.json`.
+  - Inspected `checkpoint_atomic_step` and superseded-branch WIP commit/detach/archive results instead of discarding them, reporting accurate failure notices while preserving `detach_at_base`'s dirty-tree refusal guard.
+- **Local-Origin SSRF, Screenshot-Jail Traversal & Honest Unimplemented Web Stubs (`hadron-forge`, `hadron-forge-mcp`, `hadron-gluon`)**:
+  - Added SSOT `hadron_forge::browser_bridge::{is_allowed_local_origin, strip_file_url_prefix}` (UTF-8 char-boundary safe via `.get(..7)`, rejecting userinfo `@` SSRF bypasses, supporting IPv6 `[::1]`, and trimming whitespace before `file://` jail dispatch), hardened `is_jailed_screenshot_path` against non-existent parent `..` traversal and symlink escapes, and routed `tools/screenshot.rs` reads strictly through `resolve_jailed_path`.
+  - Replaced hardcoded fake success responses in stubbed `browser_*`, `visual_smoke`, `screenshot_capture`, and `e2e_assert` tools with explicit unimplemented errors (post security checks), removed dead `VisualDiffReport::compute_dummy_diff`, pruned stub tool names from `AVAILABLE_FORGE_TOOLS_DESCRIPTION`, and updated `docs/forge/power-tools.md`.
+- **Serialized Intent Leases, Corrupt Lock Table Protection & Ledger Parse Warnings (`hadron-lattice`, `hadron-forge-mcp`)**:
+  - Added `IntentLockTable::try_load_from_file` and `update_file` guarded by a WSL-9P-safe `OpenOptions::create_new` sidecar lockfile with stale eviction and RAII cleanup so concurrent lease updates cannot race or overwrite a corrupt `intent_locks.json`, wired `is_locked_by_other` into `try_acquire` and `ForgeMcpServer::peers_detect_conflicts`, and warned via `hadron_lattice::term::warn` when `io::read_new` skips unparseable or non-UTF-8 ledger lines.
+- **Chamber Flex-Overflow Wrapping & UTF-8 Cursor Safety (`hadron-chamber`)**:
+  - Fixed flex overflow/wrapping in `render_toasts` (`overlays.rs`), composer footer, and message headers (`chat.rs`), and guarded UTF-8 cursor slicing (`clamp_cursor_to_char_boundary`, `is_cursor_on_first_line`, `is_cursor_on_last_line`) against multi-byte panics.
+
+## [0.34.6] - 2026-12-18
+
+### Added
+- **Polarity-Aware White `Chat Input` Caret & Bounded Child Reap (`hadron-chamber`, `hadron-lattice`, `hadron-gatekeeper`)**:
+  - Added SSOT `theme::caret()` (`crates/hadron-chamber/src/theme.rs`) returning pure white (`#ffffff`) across all 7 dark presets and high-contrast `theme::text()` on light themes (`Daylight Paper` and custom light presets), wired into `ThemeColor::caret` in `Chamber::apply_theme_and_typography` (`crates/hadron-chamber/src/app/mod.rs`).
+  - Added SSOT `hadron_lattice::sys::process::reap_child_bounded` (re-exported via `hadron_lattice::sys`) and adopted it in `crates/hadron-chamber/src/launcher.rs` to replace blocking `child.wait()` on exit with a 2s bounded `try_wait()` reap and warning log.
+  - Promoted `detect_sandbox_platform_for_path(` and `detect_display_environment(` into `InvariantLinter`'s `UI Render-Thread I/O Guard` (`has_ui_subprocess_call`) and removed `crates/hadron-chamber/src/launcher.rs` from `is_backend_wait_exempt_path` (leaving `pty.rs` as the sole PTY exemption).
+
+### Changed
+- **Modularized `invariant_linter/` & `app/render/stats/` (`hadron-gatekeeper`, `hadron-chamber`)**:
+  - Split the 4,815-line `crates/hadron-gatekeeper/src/invariant_linter.rs` monolith into `crates/hadron-gatekeeper/src/invariant_linter/{mod,paths,scanners,guards,tests}.rs`, preserving public APIs and eliminating its remaining production `.expect()`.
+  - Split the 4,501-line `crates/hadron-chamber/src/app/render/stats.rs` monolith into `crates/hadron-chamber/src/app/render/stats/{mod,eval,tests}.rs` and updated `include_str!` source-guard tests in `widgets.rs` and `nucleus_graph.rs`.
+- **Dependency & Security Freshness Upgrades (`deps`, `hadron-gluon`, `hadron-forge`, `hadron-forge-mcp`, `hadron-chamber`)**:
+  - Refreshed compatible `Cargo.lock` packages (`cc 1.15.0`, `kurbo 0.13.2`, `zbus 6.7.0`, `zbus_macros 6.7.0`) and upgraded `base64` (`0.22 -> 0.23`), `sha2` (`0.10 -> 0.11` via SSOT `SemanticCas::finalize_hex` / `hash_bytes`), `notify` (`8 -> 9`), and `rusqlite` (`0.31 -> 0.44` with bundled `libsqlite3-sys 0.41.0`) across `hadron-gluon`, `hadron-forge`, and `hadron-chamber`.
+
+### Fixed
+- **Off-Thread `Settings > Environment` Probes & Equalized KPI Tile Heights (`hadron-chamber`, `hadron-lattice`)**:
+  - Moved `detect_display_environment` and `detect_sandbox_platform_for_path` off the GPUI render thread (`app/settings/providers.rs`) into background `WorkspaceScan::gather` (`app/reload.rs`), cached `sys::is_wsl()` with `OnceLock`, and cached definitive `false` outcomes per distro in `hadron_lattice::wsl::is_wsl_bwrap_available` (while still retrying transient timeouts).
+  - Equalized Swarm Eval and Stats KPI tile and per-quark row heights across narrow and wide inspector widths (`app/render/stats/`).
+
 ## [0.34.5] - 2026-12-17
 
 ### Added

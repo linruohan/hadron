@@ -33,6 +33,8 @@ pub(super) struct WorkspaceScan {
     pub(super) dream_summary: Option<hadron_lattice::dream::DreamSummary>,
     pub(super) wslconfig_advisory: Option<hadron_lattice::wsl::WslConfigAdvisory>,
     pub(super) auto_test_max_threads: usize,
+    pub(super) display_env: crate::sys::DisplayEnvironment,
+    pub(super) sandbox_platform: hadron_gatekeeper::SandboxPlatform,
     pub(super) project_rules_epoch: u64,
     pub(super) project_rules: Result<hadron_lattice::gate_rules::ProjectRulesFile, String>,
 }
@@ -209,6 +211,8 @@ impl WorkspaceScan {
         let dream_summary = gather_dream_summary(repo_root);
         let wslconfig_advisory = hadron_lattice::wsl::detect_wslconfig_advisory(repo_root);
         let auto_test_max_threads = hadron_lattice::default_auto_test_max_threads();
+        let display_env = crate::sys::detect_display_environment();
+        let sandbox_platform = hadron_gatekeeper::detect_sandbox_platform_for_path(repo_root);
         let project_rules_epoch = super::actions::RULES_SAVE_COORDINATOR.snapshot_epoch();
         let project_rules = hadron_lattice::gate_rules::load_project_rules(repo_root);
         Some(Self {
@@ -235,6 +239,8 @@ impl WorkspaceScan {
             dream_summary,
             wslconfig_advisory,
             auto_test_max_threads,
+            display_env,
+            sandbox_platform,
             project_rules_epoch,
             project_rules,
         })
@@ -731,8 +737,8 @@ impl super::Chamber {
     /// is rebuilt, so every mutation path routes through the same resolve.
     pub(super) fn reproject(&mut self, events: &[Event]) {
         self.events = events.to_vec();
-        let resolved = resolve_team(&self.team, &self.global);
-        self.view = model::project_with_team(events, &resolved, &self.global);
+        self.resolved_team = resolve_team(&self.team, &self.global);
+        self.view = model::project_with_team(events, &self.resolved_team, &self.global);
         self.update_active_plan();
     }
 
@@ -1055,8 +1061,8 @@ impl super::Chamber {
                 if repo_team != self.team || global_team != self.global {
                     self.team = repo_team;
                     self.global = global_team;
-                    self.providers =
-                        configured_providers(&resolve_team(&self.team, &self.global));
+                    self.resolved_team = resolve_team(&self.team, &self.global);
+                    self.providers = configured_providers(&self.resolved_team);
                     team_changed = true;
                     changed = true;
                 }
@@ -1217,6 +1223,16 @@ impl super::Chamber {
 
                 if self.cached_auto_test_max_threads != Some(scan.auto_test_max_threads) {
                     self.cached_auto_test_max_threads = Some(scan.auto_test_max_threads);
+                    changed = true;
+                }
+
+                if self.cached_display_env.as_ref() != Some(&scan.display_env) {
+                    self.cached_display_env = Some(scan.display_env);
+                    changed = true;
+                }
+
+                if self.cached_sandbox_platform != Some(scan.sandbox_platform) {
+                    self.cached_sandbox_platform = Some(scan.sandbox_platform);
                     changed = true;
                 }
 
@@ -3045,5 +3061,26 @@ mod tests {
         updated_scan.healthy = false;
         assert!(apply_repo_health_poll(&mut stored, Some(updated_scan), Some(clean_md), false));
         assert!(stored.as_ref().unwrap().has_cargo_lock_drift);
+    }
+
+    #[test]
+    fn workspace_scan_gathers_display_and_sandbox_environment_off_ui_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let scan = WorkspaceScan::gather(
+            dir.path(),
+            &std::collections::HashSet::new(),
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("WorkspaceScan::gather should return Some");
+        assert!(!scan.display_env.server.is_empty());
+        assert!(!scan.display_env.graphics_pipeline.is_empty());
+        assert!(!scan.sandbox_platform.name().is_empty());
     }
 }

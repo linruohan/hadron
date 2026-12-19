@@ -23,6 +23,36 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.7",
+        date: Some("2026-12-18"),
+        added: &[],
+        changed: &[
+            "Modularized engine/run & chamber/vcs (hadron-gluon, hadron-chamber): Split 4,271-line engine/run.rs into engine/run/{mod,in_flight,dispatch,join,tests}.rs with a single typed InFlight table replacing 6 hand-synced maps, and split 4,520-line vcs.rs into vcs/{mod,diff,branches,graph,github,tests}.rs",
+            "Unified Deferred Startup & Cached resolved_team (hadron-chamber): Unified non-WSL Chamber::new onto the deferred background startup path (StartupReadinessInput::deferred_initial) and cached resolved_team on Chamber to remove per-row team resolution cloning",
+            "Tightened InvariantLinter Allowlists (hadron-gatekeeper, hadron-forge): Removed obsolete is_mcp_root_join_exempt_path and dead lint_file, migrated nucleus.rs to wsl::git_command, and guarded workspace_io.rs, wsl.rs, symbols.rs, and vcs/",
+        ],
+        fixed: &[
+            "Panic Isolation & Truthful Checkpoint Notices (hadron-gluon): Switched run_until_quiesce to join_next_with_id so panicking turns only error their own quark, surfaced checkpoint and superseded-branch archive failures accurately, and aligned the pre-turn lease radar with .hadron/locks/intent_locks.json",
+            "Local-Origin SSRF, Screenshot Jail & Honest Web Stubs (hadron-forge, hadron-forge-mcp, hadron-gluon): Added UTF-8-safe SSOT is_allowed_local_origin and strip_file_url_prefix rejecting userinfo bypasses and supporting IPv6 [::1], hardened is_jailed_screenshot_path against nonexistent-parent traversal, jailed tools/screenshot.rs reads, and replaced fake stubbed web/capture success responses with explicit unimplemented errors",
+            "Serialized Intent Leases & Ledger Warnings (hadron-lattice, hadron-forge-mcp): Protected intent_locks.json against concurrent races and corrupt-table wipes via a WSL-9P-safe create_new sidecar lockfile, wired is_locked_by_other into peers_detect_conflicts, and warned on skipped unparseable or non-UTF-8 ledger lines",
+            "Chamber Flex Wrapping & UTF-8 Cursor Safety (hadron-chamber): Fixed flex overflow in toasts, composer footer, and message headers, and added char-boundary cursor helpers preventing multi-byte UTF-8 slicing panics",
+        ],
+    },
+    Release {
+        version: "0.34.6",
+        date: Some("2026-12-18"),
+        added: &[
+            "Polarity-Aware White Chat Input Caret & Bounded Child Reap (hadron-chamber, hadron-lattice, hadron-gatekeeper): Added SSOT theme::caret() returning pure white on all 7 dark presets and theme::text() on Daylight Paper and custom light themes, added reap_child_bounded in hadron_lattice::sys::process for launcher.rs exit teardown, dropped launcher.rs from InvariantLinter's backend wait allowlist, and guarded environment/sandbox probes in UI render paths",
+        ],
+        changed: &[
+            "Modularized invariant_linter & render/stats (hadron-gatekeeper, hadron-chamber): Split 4,815-line invariant_linter.rs into invariant_linter/{mod,paths,scanners,guards,tests}.rs with zero production expect calls, and split 4,501-line render/stats.rs into render/stats/{mod,eval,tests}.rs",
+            "Dependency & Security Freshness Upgrades (deps, hadron-gluon, hadron-forge, hadron-forge-mcp, hadron-chamber): Refreshed cc 1.15.0, kurbo 0.13.2, and zbus 6.7.0 in Cargo.lock and upgraded base64 0.23, sha2 0.11, notify 9, and rusqlite 0.44 with bundled libsqlite3-sys 0.41.0",
+        ],
+        fixed: &[
+            "Off-Thread Settings Environment Probes & Equalized KPI Heights (hadron-chamber, hadron-lattice): Offloaded Settings > Environment display and sandbox platform detection to background WorkspaceScan::gather, cached sys::is_wsl via OnceLock and definitive false outcomes in is_wsl_bwrap_available, and equalized Swarm Eval and Stats KPI tile and row heights",
+        ],
+    },
+    Release {
         version: "0.34.5",
         date: Some("2026-12-17"),
         added: &[
