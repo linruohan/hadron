@@ -1060,12 +1060,18 @@ pub(super) fn capsule_tab_bar(id: impl Into<gpui::ElementId>) -> gpui::Stateful<
 }
 
 /// Shared capsule tab pill with stable 1px border geometry, elevated active state, and hover wash.
+/// Always lays out multi-child contents (e.g. icon + label + badge) inline on a single horizontal row.
 pub(super) fn capsule_tab_pill(
     id: impl Into<gpui::ElementId>,
     selected: bool,
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap_1()
         .flex_shrink_0()
         .px_3()
         .py_1()
@@ -1086,154 +1092,39 @@ pub(super) fn capsule_tab_pill(
         })
 }
 
-/// A swarm task's state badge. Mirrors [`mode_tag`]/[`effort_tag`]'s outlined-chip
-/// shape. `Blocked` and `Failed` are the two the projection used to fold into `Done`,
-/// and they are the reason to look at this list at all — they get the warning and
-/// danger tags so a bad outcome cannot read as a green one.
-pub(super) fn task_state_info(state: TaskState) -> (Rgba, &'static str) {
-    match state {
-        TaskState::Working => (theme::info(), "Working"),
-        TaskState::Done => (theme::success(), "Done"),
-        TaskState::Blocked => (theme::warning(), "Blocked"),
-        TaskState::Failed => (theme::error(), "Failed"),
-    }
-}
-
-pub(super) fn task_state_tag(state: TaskState) -> gpui::AnyElement {
-    let (color, label) = task_state_info(state);
-    div()
-        .w(px(64.0))
-        .flex()
+/// Shared compact search/filter input row: leading muted search icon, `flex_1().min_w_0()`
+/// input slot, click `stop_propagation()` so enclosing panels don't steal focus, and an
+/// optional trailing slot (clear button, match count, or action cluster). Callers chain
+/// container sizing (`w_full()`, `flex_1()`, `min_w(...)`, `max_w(...)`, `pb_*()`).
+pub(super) fn compact_search_row(
+    input: impl gpui::IntoElement,
+    trailing: Option<gpui::AnyElement>,
+) -> gpui::Div {
+    h_flex()
+        .min_w_0()
         .items_center()
-        .justify_center()
-        .py_0p5()
-        .rounded_md()
-        .border_1()
-        .border_color(color)
-        .text_xs()
-        .font_weight(gpui::FontWeight::BOLD)
-        .text_color(color)
-        .child(label)
-        .into_any_element()
+        .gap_1p5()
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            Icon::new(IconName::Search)
+                .xsmall()
+                .flex_shrink_0()
+                .text_color(theme::text_muted()),
+        )
+        .child(div().flex_1().min_w_0().child(input))
+        .when_some(trailing, |row, el| row.child(el))
 }
 
-/// One card in the Tasks tab: who it's addressed to, its title, how long it has taken,
-/// asked timestamp and a state chip — styled as a glass card matching the Delegation view.
-///
-/// `now` is the render pass's clock, so an in-flight row counts UP while you watch it.
-/// That column is the whole point of the tab: a task with no elapsed time next to it
-/// cannot distinguish "started a second ago" from "wedged twenty minutes ago", which
-/// is the one question this list exists to answer.
-///
-/// `to` and `from` are resolved by the CALLER through `Chamber::resolve_identity`, which
-/// is the one place a display name and a colour come from — nucleus
-/// `presence-dot-was-computed-in-three-places` and `mentions-render-raw-id-not-display-name`.
-/// `SwarmTask` carries raw seat ids (`acp-claude-2`), never the name a human reads.
-/// `SwarmTask` carries raw seat ids (`acp-claude-2`), never the name a human reads.
-pub(super) fn task_row(
-    t: &SwarmTask,
-    now: chrono::DateTime<chrono::Utc>,
-    to: &ResolvedIdentity,
-    from: &ResolvedIdentity,
-    mono_font: &gpui::SharedString,
-) -> impl IntoElement {
-    let time = t
-        .asked_at
-        .with_timezone(&chrono::Local)
-        .format("%H:%M:%S")
-        .to_string();
-    let elapsed = crate::app::render::chat::format_duration(t.elapsed_secs(now));
-    let from_str = if from.name.starts_with('@') {
-        from.name.clone()
-    } else {
-        format!("@{}", from.name)
-    };
-    let to_str = if to.name.starts_with('@') {
-        to.name.clone()
-    } else {
-        format!("@{}", to.name)
-    };
-
-    let (_state_color, _state_label) = task_state_info(t.state);
-
-    v_flex()
-        .w_full()
-        .p_2p5()
-        .rounded_lg()
-        .bg(theme::glass_card())
-        .border_1()
-        .border_color(theme::glass_highlight())
-        .gap_1p5()
-        .hover(|s| s.bg(theme::bg_elevated()))
-        .child(
-            h_flex()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .child(
-                    h_flex()
-                        .gap_1p5()
-                        .items_center()
-                        .text_xs()
-                        .child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(theme::bg_base())
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(from.color)
-                                .child(from_str),
-                        )
-                        .child(div().text_color(theme::text_muted()).child("➜"))
-                        .child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(theme::bg_base())
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(to.color)
-                                .child(to_str),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(theme::bg_base())
-                                .text_xs()
-                                .font_family(mono_font.clone())
-                                .text_color(theme::text_muted())
-                                .child(time),
-                        )
-                        .child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(theme::bg_base())
-                                .text_xs()
-                                .font_family(mono_font.clone())
-                                .text_color(theme::text_secondary())
-                                .child(elapsed),
-                        )
-                        .child(task_state_tag(t.state)),
-                ),
-        )
-        .child(
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(theme::text())
-                .truncate()
-                .child(t.title.clone()),
-        )
+/// Shared compact clear button (`×`) for `compact_search_row` trailing slots.
+pub(super) fn search_clear_button(
+    id: impl Into<gpui::ElementId>,
+    tooltip_text: &'static str,
+) -> gpui::Stateful<gpui::Div> {
+    chip_button(id)
+        .px_1p5()
+        .py_0p5()
+        .tooltip(move |window, cx| Tooltip::new(tooltip_text).build(window, cx))
+        .child(Icon::new(IconName::Close).xsmall())
 }
 
 /// A single row in the compact activity Log: time · actor · kind · body, tabular and dense
@@ -1887,15 +1778,7 @@ mod tests {
     }
 
     #[test]
-    fn test_task_state_and_mode_tokens() {
-        let (done_col, done_lbl) = task_state_info(TaskState::Done);
-        assert_eq!(done_lbl, "Done");
-        assert_eq!(done_col, theme::success());
-
-        let (failed_col, failed_lbl) = task_state_info(TaskState::Failed);
-        assert_eq!(failed_lbl, "Failed");
-        assert_eq!(failed_col, theme::error());
-
+    fn test_mode_tokens() {
         assert_eq!(mode_color(Mode::Write), gpui::Hsla::from(theme::info()));
         assert_eq!(mode_color(Mode::Bypass), gpui::Hsla::from(theme::warning()));
     }
@@ -2186,6 +2069,11 @@ mod tests {
 }
 
 #[cfg(test)]
+pub(super) use draft_tests::{
+    prod_code_only, prod_code_with_strings, strip_comments_and_string_literals,
+};
+
+#[cfg(test)]
 mod draft_tests {
     use super::*;
     use hadron_lattice::live::Activity;
@@ -2266,34 +2154,6 @@ mod draft_tests {
         let roster = vec![row("opus")];
         let blank = |_: &str| Some(Activity::speaking(QuarkId::new("opus"), "  \n\n "));
         assert!(streaming_drafts(&roster, blank).is_empty());
-    }
-
-    #[test]
-    fn four_task_states_have_distinct_labels_and_colors() {
-        use std::collections::HashSet;
-        use crate::model::TaskState;
-
-        let states = [
-            TaskState::Working,
-            TaskState::Done,
-            TaskState::Blocked,
-            TaskState::Failed,
-        ];
-        let labels: HashSet<&str> = states.iter().map(|s| task_state_info(*s).1).collect();
-        assert_eq!(labels.len(), 4, "Every TaskState must have a distinct label");
-
-        let colors: HashSet<(u32, u32, u32)> = states
-            .iter()
-            .map(|s| {
-                let c = task_state_info(*s).0;
-                (
-                    (c.r * 255.0).round() as u32,
-                    (c.g * 255.0).round() as u32,
-                    (c.b * 255.0).round() as u32,
-                )
-            })
-            .collect();
-        assert_eq!(colors.len(), 4, "Every TaskState must have a distinct color");
     }
 
     #[test]
@@ -2610,27 +2470,197 @@ mod draft_tests {
         );
     }
 
-    /// Returns the production portion of a Rust source file before its trailing `#[cfg(test)]`
-    /// test module, preserving top-level `#[cfg(test)]` imports/helpers so subsequent
-    /// production code is still scanned.
-    fn prod_code_slice(src: &str) -> &str {
-        if let Some((head, _)) = src.split_once("\n#[cfg(test)]\nmod ") {
-            return head;
+    /// Returns `true` when `attr` is a `#[cfg(...)]` attribute gating test-only code
+    /// (`#[cfg(test)]`, `#[cfg(all(test, ...))]`, etc.), excluding `not(test)`.
+    fn is_cfg_test_attr(attr: &str) -> bool {
+        let trimmed = attr.trim();
+        let Some(inner) = trimmed
+            .strip_prefix("#[cfg(")
+            .and_then(|s| s.strip_suffix(")]"))
+        else {
+            return false;
+        };
+        let compact: String = inner.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact == "test" {
+            return true;
         }
-        if let Some((head, _)) = src.split_once("\r\n#[cfg(test)]\r\nmod ") {
-            return head;
+        if compact.contains("not(test)") {
+            return false;
         }
-        src
+        // Match `all(test, ...)` / `all(..., test)` / `any(..., test)` without matching
+        // unrelated identifiers like `my_test`.
+        let bytes = compact.as_bytes();
+        let mut i = 0usize;
+        while let Some(pos) = compact[i..].find("test") {
+            let start = i + pos;
+            let end = start + 4;
+            let before_ok = start == 0
+                || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+            let after_ok = end == bytes.len()
+                || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+            if before_ok && after_ok {
+                return true;
+            }
+            i = end;
+        }
+        false
     }
 
-    /// Strips `//` line comments, `/* ... */` block comments, and optionally Rust string
-    /// literals (`"..."`, `b"..."`, `r#"..."#`, `br#"..."#`) from `src`.
+    /// Strip leading complete `#[...]` attributes on a single comment/string-stripped line,
+    /// returning `(saw_cfg_test_attr, remainder_after_attrs)`.
+    fn strip_leading_attrs(mut line: &str) -> (bool, &str) {
+        let mut saw_cfg_test = false;
+        loop {
+            let trimmed = line.trim_start();
+            if !trimmed.starts_with("#[") {
+                return (saw_cfg_test, trimmed);
+            }
+            let mut depth = 0usize;
+            let mut end_idx = None;
+            for (idx, ch) in trimmed.char_indices() {
+                match ch {
+                    '[' => depth += 1,
+                    ']' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            end_idx = Some(idx + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(end) = end_idx else {
+                // Unclosed multi-line attribute on this line.
+                return (saw_cfg_test, "");
+            };
+            let attr = &trimmed[..end];
+            if is_cfg_test_attr(attr) {
+                saw_cfg_test = true;
+            }
+            line = &trimmed[end..];
+        }
+    }
+
+    /// Compute a 1:1 per-line mask marking lines belonging to `#[cfg(test)]`-gated items
+    /// (inline `mod tests { ... }`, `fn helper() { ... }`, `use ...;`, and external
+    /// `mod tests;` declarations) while preserving all subsequent production code.
+    ///
+    /// Expects `code_only` to have comments, char literals, and string literals already
+    /// stripped (with newlines preserved) so `{`, `}`, `;`, and `#[cfg(test)]` reflect
+    /// genuine Rust syntax.
+    fn cfg_test_line_mask(code_only: &str) -> Vec<bool> {
+        let mut mask = Vec::new();
+        let mut pending_cfg_test = false;
+        let mut in_cfg_test_block = false;
+        let mut brace_depth = 0usize;
+        let mut attr_bracket_depth = 0usize;
+
+        for line in code_only.lines() {
+            if in_cfg_test_block {
+                mask.push(true);
+                for ch in line.chars() {
+                    match ch {
+                        '{' => brace_depth += 1,
+                        '}' => {
+                            brace_depth = brace_depth.saturating_sub(1);
+                            if brace_depth == 0 {
+                                in_cfg_test_block = false;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+
+            if pending_cfg_test && attr_bracket_depth > 0 {
+                mask.push(true);
+                for ch in line.chars() {
+                    match ch {
+                        '[' => attr_bracket_depth += 1,
+                        ']' => attr_bracket_depth = attr_bracket_depth.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+
+            let (saw_cfg_test, rest) = strip_leading_attrs(line);
+            if saw_cfg_test {
+                pending_cfg_test = true;
+            }
+
+            if !pending_cfg_test {
+                mask.push(false);
+                continue;
+            }
+
+            mask.push(true);
+            // If an unclosed `#[` started on this line, track its brackets on following lines.
+            if rest.is_empty() {
+                let trimmed = line.trim_start();
+                if trimmed.contains("#[") {
+                    let mut depth = 0usize;
+                    for ch in trimmed.chars() {
+                        match ch {
+                            '[' => depth += 1,
+                            ']' => depth = depth.saturating_sub(1),
+                            _ => {}
+                        }
+                    }
+                    attr_bracket_depth = depth;
+                }
+                continue;
+            }
+
+            let mut opens = 0usize;
+            let mut closes = 0usize;
+            let mut saw_semi_at_zero = false;
+            for ch in rest.chars() {
+                match ch {
+                    '{' => opens += 1,
+                    '}' => closes += 1,
+                    ';' if opens == closes => saw_semi_at_zero = true,
+                    _ => {}
+                }
+            }
+            if opens > 0 {
+                pending_cfg_test = false;
+                let net = opens.saturating_sub(closes);
+                if net > 0 {
+                    in_cfg_test_block = true;
+                    brace_depth = net;
+                }
+            } else if saw_semi_at_zero {
+                pending_cfg_test = false;
+            }
+        }
+
+        mask
+    }
+
+    fn filter_out_cfg_test_lines(code_only: &str, target: &str) -> String {
+        let mask = cfg_test_line_mask(code_only);
+        let mut out = String::with_capacity(target.len());
+        for (idx, line) in target.lines().enumerate() {
+            if !mask.get(idx).copied().unwrap_or(false) {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// Strips `//` line comments, `/* ... */` block comments (including nested block comments),
+    /// and optionally Rust string literals (`"..."`, `b"..."`, `r#"..."#`, `br#"..."#`) from `src`.
     ///
     /// - `strip_strings = true`: for code/identifier/chain checks so release prose or
     ///   tooltip strings (e.g. `releases.rs`) cannot trigger false positives or spoof API calls.
     /// - `strip_strings = false`: for raw-glyph and literal-ID checks so comments cannot
     ///   false-positive while UI string literals remain inspected.
-    fn strip_comments_and_string_literals(src: &str, strip_strings: bool) -> String {
+    pub(in crate::app) fn strip_comments_and_string_literals(src: &str, strip_strings: bool) -> String {
         let mut out = String::with_capacity(src.len());
         let bytes = src.as_bytes();
         let mut i = 0usize;
@@ -2642,18 +2672,23 @@ mod draft_tests {
                 }
                 continue;
             }
-            // Block comment: skip until `*/`, preserving newlines.
+            // Block comment (supports nesting): skip until matching `*/`, preserving newlines.
             if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
                 i += 2;
-                while i < bytes.len() {
-                    if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                let mut depth = 1usize;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                        depth += 1;
                         i += 2;
-                        break;
+                    } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        if bytes[i] == b'\n' {
+                            out.push('\n');
+                        }
+                        i += 1;
                     }
-                    if bytes[i] == b'\n' {
-                        out.push('\n');
-                    }
-                    i += 1;
                 }
                 continue;
             }
@@ -2748,6 +2783,11 @@ mod draft_tests {
                     }
                     if strip_strings {
                         out.push_str("\"\"");
+                        for &b in &bytes[i..j] {
+                            if b == b'\n' {
+                                out.push('\n');
+                            }
+                        }
                     } else {
                         out.push_str(&src[i..j]);
                     }
@@ -2783,6 +2823,11 @@ mod draft_tests {
                 }
                 if strip_strings {
                     out.push_str("\"\"");
+                    for &b in &bytes[start..i] {
+                        if b == b'\n' {
+                            out.push('\n');
+                        }
+                    }
                 } else {
                     out.push_str(&src[start..i]);
                 }
@@ -2804,12 +2849,15 @@ mod draft_tests {
         ]
     }
 
-    fn prod_code_only(src: &str) -> String {
-        strip_comments_and_string_literals(prod_code_slice(src), true)
+    pub(in crate::app) fn prod_code_only(src: &str) -> String {
+        let code_only = strip_comments_and_string_literals(src, true);
+        filter_out_cfg_test_lines(&code_only, &code_only)
     }
 
-    fn prod_code_with_strings(src: &str) -> String {
-        strip_comments_and_string_literals(prod_code_slice(src), false)
+    pub(in crate::app) fn prod_code_with_strings(src: &str) -> String {
+        let code_only = strip_comments_and_string_literals(src, true);
+        let with_strings = strip_comments_and_string_literals(src, false);
+        filter_out_cfg_test_lines(&code_only, &with_strings)
     }
 
     #[test]
@@ -2997,7 +3045,7 @@ mod draft_tests {
 
     #[test]
     fn sprint5_render_files_ssot_widgets_and_no_raw_glyphs() {
-        let scrubber_code = prod_code_only(include_str!("render/scrubber.rs"));
+        let schedules_code = prod_code_only(include_str!("render/schedules.rs"));
         let overlays_code = prod_code_only(include_str!("render/overlays.rs"));
         let providers_code = prod_code_only(include_str!("settings/providers.rs"));
         let git_code = git_render_sources()
@@ -3006,7 +3054,7 @@ mod draft_tests {
             .collect::<Vec<_>>()
             .join("\n");
 
-        let scrubber_str = prod_code_with_strings(include_str!("render/scrubber.rs"));
+        let schedules_str = prod_code_with_strings(include_str!("render/schedules.rs"));
         let overlays_str = prod_code_with_strings(include_str!("render/overlays.rs"));
         let providers_str = prod_code_with_strings(include_str!("settings/providers.rs"));
         let git_str = git_render_sources()
@@ -3016,7 +3064,7 @@ mod draft_tests {
             .join("\n");
 
         for (name, src) in [
-            ("scrubber", &scrubber_code),
+            ("schedules", &schedules_code),
             ("overlays", &overlays_code),
             ("providers", &providers_code),
             ("git", &git_code),
@@ -3028,28 +3076,34 @@ mod draft_tests {
         }
 
         assert!(
-            !scrubber_str.contains('\u{25B6}')
-                && !scrubber_str.contains('\u{25C0}')
-                && !scrubber_str.contains('\u{23EE}')
-                && !scrubber_str.contains('\u{2713}')
-                && !scrubber_str.contains('\u{2715}')
-                && !scrubber_str.contains('\u{00D7}')
-                && !scrubber_str.contains('\u{26A0}')
-                && !scrubber_str.contains('\u{21BB}'),
-            "scrubber.rs must not use raw ▶/◀/⏮/✓/✕/×/⚠/↻ glyphs in production UI"
+            !schedules_str.contains('\u{25B6}')
+                && !schedules_str.contains('\u{2699}')
+                && !schedules_str.contains('\u{25C0}')
+                && !schedules_str.contains('\u{23EE}')
+                && !schedules_str.contains('\u{2713}')
+                && !schedules_str.contains('\u{2715}')
+                && !schedules_str.contains('\u{00D7}')
+                && !schedules_str.contains('\u{26A0}')
+                && !schedules_str.contains('\u{21BB}'),
+            "schedules.rs must not use raw ▶/⚙/◀/⏮/✓/✕/×/⚠/↻ glyphs in production UI"
         );
-        for id in ["tt-jump-live", "tt-nav-start", "tt-nav-prev", "tt-nav-next"] {
+        for id in [
+            "mission-manage-schedules-btn",
+            "mission-add-schedule-btn",
+            "mission-sched-run",
+            "mission-sched-toggle",
+        ] {
             assert!(
-                scrubber_str.contains(&format!("widgets::chip_button(\"{id}\")")),
-                "scrubber.rs must route {id} through SSOT widgets::chip_button"
+                schedules_str.contains(&format!("widgets::chip_button(\"{id}\""))
+                    || schedules_str.contains(&format!("widgets::chip_button((\"{id}\"")),
+                "schedules.rs must route {id} through SSOT widgets::chip_button"
             );
         }
         assert!(
-            scrubber_code.contains("IconName::Play")
-                && scrubber_code.contains("IconName::ArrowLeft")
-                && scrubber_code.contains("IconName::ChevronLeft")
-                && scrubber_code.contains("IconName::ChevronRight"),
-            "scrubber.rs must use vector IconName::Play/ArrowLeft/ChevronLeft/ChevronRight for Time Travel controls"
+            schedules_code.contains("IconName::Play")
+                && schedules_code.contains("IconName::Settings2")
+                && schedules_code.contains("IconName::Plus"),
+            "schedules.rs must use vector IconName::Play/Settings2/Plus for Schedules controls"
         );
 
         assert!(
@@ -3136,7 +3190,8 @@ mod draft_tests {
                 && fg_code.contains("IconName::Plus")
                 && (fg_code.contains("IconName::Copy") || fg_code.contains("Clipboard::new"))
                 && fg_code.contains("IconName::File")
-                && fg_code.contains("IconName::Search"),
+                && (fg_code.contains("IconName::Search")
+                    || fg_code.contains("widgets::compact_search_row(")),
             "features_graph.rs must route widgets and icons through SSOT primitives"
         );
         assert!(
@@ -3149,8 +3204,10 @@ mod draft_tests {
                 && chat_code.contains("widgets::capsule_tab_pill(")
                 && chat_code.contains("widgets::chip_button(")
                 && chat_code.contains("widgets::empty_state(")
-                && chat_code.contains("IconName::Close")
-                && chat_code.contains("IconName::Search")
+                && (chat_code.contains("IconName::Close")
+                    || chat_code.contains("widgets::search_clear_button("))
+                && (chat_code.contains("IconName::Search")
+                    || chat_code.contains("widgets::compact_search_row("))
                 && (chat_code.contains("IconName::Copy") || chat_code.contains("Clipboard::new"))
                 && chat_code.contains("IconName::ArrowDown"),
             "chat.rs must route tabs, actions, and icons through SSOT primitives"
@@ -3207,7 +3264,7 @@ mod draft_tests {
         // while comments are stripped and string literals preserved when strip_strings=false.
         assert!(
             !strip_comments_and_string_literals(
-                r#"/* resizable_panel() */ let s = "resizable_panel().input_size(Size::Size(px(80.0)))"; // ✓"#,
+                r#"/* outer /* inner */ resizable_panel() */ let s = "resizable_panel().input_size(Size::Size(px(80.0)))"; // ✓"#,
                 true
             )
             .contains("resizable_panel(")
@@ -3283,6 +3340,126 @@ mod draft_tests {
                 );
                 search_from = start + "resizable_panel(".len();
             }
+        }
+    }
+
+    #[test]
+    fn prod_code_filters_cfg_test_items_without_truncating_early_mod_tests() {
+        let sample = r#"
+use super::*;
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+pub(super) use helper::{
+    alpha,
+    beta,
+};
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn test_only_helper() {
+    let decoy = "test_helper_string";
+    v_resizable("bad_test_call");
+}
+
+#[cfg(not(test))]
+fn prod_not_test_only() {
+    let keep = "kept_not_test_string";
+    real_prod_call_one();
+}
+
+pub fn live_production_fn() {
+    let multi = "line1
+line2
+line3";
+    real_prod_call_two("kept_live_string");
+}
+
+#[cfg(test)]
+mod inline_tests {
+    fn hidden_inline_test() {
+        let secret = "hidden_inline_string";
+        v_resizable("bad_inline_call");
+    }
+}
+
+pub fn trailing_prod_after_inline_tests() {
+    real_prod_call_three();
+}
+"#;
+
+        let code = prod_code_only(sample);
+        assert!(code.contains("real_prod_call_one()"));
+        assert!(code.contains("real_prod_call_two("));
+        assert!(code.contains("real_prod_call_three()"));
+        assert!(!code.contains("mod tests;"));
+        assert!(!code.contains("alpha"));
+        assert!(!code.contains("test_only_helper"));
+        assert!(!code.contains("v_resizable"));
+        assert!(!code.contains("hidden_inline_test"));
+        assert!(!code.contains("kept_live_string"));
+
+        let with_str = prod_code_with_strings(sample);
+        assert!(with_str.contains("kept_not_test_string"));
+        assert!(with_str.contains("kept_live_string"));
+        assert!(with_str.contains("real_prod_call_three()"));
+        assert!(!with_str.contains("test_helper_string"));
+        assert!(!with_str.contains("hidden_inline_string"));
+        assert!(!with_str.contains("bad_inline_call"));
+
+        // Regression check on real `actions/mod.rs` which declares `#[cfg(test)] mod tests;`
+        // near the top of the file: production code below it must still be scanned.
+        let actions_prod = prod_code_only(include_str!("actions/mod.rs"));
+        assert!(
+            actions_prod.len() > 10_000 && actions_prod.contains("fn "),
+            "prod_code_only must not truncate actions/mod.rs at early `#[cfg(test)] mod tests;`"
+        );
+    }
+
+    #[test]
+    fn capsule_tab_pill_keeps_multi_child_contents_inline_and_compact_search_row_is_shared() {
+        let src = prod_code_only(include_str!("widgets.rs"));
+        let pill_start = src
+            .find("fn capsule_tab_pill(")
+            .expect("capsule_tab_pill must exist in widgets.rs");
+        let pill_end = src[pill_start..]
+            .find("\npub(super) fn ")
+            .map(|rel| pill_start + rel)
+            .unwrap_or(src.len());
+        let pill_body = &src[pill_start..pill_end];
+        for required in [
+            ".flex()",
+            ".flex_row()",
+            ".items_center()",
+            ".justify_center()",
+            ".gap_1()",
+        ] {
+            assert!(
+                pill_body.contains(required),
+                "widgets::capsule_tab_pill must call `{required}` so icon + label + badge stay inline"
+            );
+        }
+
+        let search_start = src
+            .find("fn compact_search_row(")
+            .expect("compact_search_row must exist in widgets.rs");
+        let search_end = src[search_start..]
+            .find("\npub(super) fn ")
+            .map(|rel| search_start + rel)
+            .unwrap_or(src.len());
+        let search_body = &src[search_start..search_end];
+        for required in [
+            "IconName::Search",
+            "stop_propagation()",
+            ".flex_1()",
+            ".min_w_0()",
+        ] {
+            assert!(
+                search_body.contains(required),
+                "widgets::compact_search_row must include `{required}`"
+            );
         }
     }
 }

@@ -15,11 +15,136 @@ pub(super) fn lane_color_rgb(index: usize, is_dark: bool) -> u32 {
     };
     palette[index % palette.len()]
 }
-/// One graph rail column width in px when painting vector lanes.
-const LANE_W: f32 = 16.0;
+/// One graph rail column width in px. Column x-positions are fixed (`col * LANE_W`), so
+/// rails stay continuous across rows whatever each row's gutter width is.
+const LANE_W: f32 = 14.0;
 /// Cap for a `--decorate` ref chip so it cannot squeeze the subject out.
 const DECO_CHIP_MAX_W: f32 = 190.0;
+/// Fixed metadata column widths, so hash / author / date read as real columns.
+const HASH_W: f32 = 58.0;
+const AUTHOR_W: f32 = 96.0;
+const DATE_W: f32 = 34.0;
+/// `gap_2` between a graph row's children.
+const ROW_GAP_W: f32 = 8.0;
+/// Horizontal chrome around a graph row inside the inspector: the Graph subtab's `px_3`
+/// (24) + the row's `px_1` (8) + its transparent `border_1` (2).
+const ROW_CHROME_W: f32 = 34.0;
+/// Breathing room the subject keeps before refs and metadata columns give way.
+const SUBJECT_MIN_W: f32 = 96.0;
+/// Narrowest useful ref pill (an elided seat name or `main` plus padding).
+const REF_PILL_MIN_W: f32 = 44.0;
+/// Width of the `+N` overflow chip.
+const REF_OVERFLOW_W: f32 = 28.0;
+/// Most ref pills a row shows before the `+N` chip.
+const MAX_REF_PILLS: usize = 2;
 
+/// Which trailing metadata columns a graph row shows. Author is dropped before date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GraphMetaColumns {
+    AuthorAndDate,
+    DateOnly,
+    None,
+}
+
+/// How a graph row renders its ref decorations.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum GraphRefPills {
+    /// No room even for the `+N` chip (or the row has no refs).
+    Hidden,
+    /// Only the `+N` chip; every ref lives in its tooltip.
+    OverflowOnly,
+    /// Up to `count` pills, each capped at `max_w`, then `+N` for the rest.
+    Pills { count: usize, max_w: f32 },
+}
+
+/// Responsive layout for one commit row.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct GraphRowLayout {
+    pub(super) meta: GraphMetaColumns,
+    pub(super) refs: GraphRefPills,
+    /// `min_w` for the subject, so refs/metadata are clipped before it collapses to 0px.
+    pub(super) subject_min_w: f32,
+}
+
+/// Rail gutter width in px.
+pub(super) fn gutter_px(gutter: crate::vcs::GraphGutter) -> f32 {
+    (gutter.lanes() as f32) * LANE_W
+}
+
+/// Lay out one commit row for an inspector `inspector_width` px wide whose rail gutter is
+/// `gutter_w` px and which carries `ref_count` distinct refs. Space is given up in order:
+/// author, then date, then ref pills (2 → 1 → `+N` only → hidden); the subject keeps
+/// [`SUBJECT_MIN_W`] throughout. Metadata columns depend only on width and gutter, never on
+/// the row's refs, so neighbouring rows keep aligned columns.
+pub(super) fn graph_row_layout(inspector_width: f32, gutter_w: f32, ref_count: usize) -> GraphRowLayout {
+    // Space after the gutter, the hash column and the subject's own gap.
+    let after_hash = inspector_width - ROW_CHROME_W - gutter_w - (ROW_GAP_W + HASH_W) - ROW_GAP_W;
+    let spare = after_hash - SUBJECT_MIN_W;
+    let date_w = ROW_GAP_W + DATE_W;
+    let author_w = ROW_GAP_W + AUTHOR_W;
+    // Metadata columns only show while one compact pill and the `+N` chip still fit.
+    let ref_reserve = ROW_GAP_W + REF_PILL_MIN_W + ROW_GAP_W + REF_OVERFLOW_W;
+    let (meta, meta_w) = if spare >= ref_reserve + date_w + author_w {
+        (GraphMetaColumns::AuthorAndDate, date_w + author_w)
+    } else if spare >= ref_reserve + date_w {
+        (GraphMetaColumns::DateOnly, date_w)
+    } else {
+        (GraphMetaColumns::None, 0.0)
+    };
+    let budget = (spare - meta_w).max(0.0);
+    let overflow_w = ROW_GAP_W + REF_OVERFLOW_W;
+    let refs = if ref_count == 0 {
+        GraphRefPills::Hidden
+    } else {
+        (1..=ref_count.min(MAX_REF_PILLS))
+            .rev()
+            .find_map(|count| {
+                let chip = if ref_count > count { overflow_w } else { 0.0 };
+                let per = (budget - chip) / count as f32 - ROW_GAP_W;
+                (per >= REF_PILL_MIN_W).then(|| GraphRefPills::Pills {
+                    count,
+                    max_w: per.min(DECO_CHIP_MAX_W),
+                })
+            })
+            .unwrap_or(if budget >= overflow_w {
+                GraphRefPills::OverflowOnly
+            } else {
+                GraphRefPills::Hidden
+            })
+    };
+    GraphRowLayout {
+        meta,
+        refs,
+        subject_min_w: after_hash.clamp(0.0, SUBJECT_MIN_W),
+    }
+}
+
+/// Shorten git's `%ar` relative date for the fixed-width date column:
+/// `"3 days ago"` → `"3d"`, `"2 hours ago"` → `"2h"`, `"1 year, 2 months ago"` → `"1y"`.
+/// Anything unrecognised is returned trimmed but otherwise unchanged.
+pub(super) fn compact_relative_date(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let head = trimmed.split(',').next().unwrap_or(trimmed).trim();
+    let head = head.strip_suffix(" ago").unwrap_or(head);
+    let mut parts = head.split_whitespace();
+    let (Some(n), Some(unit), None) = (parts.next(), parts.next(), parts.next()) else {
+        return trimmed.to_string();
+    };
+    if n.parse::<u64>().is_err() {
+        return trimmed.to_string();
+    }
+    let suffix = match unit.trim_end_matches('s') {
+        "second" => "s",
+        "minute" => "m",
+        "hour" => "h",
+        "day" => "d",
+        "week" => "w",
+        "month" => "mo",
+        "year" => "y",
+        _ => return trimmed.to_string(),
+    };
+    format!("{n}{suffix}")
+}
 
 impl Chamber {
     // ── Graph ────────────────────────────────────────────────────────────────────
@@ -80,25 +205,21 @@ impl Chamber {
 
     /// Recompute the Graph subtab's rows from the raw `git log --graph` string: parse,
     /// drop swarm snapshots unless the toggle is on, filter by the active search query,
-    /// collapse orphaned connector runs when unfiltered, and size the rail gutter.
+    /// collapse orphaned connector runs when unfiltered, and pair every row with its
+    /// adaptive rail gutter (`vcs::layout_graph_rows`; dot-only while searching).
     ///
     /// Derived state on purpose. GPUI re-renders the whole window on every hover
     /// transition, and doing this work *in* the render was what made the tab lag: an
     /// uncapped `git log` re-parsed per mouse-move. Call this wherever an input changes
-    /// — the graph string, snapshot toggle, or search query — and never from a render path.
+    /// — the graph string, query, or search filter — and never from a render path.
     pub(in crate::app) fn rebuild_graph_rows(&mut self) {
-        let show_snapshots = self.git_show_snapshots;
+        let show_snapshots = self.git_graph_query.include_snapshots;
         let query = self.git_graph_filter_query.as_str();
         let rows = match self.git_log_graph.as_deref() {
             Some(graph) => Self::build_graph_rows(graph, show_snapshots, query),
             None => Vec::new(),
         };
-        self.git_graph_max_lanes = rows
-            .iter()
-            .flat_map(|r| r.lanes.iter().map(|l| l.from_col.max(l.to_col)))
-            .max()
-            .map_or(1, |m| m + 1);
-        self.git_graph_rows = rows;
+        self.git_graph_rows = crate::vcs::layout_graph_rows(rows, !query.trim().is_empty());
         if self
             .git_cursor_graph
             .is_some_and(|ix| ix >= self.git_graph_rows.len())
@@ -109,21 +230,166 @@ impl Chamber {
         self.git_graph_list.reset(self.git_graph_rows.len());
     }
 
+    /// Start a scope/snapshot graph load (the only path that sets `git_graph_loading`):
+    /// bump [`Chamber::git_graph_load_seq`] so every earlier ticket is superseded, and
+    /// return the ticket the walk must hand back to [`Chamber::apply_graph_load`].
+    pub(in crate::app) fn next_graph_load_ticket(&mut self) -> crate::app::GraphLoadTicket {
+        let ticket = self.current_graph_load_ticket().superseding(self.git_graph_query);
+        self.git_graph_load_seq = ticket.seq;
+        ticket
+    }
+
+    /// Ticket for a refresh walk (poll, fetch, init, tab switch) that must not supersede a
+    /// scope load in flight: it applies only if no newer scope load starts meanwhile.
+    /// Refreshes may skip applying (failed init, stale worktree seq), so they must never
+    /// own `git_graph_loading`.
+    pub(in crate::app) fn current_graph_load_ticket(&self) -> crate::app::GraphLoadTicket {
+        crate::app::GraphLoadTicket {
+            seq: self.git_graph_load_seq,
+            query: self.git_graph_query,
+        }
+    }
+
+    /// Apply a background `git log --graph` walk — only if it was walked for the query
+    /// the Graph tab shows *now* and no newer load has started since it was issued, so a
+    /// slow walk for a previous scope (or an older walk for the same scope) never lands
+    /// over the current one. Returns whether it was applied.
+    pub(in crate::app) fn apply_graph_load(
+        &mut self,
+        ticket: crate::app::GraphLoadTicket,
+        graph: Option<String>,
+    ) -> bool {
+        if ticket != self.current_graph_load_ticket() {
+            return false;
+        }
+        self.git_graph_loading = false;
+        self.git_log_graph = graph;
+        self.rebuild_graph_rows();
+        true
+    }
+
+    /// Switch the Graph tab's scope / snapshot toggle and re-walk history on the
+    /// background executor (never on the UI thread).
+    pub(super) fn set_graph_query(&mut self, query: crate::vcs::GraphQuery, cx: &mut Context<Self>) {
+        if query == self.git_graph_query {
+            return;
+        }
+        self.git_graph_query = query;
+        self.git_cursor_graph = None;
+        // Re-apply the snapshot row filter to what is loaded while the walk runs.
+        self.rebuild_graph_rows();
+        self.git_graph_loading = true;
+        let ticket = self.next_graph_load_ticket();
+        let root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        cx.spawn(async move |this, cx| {
+            let bg_root = root.clone();
+            let graph = cx
+                .background_executor()
+                .spawn(async move { ticket.load(&bg_root) })
+                .await;
+            let _ = this.update(cx, |chamber, cx| {
+                if crate::vcs::repo_root_of(&chamber.path) == root.as_path()
+                    && chamber.apply_graph_load(ticket, graph)
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// A `hadron`-authored `before <seat>` commit — the daemon's own pre-turn snapshot.
-    /// Roughly 60% of this repo's history, and never what a human came to the graph for.
+    /// Most are only reachable from `refs/hadron/snapshots/*` (excluded from the walk
+    /// unless the toggle is on); this row filter catches the few reachable from branches.
     pub(super) fn is_swarm_snapshot(row: &crate::vcs::GraphRow) -> bool {
         row.author.as_deref() == Some("hadron") && row.subject.starts_with("before ")
     }
 
+    /// `All` / `Current` / `First-parent` capsule tabs; a click re-walks in the background.
+    fn graph_scope_tabs(query: crate::vcs::GraphQuery, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut bar = widgets::capsule_tab_bar("git-graph-scope");
+        for (ix, scope) in crate::vcs::GraphScope::ALL.into_iter().enumerate() {
+            bar = bar.child(
+                widgets::capsule_tab_pill(("git-graph-scope-pill", ix), query.scope == scope)
+                    .child(scope.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let next = crate::vcs::GraphQuery {
+                            scope,
+                            ..this.git_graph_query
+                        };
+                        this.set_graph_query(next, cx);
+                    })),
+            );
+        }
+        bar
+    }
+
     pub(super) fn git_graph_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let show_snapshots = self.git_show_snapshots;
+        let query = self.git_graph_query;
         let trimmed_query = self.git_graph_filter_query.trim().to_string();
         let has_query = !trimmed_query.is_empty();
         let commit_count = self
             .git_graph_rows
             .iter()
-            .filter(|r| r.hash.is_some())
+            .filter(|d| d.row.hash.is_some())
             .count();
+        let noun = if commit_count == 1 { "commit" } else { "commits" };
+        let count_label = if has_query {
+            format!("{commit_count} matching")
+        } else {
+            format!("{commit_count} {noun}")
+        };
+
+        let title = h_flex()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .child(widgets::panel_eyebrow("Commit graph"))
+            .child(
+                div()
+                    .flex_none()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_full()
+                    .text_xs()
+                    .bg(theme::bg_elevated())
+                    .border_1()
+                    .border_color(theme::hairline_border())
+                    .text_color(theme::text_secondary())
+                    .child(count_label),
+            )
+            .when(self.git_graph_loading, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child("Loading…"),
+                )
+            });
+
+        let scope_tabs = Self::graph_scope_tabs(query, cx);
+
+        let snapshots = query.include_snapshots;
+        let snapshot_toggle = widgets::filter_pill("snapshot-toggle", snapshots)
+            .tooltip(|window, cx| {
+                Tooltip::new("Include swarm snapshots and archived/reaped refs").build(window, cx)
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let next = crate::vcs::GraphQuery {
+                    include_snapshots: !this.git_graph_query.include_snapshots,
+                    ..this.git_graph_query
+                };
+                this.set_graph_query(next, cx);
+            }))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .when(snapshots, |d| d.child(Icon::new(IconName::Check).xsmall()))
+                    .child("Snapshots"),
+            );
 
         let header = h_flex()
             .w_full()
@@ -132,79 +398,45 @@ impl Chamber {
             .justify_between()
             .items_center()
             .gap_2()
+            .child(title)
             .child(
-                div()
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .child(if has_query {
-                        let noun = if commit_count == 1 { "commit" } else { "commits" };
-                        format!("{commit_count} matching {noun}")
-                    } else {
-                        let noun = if commit_count == 1 { "commit" } else { "commits" };
-                        format!("{commit_count} {noun}")
-                    }),
-            )
-            .child(
-                widgets::filter_pill("snapshot-toggle", show_snapshots)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.git_show_snapshots = !this.git_show_snapshots;
+                h_flex()
+                    .min_w_0()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(scope_tabs)
+                    .child(snapshot_toggle),
+            );
+
+        // Click `stop_propagation` inside `compact_search_row` prevents `git-tab-panel`
+        // from stealing focus back to `this.git_focus`.
+        let search_bar = widgets::compact_search_row(
+            Input::new(&self.git_graph_filter_input).xsmall().w_full(),
+            has_query.then(|| {
+                widgets::search_clear_button("git-graph-filter-clear", "Clear commit filter")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.git_graph_filter_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        this.git_graph_filter_query.clear();
                         this.git_cursor_graph = None;
                         this.rebuild_graph_rows();
                         cx.notify();
                     }))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_1()
-                            .when(show_snapshots, |d| d.child(Icon::new(IconName::Check).xsmall()))
-                            .child("Swarm snapshots"),
-                    ),
-            );
+                    .into_any_element()
+            }),
+        )
+        .w_full()
+        .pb_1();
 
-        let search_bar = h_flex()
-            .w_full()
-            .min_w_0()
-            .items_center()
-            .gap_1p5()
-            .pb_1()
-            // Prevent clicks inside the filter input from bubbling up to `git-tab-panel`
-            // and stealing focus back to `this.git_focus`.
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                Icon::new(IconName::Search)
-                    .xsmall()
-                    .text_color(theme::text_muted()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&self.git_graph_filter_input).xsmall().w_full()),
-            )
-            .when(has_query, |row| {
-                row.child(
-                    widgets::chip_button("git-graph-filter-clear")
-                        .px_1p5()
-                        .py_0p5()
-                        .tooltip(|window, cx| {
-                            Tooltip::new("Clear commit filter").build(window, cx)
-                        })
-                        .child(Icon::new(IconName::Close).xsmall())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.git_graph_filter_input
-                                .update(cx, |s, cx| s.set_value("", window, cx));
-                            this.git_graph_filter_query.clear();
-                            this.git_cursor_graph = None;
-                            this.rebuild_graph_rows();
-                            cx.notify();
-                        })),
-                )
-            });
-
-        // Rows come from `git_graph_rows` (rebuilt on load, snapshot toggle, and search),
+        // Rows come from `git_graph_rows` (rebuilt on load, query change, and search),
         // never re-parsed here: this function runs on every hover transition.
         let body: gpui::AnyElement = if self.git_log_graph.is_none() {
-            Self::muted("Failed to load commit graph.").into_any_element()
+            if self.git_graph_loading {
+                Self::muted("Loading commit graph…").into_any_element()
+            } else {
+                Self::muted("Failed to load commit graph.").into_any_element()
+            }
         } else if self.git_graph_rows.is_empty() {
             if has_query {
                 widgets::empty_state(
@@ -233,6 +465,27 @@ impl Chamber {
                 .into_any_element()
         };
 
+        let hint = |keys: &'static [&'static str], label: &'static str| {
+            let mut group = h_flex().flex_none().items_center().gap_1();
+            for key in keys {
+                group = group.child(widgets::kbd_hint(*key));
+            }
+            group.child(div().child(label))
+        };
+        let footer = h_flex()
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .items_center()
+            .gap_3()
+            .pt_1()
+            .text_xs()
+            .text_color(theme::text_muted())
+            .child(hint(&["j", "k"], "Move"))
+            .child(hint(&["Enter"], "Expand"))
+            .child(hint(&["[", "]"], "Subtab"))
+            .child(div().child("Right-click to copy"));
+
         v_flex()
             .size_full()
             .gap_1()
@@ -240,15 +493,17 @@ impl Chamber {
             .child(header.flex_none())
             .child(search_bar.flex_none())
             .child(body)
+            .child(footer.flex_none())
     }
 
     /// One row of the commit graph, built on demand by the virtual list — so only the
     /// rows on screen (plus overdraw) ever construct elements or paint a lane canvas.
     fn graph_row(&self, ix: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let Some(row) = self.git_graph_rows.get(ix) else {
+        let Some(display) = self.git_graph_rows.get(ix) else {
             return div().into_any_element();
         };
-        let max_lanes = self.git_graph_max_lanes;
+        let row = &display.row;
+        let gutter = display.gutter();
         let row_h = if row.hash.is_none() { 12.0 } else { 24.0 };
 
         let mut line = h_flex()
@@ -262,7 +517,7 @@ impl Chamber {
             .overflow_hidden()
             .border_1()
             .border_color(gpui::transparent_black())
-            .child(Self::render_rail_canvas(row, max_lanes, row_h));
+            .child(Self::render_rail_canvas(row, gutter, row_h));
 
         let Some(hash) = &row.hash else {
             return line.into_any_element();
@@ -271,28 +526,33 @@ impl Chamber {
         let full_hash = row.full_hash.clone().unwrap_or_else(|| hash.clone());
         let is_selected = self.git_selected_commit.as_deref() == Some(full_hash.as_str());
 
-        let lane = row.node_col.unwrap_or(0);
-        let lane_color = lane_color_rgb(lane, theme::is_dark());
         line = line.child(
             div()
                 .flex_none()
+                .w(px(HASH_W))
+                .overflow_hidden()
                 .font_family(cx.theme().mono_font_family.clone())
-                .text_color(gpui::rgb(lane_color))
+                .text_xs()
+                .text_color(theme::text_muted())
                 .child(hash.clone()),
         );
 
-        // Cap displayed ref pills to max 2 + overflow count chip
         let refs = Self::distinct_refs(&row.decorations);
-        let (display_decos, overflow_count) = if refs.len() > 2 {
-            (&refs[..2], refs.len() - 2)
-        } else {
-            (&refs[..], 0)
+        let layout = graph_row_layout(self.prefs.inspector_width, gutter_px(gutter), refs.len());
+        let (shown_refs, hidden_refs, pill_max_w): (&[_], &[_], f32) = match layout.refs {
+            GraphRefPills::Hidden => (&[], &[], 0.0),
+            GraphRefPills::OverflowOnly => (&[], &refs[..], 0.0),
+            GraphRefPills::Pills { count, max_w } => {
+                let n = count.min(refs.len());
+                (&refs[..n], &refs[n..], max_w)
+            }
         };
-        for dec in display_decos {
-            line = line.child(Self::ref_pill(dec));
+        for dec in shown_refs {
+            line = line.child(Self::ref_pill(dec, pill_max_w));
         }
+        let overflow_count = hidden_refs.len();
         if overflow_count > 0 {
-            let overflow_decos: Vec<crate::vcs::RefDecoration> = refs[2..].to_vec();
+            let overflow_decos: Vec<crate::vcs::RefDecoration> = hidden_refs.to_vec();
             let elem_id = SharedString::from(format!("overflow-tags-{}", row.hash.as_deref().unwrap_or("")));
             line = line.child(
                 div()
@@ -322,27 +582,37 @@ impl Chamber {
         line = line.child(
             div()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(layout.subject_min_w))
                 .truncate()
                 .text_color(theme::text())
                 .child(row.subject.clone()),
         );
-        if let Some(author) = &row.author {
+        let show_author = layout.meta == GraphMetaColumns::AuthorAndDate;
+        let show_date = layout.meta != GraphMetaColumns::None;
+        if let Some(author) = row.author.as_ref().filter(|_| show_author) {
             line = line.child(
                 div()
                     .flex_none()
+                    .w(px(AUTHOR_W))
+                    .min_w_0()
+                    .truncate()
                     .text_xs()
                     .text_color(theme::text_muted())
                     .child(author.clone()),
             );
         }
-        if let Some(date) = &row.relative_date {
+        if let Some(date) = row.relative_date.as_ref().filter(|_| show_date) {
+            let full_date = date.clone();
             line = line.child(
                 div()
+                    .id(("graph-row-date", ix))
                     .flex_none()
+                    .w(px(DATE_W))
+                    .text_right()
                     .text_xs()
                     .text_color(theme::text_muted())
-                    .child(date.clone()),
+                    .tooltip(move |window, cx| Tooltip::new(full_date.clone()).build(window, cx))
+                    .child(compact_relative_date(date)),
             );
         }
 
@@ -350,21 +620,20 @@ impl Chamber {
         let click_hash = full_hash.clone();
         let payloads = Self::commit_context_payloads(row);
         let view = cx.entity().clone();
+        // The border stays `border_1` in every state (transparent when idle) so the
+        // cursor ring never shifts the rail canvas by a pixel.
         line = line
             .cursor_pointer()
-            .hover(|s| s.bg(theme::border()))
-            .when(is_cursor, |d| {
-                d.bg(theme::border())
-                    .border_color(theme::accent())
-            })
-            .when(is_selected && !is_cursor, |d| d.bg(theme::border()))
+            .when(!is_selected, |d| d.hover(|s| s.bg(theme::surface_hover())))
+            .when(is_selected, |d| d.bg(theme::accent().opacity(0.14)))
+            .when(is_cursor, |d| d.border_color(theme::accent()))
+            .when(is_cursor && !is_selected, |d| d.bg(theme::surface_hover()))
             .on_click(cx.listener(move |this, _, window, cx| {
                 window.focus(&this.git_focus, cx);
                 this.git_cursor_graph = Some(ix);
                 this.select_commit(click_hash.clone(), cx);
                 cx.notify();
             }));
-
         let line_el: gpui::AnyElement = if let Some(p) = payloads {
             line.context_menu(move |mut menu, _, _| {
                 let full = p.full_hash.clone();
@@ -449,9 +718,11 @@ impl Chamber {
 
         let mut entry = v_flex().w_full().child(line_el);
         if is_selected {
-            let continuation_rail = Self::render_rail_continuation_canvas(row, max_lanes);
+            let continuation_rail = Self::render_rail_continuation_canvas(row, gutter);
+            // `gap_2` matches the commit line, so the diff panel starts under the hash column.
             let expanded_panel = h_flex()
                 .w_full()
+                .gap_2()
                 .px_1()
                 .border_1()
                 .border_color(gpui::transparent_black())
@@ -469,16 +740,19 @@ impl Chamber {
 
     /// Render vertical continuation lanes for an expanded commit row's diff panel
     /// so the commit graph line continues uninterrupted alongside the indented changes panel.
+    /// A dot-only (search) gutter has no rails to continue.
     pub(super) fn render_rail_continuation_canvas(
         row: &crate::vcs::GraphRow,
-        max_lanes: usize,
+        gutter: crate::vcs::GraphGutter,
     ) -> impl IntoElement {
-        let gutter_w = (max_lanes.max(1) as f32) * LANE_W;
+        let gutter_w = gutter_px(gutter);
         let is_dark = theme::is_dark();
         let mut active_cols = Vec::new();
-        for lane in &row.lanes {
-            if !active_cols.contains(&lane.to_col) {
-                active_cols.push(lane.to_col);
+        if matches!(gutter, crate::vcs::GraphGutter::Rails { .. }) {
+            for lane in &row.lanes {
+                if !active_cols.contains(&lane.to_col) {
+                    active_cols.push(lane.to_col);
+                }
             }
         }
 
@@ -493,13 +767,10 @@ impl Chamber {
                         let h = bounds.size.height;
                         for &col in &active_cols {
                             let x = bounds.origin.x + px((col as f32) * LANE_W + LANE_W / 2.0);
-                            let y1 = bounds.origin.y;
-                            let _y2 = bounds.origin.y + h;
                             let color = gpui::rgb(lane_color_rgb(col, is_dark));
-
                             let line_w = px(2.0);
                             let line_bounds = gpui::Bounds {
-                                origin: gpui::point(x - line_w / 2.0, y1),
+                                origin: gpui::point(x - line_w / 2.0, bounds.origin.y),
                                 size: gpui::size(line_w, h),
                             };
                             window.paint_quad(gpui::fill(line_bounds, color));
@@ -510,11 +781,24 @@ impl Chamber {
             )
     }
 
-    /// Render graph lanes and commit dot on a GPUI canvas.
-    pub(super) fn render_rail_canvas(row: &crate::vcs::GraphRow, max_lanes: usize, row_h: f32) -> impl IntoElement {
-        let lanes = row.lanes.clone();
-        let node_col = row.node_col;
-        let gutter_w = (max_lanes.max(1) as f32) * LANE_W;
+    /// Render graph lanes and the commit dot on a GPUI canvas, `gutter.lanes()` wide.
+    /// Dots are semantic: solid for a commit, hollow for a merge (`parents > 1`), and
+    /// an accent halo on `HEAD`. A dot-only gutter (search results) paints just the dot,
+    /// in column 0, keeping the colour of its real lane.
+    pub(super) fn render_rail_canvas(
+        row: &crate::vcs::GraphRow,
+        gutter: crate::vcs::GraphGutter,
+        row_h: f32,
+    ) -> impl IntoElement {
+        let dot_only = matches!(gutter, crate::vcs::GraphGutter::DotOnly);
+        let lanes = if dot_only { Vec::new() } else { row.lanes.clone() };
+        let node = row.node_col.map(|col| (if dot_only { 0 } else { col }, col));
+        let is_merge = row.parents.len() > 1;
+        let is_head = row
+            .decorations
+            .iter()
+            .any(|d| d.kind == crate::vcs::RefKind::Head);
+        let gutter_w = gutter_px(gutter);
         let is_dark = theme::is_dark();
 
         div()
@@ -555,26 +839,29 @@ impl Chamber {
                         }
                     }
 
-                    if let Some(col) = node_col {
-                        let nx = bounds.origin.x + px((col as f32) * LANE_W + LANE_W / 2.0);
+                    if let Some((draw_col, color_col)) = node {
+                        let nx = bounds.origin.x + px((draw_col as f32) * LANE_W + LANE_W / 2.0);
                         let ny = bounds.origin.y + h / 2.0;
-                        let node_color = gpui::rgb(lane_color_rgb(col, is_dark));
-
-                        // Outer ring (background field color)
-                        let ring_r = px(5.5);
-                        let ring_bounds = gpui::Bounds {
-                            origin: gpui::point(nx - ring_r, ny - ring_r),
-                            size: gpui::size(ring_r * 2.0, ring_r * 2.0),
+                        let node_color = gpui::rgb(lane_color_rgb(color_col, is_dark));
+                        let disc = |r: Pixels, color: gpui::Rgba, window: &mut Window| {
+                            let b = gpui::Bounds {
+                                origin: gpui::point(nx - r, ny - r),
+                                size: gpui::size(r * 2.0, r * 2.0),
+                            };
+                            window.paint_quad(gpui::fill(b, color).corner_radii(r));
                         };
-                        window.paint_quad(gpui::fill(ring_bounds, theme::field_base()).corner_radii(ring_r));
 
-                        // Inner filled node dot
-                        let dot_r = px(4.0);
-                        let dot_bounds = gpui::Bounds {
-                            origin: gpui::point(nx - dot_r, ny - dot_r),
-                            size: gpui::size(dot_r * 2.0, dot_r * 2.0),
-                        };
-                        window.paint_quad(gpui::fill(dot_bounds, node_color).corner_radii(dot_r));
+                        if is_head {
+                            // Accent halo: fits inside one 14px lane (radius 7).
+                            disc(px(7.0), theme::accent(), window);
+                        }
+                        // Field-coloured ring so the dot sits *on* the lane.
+                        disc(px(5.5), theme::field_base(), window);
+                        disc(px(4.0), node_color, window);
+                        if is_merge {
+                            // Hollow merge dot: punch the centre back to the field.
+                            disc(px(2.0), theme::field_base(), window);
+                        }
                     }
                     },
                 )
@@ -588,7 +875,6 @@ impl Chamber {
                 .h(px(row_h)),
             )
     }
-
     /// Determine the color lane index for a lane segment.
     /// For vertical lines (from_col == to_col), uses from_col.
     /// For diagonal connectors (merges or branch creation), uses max(from_col, to_col)
@@ -690,11 +976,11 @@ impl Chamber {
     }
 
     /// A styled ref pill badge depending on decoration kind (HEAD, Local, Remote, Tag).
-    fn ref_pill(dec: &crate::vcs::RefDecoration) -> impl IntoElement {
+    fn ref_pill(dec: &crate::vcs::RefDecoration, max_w: f32) -> impl IntoElement {
         let full_name = dec.name.clone();
         Self::ref_badge(dec, false)
             .id(SharedString::from(format!("ref-pill-{}", dec.name)))
-            .max_w(px(DECO_CHIP_MAX_W))
+            .max_w(px(max_w))
             .truncate()
             .tooltip(move |window, cx| Tooltip::new(full_name.clone()).build(window, cx))
     }

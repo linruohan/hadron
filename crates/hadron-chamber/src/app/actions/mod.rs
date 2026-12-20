@@ -13,6 +13,7 @@ mod eval_cmd;
 mod git_hooks;
 mod sessions;
 mod team;
+mod templates_cmd;
 #[cfg(test)]
 mod tests;
 
@@ -292,7 +293,14 @@ impl Chamber {
                 cx.propagate();
             }
             FindTarget::InspectorFileTree => {
-                window.focus(&self.file_tree_filter_input.focus_handle(cx), cx);
+                match self.file_tree_mode {
+                    FileTreeMode::Files => {
+                        window.focus(&self.file_tree_filter_input.focus_handle(cx), cx);
+                    }
+                    FileTreeMode::Search => {
+                        window.focus(&self.workspace_search_input.focus_handle(cx), cx);
+                    }
+                }
                 cx.notify();
             }
             FindTarget::InspectorGitBranches => {
@@ -373,6 +381,33 @@ impl Chamber {
             if !self.file_tree_filter_input.read(cx).value().is_empty() {
                 self.file_tree_filter_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
+            }
+            window.focus(&self.inspector_focus, cx);
+            cx.notify();
+            return true;
+        }
+        if self.workspace_search_input.focus_handle(cx).is_focused(window) {
+            if !self.workspace_search_input.read(cx).value().is_empty()
+                || self.workspace_search_report.is_some()
+                || self.workspace_search_loading
+            {
+                self.workspace_search_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.run_workspace_search_in_background(cx);
+            }
+            window.focus(&self.inspector_focus, cx);
+            cx.notify();
+            return true;
+        }
+        if self
+            .workspace_search_path_input
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            if !self.workspace_search_path_input.read(cx).value().is_empty() {
+                self.workspace_search_path_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.run_workspace_search_in_background(cx);
             }
             window.focus(&self.inspector_focus, cx);
             cx.notify();
@@ -1241,7 +1276,7 @@ impl Chamber {
             }
             GitSubtab::Graph => {
                 if let Some(ix) = self.git_cursor_graph {
-                    if let Some(row) = self.git_graph_rows.get(ix) {
+                    if let Some(row) = self.git_graph_rows.get(ix).map(|d| &d.row) {
                         if let Some(hash) = &row.hash {
                             let full_hash = row.full_hash.clone().unwrap_or_else(|| hash.clone());
                             self.select_commit(full_hash, cx);
@@ -1453,12 +1488,144 @@ impl Chamber {
         cx.notify();
     }
 
+    /// Open Right Rail -> File Tree -> Workspace Search (`Ctrl+Shift+F` / `Cmd+Shift+F`)
+    /// and focus the code search input.
+    pub(super) fn focus_workspace_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prefs.inspector_collapsed {
+            self.prefs.inspector_collapsed = false;
+            self.save_prefs_in_background(cx);
+        }
+        if self.file_tree_open.is_some() {
+            let _ = self.next_file_tree_open_seq();
+            self.parsed_markdown.borrow_mut().remove(&usize::MAX);
+            self.file_tree_open = None;
+            self.file_tree_open_highlight_line = None;
+            self.file_tree_previous_tab = None;
+        }
+        self.right_rail_tab = RightRailTab::FileTree;
+        self.file_tree_mode = FileTreeMode::Search;
+        window.focus(&self.workspace_search_input.focus_handle(cx), cx);
+        if !self.workspace_search_input.read(cx).value().trim().is_empty()
+            && self.workspace_search_report.is_none()
+        {
+            self.run_workspace_search_in_background(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn next_workspace_search_seq(&mut self) -> u64 {
+        self.workspace_search_seq = self.workspace_search_seq.wrapping_add(1);
+        self.workspace_search_cancel_seq
+            .store(self.workspace_search_seq, std::sync::atomic::Ordering::Release);
+        self.workspace_search_seq
+    }
+
+    /// Debounced variant used on `InputEvent::Change` so rapid typing (`p` -> `pl` -> `pla` -> `plan`)
+    /// cancels intermediate keystrokes before starting a filesystem walk.
+    pub(super) fn run_workspace_search_debounced(&mut self, cx: &mut Context<Self>) {
+        self.run_workspace_search_with_delay(workspace_search_delay(false), cx);
+    }
+
+    /// Immediate variant used on `PressEnter`, option toggles (`Aa` / `.*`), and Clear buttons.
+    pub(super) fn run_workspace_search_in_background(&mut self, cx: &mut Context<Self>) {
+        self.run_workspace_search_with_delay(workspace_search_delay(true), cx);
+    }
+
+    /// Execute a jailed, bounded, cooperatively cancellable full-text/regex code search
+    /// strictly off the GPUI UI thread via `cx.background_executor()`, discarding stale
+    /// in-flight completions.
+    fn run_workspace_search_with_delay(
+        &mut self,
+        delay: std::time::Duration,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self.workspace_search_input.read(cx).value().trim().to_string();
+        let path_filter = self
+            .workspace_search_path_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let seq = self.next_workspace_search_seq();
+        if query.is_empty() {
+            self.workspace_search_loading = false;
+            self.workspace_search_report = None;
+            self.workspace_search_collapsed_files.clear();
+            cx.notify();
+            return;
+        }
+
+        let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        let opts = crate::workspace_io::WorkspaceSearchOptions {
+            query,
+            case_sensitive: self.workspace_search_case_sensitive,
+            use_regex: self.workspace_search_use_regex,
+            path_filter,
+            max_matches: crate::workspace_io::WORKSPACE_SEARCH_DEFAULT_MAX_MATCHES,
+        };
+        self.workspace_search_loading = true;
+        cx.notify();
+
+        let repo_bg = repo_root.clone();
+        let cancel_bg = self.workspace_search_cancel_seq.clone();
+        cx.spawn(async move |this, cx| {
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+                if cancel_bg.load(std::sync::atomic::Ordering::Acquire) != seq {
+                    return;
+                }
+            }
+            let maybe_report = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::workspace_io::search_workspace_files_cancellable(
+                        &repo_bg,
+                        &opts,
+                        &cancel_bg,
+                        seq,
+                    )
+                })
+                .await;
+            let Some(report) = maybe_report else {
+                return;
+            };
+            let _ = this.update(cx, |chamber, cx| {
+                let current_root = crate::vcs::repo_root_of(&chamber.path);
+                if !should_apply_workspace_search(
+                    chamber.workspace_search_seq,
+                    seq,
+                    current_root,
+                    &repo_root,
+                ) {
+                    return;
+                }
+                if chamber
+                    .workspace_search_report
+                    .as_ref()
+                    .map(|prev| prev.query.as_str())
+                    != Some(report.query.as_str())
+                {
+                    chamber.workspace_search_collapsed_files.clear();
+                }
+                chamber.workspace_search_loading = false;
+                chamber.workspace_search_report = Some(report);
+                chamber
+                    .workspace_search_scroll
+                    .set_offset(gpui::point(px(0.0), px(0.0)));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Close the currently open file preview in the File Tree inspector tab,
     /// returning to the previously active tab (e.g. Plans, Changes) if recorded.
     pub(super) fn close_open_file(&mut self, cx: &mut Context<Self>) {
         let _ = self.next_file_tree_open_seq();
         self.parsed_markdown.borrow_mut().remove(&usize::MAX);
         self.file_tree_open = None;
+        self.file_tree_open_highlight_line = None;
         if let Some(prev) = self.file_tree_previous_tab.take() {
             self.right_rail_tab = prev;
         }
@@ -1847,6 +2014,18 @@ impl Chamber {
         switch_to_file_tree: bool,
         cx: &mut Context<Self>,
     ) {
+        self.open_workspace_file_at_line_in_background(raw_path, None, switch_to_file_tree, cx);
+    }
+
+    /// Read a workspace file off-thread and optionally highlight a 1-indexed target line
+    /// (used when jumping from Workspace Code Search matches).
+    pub(super) fn open_workspace_file_at_line_in_background(
+        &mut self,
+        raw_path: String,
+        highlight_line: Option<usize>,
+        switch_to_file_tree: bool,
+        cx: &mut Context<Self>,
+    ) {
         let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
         let clean_path = normalize_open_file_path(&raw_path);
         let seq = self.next_file_tree_open_seq();
@@ -1881,6 +2060,7 @@ impl Chamber {
                         chamber.save_prefs_in_background(cx);
                     }
                     chamber.file_tree_open = Some(preview);
+                    chamber.file_tree_open_highlight_line = highlight_line;
                     cx.notify();
                 } else {
                     eprintln!(
@@ -2564,6 +2744,7 @@ impl Chamber {
         self.git_initializing = true;
         let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
         let expected_root = repo_root.clone();
+        let graph_ticket = self.current_graph_load_ticket();
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
@@ -2573,7 +2754,7 @@ impl Chamber {
                     let branches = crate::vcs::list_branches(&repo_root, &base);
                     let remote_branches = crate::vcs::list_remote_branches(&repo_root, &base);
                     let worktrees = crate::vcs::list_worktrees(&repo_root);
-                    let graph = crate::vcs::commit_graph(&repo_root);
+                    let graph = graph_ticket.load(&repo_root);
                     Ok::<_, String>((msg, base, branches, remote_branches, worktrees, graph))
                 })
                 .await;
@@ -2591,8 +2772,7 @@ impl Chamber {
                         chamber.git_branches = Some(branches);
                         chamber.git_remote_branches = Some(remote_branches);
                         chamber.git_worktrees = Some(worktrees);
-                        chamber.git_log_graph = graph;
-                        chamber.rebuild_graph_rows();
+                        chamber.apply_graph_load(graph_ticket, graph);
                         chamber.show_toast(ToastKind::Success, msg, Some(4), cx);
                     }
                     Err(e) => {
@@ -2719,6 +2899,28 @@ pub(super) fn normalize_open_file_path(path: &str) -> String {
 }
 
 pub(super) fn should_apply_file_tree_open(
+    current_seq: u64,
+    request_seq: u64,
+    current_repo_root: &std::path::Path,
+    request_repo_root: &std::path::Path,
+) -> bool {
+    current_seq == request_seq && current_repo_root == request_repo_root
+}
+
+/// Debounce interval for `InputEvent::Change` on Workspace Code Search inputs.
+pub(super) const WORKSPACE_SEARCH_DEBOUNCE_MS: u64 = 160;
+
+/// Pure delay helper separating debounced typing (`false`) from immediate triggers (`true`:
+/// `PressEnter`, `Aa`, `.*`, Clear).
+pub(super) fn workspace_search_delay(immediate: bool) -> std::time::Duration {
+    if immediate {
+        std::time::Duration::ZERO
+    } else {
+        std::time::Duration::from_millis(WORKSPACE_SEARCH_DEBOUNCE_MS)
+    }
+}
+
+pub(super) fn should_apply_workspace_search(
     current_seq: u64,
     request_seq: u64,
     current_repo_root: &std::path::Path,
@@ -2895,9 +3097,9 @@ pub(super) fn resolve_find_target(
             RightRailTab::Mission => match mission_subtab {
                 MissionSubtab::Artifacts => Some(FindTarget::InspectorArtifacts),
                 MissionSubtab::Plan
-                | MissionSubtab::Tasks
-                | MissionSubtab::Gate
-                | MissionSubtab::TimeTravel => None,
+                | MissionSubtab::Timeline
+                | MissionSubtab::Schedules
+                | MissionSubtab::Gate => None,
             },
             RightRailTab::Visualizer => match visualizer_mode {
                 VisualizerMode::CratesAndModules => Some(FindTarget::InspectorVisualizerDependencies),
@@ -2971,6 +3173,38 @@ pub(super) fn next_theme_polarity_preset(
         last_dark_preset
     } else {
         crate::config::ThemePreset::Obsidian
+    }
+}
+
+#[cfg(test)]
+mod workspace_search_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_search_delay_distinguishes_debounced_typing_from_immediate_triggers() {
+        assert_eq!(
+            workspace_search_delay(false),
+            std::time::Duration::from_millis(WORKSPACE_SEARCH_DEBOUNCE_MS)
+        );
+        assert_eq!(workspace_search_delay(true), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn dismiss_focused_inspector_search_handles_workspace_search_inputs() {
+        let src = crate::app::widgets::prod_code_only(include_str!("mod.rs"));
+        let dismiss_fn = src
+            .split("fn dismiss_focused_inspector_search(")
+            .nth(1)
+            .and_then(|rest| rest.split("pub(super) fn has_active_chat_find(").next())
+            .expect("dismiss_focused_inspector_search in actions/mod.rs");
+        assert!(
+            dismiss_fn.contains("workspace_search_input"),
+            "Escape dismiss must clear/defocus workspace_search_input"
+        );
+        assert!(
+            dismiss_fn.contains("workspace_search_path_input"),
+            "Escape dismiss must clear/defocus workspace_search_path_input"
+        );
     }
 }
 

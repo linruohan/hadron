@@ -36,16 +36,19 @@ pub use github::{
     fetch_github_issues, fetch_github_pr_review_context, fetch_github_prs,
     fetch_github_security_alerts, format_issue_dispatch_prompt, format_pr_review_dispatch_prompt,
     format_security_alerts_remediation_message, get_remote_tracking_info, parse_ahead_behind,
-    parse_code_scanning_alerts_json, parse_dependabot_alerts_json,
-    parse_dependabot_alerts_json_for_repo, parse_github_actions_json,
-    parse_github_issue_detail_json, parse_github_issues_json,
+    parse_code_scanning_alerts_json, parse_dependabot_alerts_json_for_repo,
+    parse_github_actions_json, parse_github_issue_detail_json, parse_github_issues_json,
     parse_github_pr_review_context_json, parse_github_prs_json, parse_repo_slug_from_url,
     remediated_dependabot_alert_numbers,
 };
+#[cfg(test)]
+use github::parse_dependabot_alerts_json;
 #[cfg(feature = "gui")]
 pub(crate) use github::truncate_utf8_bytes;
 pub use graph::{
-    GraphRow, LaneSeg, RefDecoration, RefKind, commit_graph, parse_graph, parse_rail_lanes,
+    GUTTER_WINDOW, GraphDisplayRow, GraphGutter, GraphQuery, GraphRow, GraphScope, LaneSeg,
+    RefDecoration, RefKind, build_commit_graph_args, commit_graph_scoped, layout_graph_rows,
+    own_lanes, parse_graph, parse_rail_lanes,
 };
 
 const GIT_QUERY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);

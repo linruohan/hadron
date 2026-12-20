@@ -5,6 +5,90 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.11] - 2026-12-19
+
+### Added
+- **Unified `Mission > Timeline` with Time Travel, Zoom/Pan Navigation, `@from → @to` Handoffs & `Tasks` Feed (`hadron-chamber`)**:
+  - Folded `Time Travel` and `Swarm Tasks` into `Mission > Timeline` (`model/timeline.rs`, `app/render/timeline.rs`, `app/actions/sessions.rs`), adding a compact two-row command deck with `Swimlanes | Tasks` mode toggle, `All | Live | Issues` status filters, `LIVE` / `REWOUND` status pill, `First` / `Prev` / `Next` event stepping, `←` / `→` time panning, 5-level zoom (`All | 30m | 10m | 5m | 2m` + `−` / `+`), `Live` snap, an O(1) 16-bucket full-session minimap with viewport thumb and clickable jump segments, and an amber scrub hairline across the axis and swimlanes.
+  - Enriched `TimelineSpan` with requester/reply handoff edges (`from`, `reply_to`, `upstream_span_id`, `downstream_span_id`), plan/research retitling reusing SSOT `model::tasks` helpers, `@from → @to` bar cues/tooltips, upstream/downstream highlight rings, an O(1) 80-row `Tasks` handoff feed (`Earlier` / `Later` / `Latest`), and an upgraded Selected-Item Inspector (`Turn` / `Gate` / `Event`) with clickable handoff chain pills, token telemetry, scrollable Markdown preview, `Jump to Message`, and an off-thread **`Fork Here`** button delegating to `handle_fork_field_command`.
+- **Dedicated `Mission > Schedules` Subtab (`hadron-chamber`)**:
+  - Extracted and polished `app/render/schedules.rs` (`render_schedules_tab`, `render_schedules_card`, `schedules_tab_badge`, `schedule_status_style`) as a dedicated display-only scheduled tasks pane with KPI summary pills, SSOT `widgets::chip_button` and vector `IconName::{Play, Settings2, Plus}` controls, semantic due/overdue/missing-task badges, cron descriptions + expressions, target quarks, missed-policy tags, last-run timestamps, empty-state CTA, and off-thread `Run Now` / `Enable` / `Disable` actions.
+
+### Changed
+- **Consolidated `Mission` Subtabs (`6 → 5`) & Repointed `/replay` (`hadron-chamber`, `docs`)**:
+  - Consolidated `MissionSubtab` from 6 to 5 tabs (`Plan & Waves`, `Timeline`, `Schedules`, `Gate`, `Artifacts`), moved the live `working_task_count` badge onto `Timeline`, added an urgent-highlighted due/active badge to `Schedules`, repointed `/replay` and `docs/commands.md` to `Mission > Timeline` (`resolve_event_selection` + `center_on_ts`), and removed the obsolete `app/render/scrubber.rs` module and dead `widgets::{task_row, task_state_info, task_state_tag}` helpers.
+
+### Fixed
+- **Absent ACP Usage Telemetry Handling (`hadron-chamber`)**:
+  - Updated `format_usage_telemetry` in `app/render/timeline.rs` to omit absent `Option<u32>` ACP spend fields rather than rendering fabricated zeros, falling through cleanly to span fresh-token or legacy totals.
+
+## [0.34.10] - 2026-12-19
+
+### Added
+- **Upgraded `Mission > Timeline` Visual Craft, Status Filters & Hover Tooltips (`hadron-chamber`)**:
+  - Added `TimelineStatusFilter` (`All` | `Live` | `Issues`) and `TimelineViewport::now_fraction` (`model/timeline.rs`) wired to `widgets::capsule_tab_pill` filter controls and an empty-filter `"Show All"` reset state in `app/render/timeline.rs`.
+  - Added hairline vertical axis gridlines, a live `"Now"` playhead hairline + axis dot while turns or gates are running, rich multiline hover tooltips on every turn bar and merge-gate bar (making sub-second slivers inspectable), contrast-adaptive micro-labels inside wide gate bars (`width >= 0.12`), and per-lane compact duration + fresh-token subtitles (`3t · 4m 12s · 84.2k tok`).
+- **SSOT Adaptive Contrast & Unified Compact Search Chrome (`hadron-chamber`)**:
+  - Promoted `theme::contrast_foreground_for_bg(bg: Rgba) -> Hsla` (`theme.rs`) as the single source of truth across `app/mod.rs` (deleting the private duplicate), `app/render/scrubber.rs` (`Time Travel` "Jump to Live" base & hover states), and `app/render/timeline.rs` (compositing translucent bar fills over track surfaces via `blend_rgba` for dark and `Daylight Paper` legibility).
+  - Extracted `widgets::compact_search_row` and `widgets::search_clear_button` (`app/widgets.rs`) and wired them uniformly across `File Tree`, `Workspace Code Search`, `Mission > Artifacts`, `Chat Find`, `Log Filter`, `Git` (`Branches`, `Diff`, `Graph`), `3-Way Diff`, and `Visualizer` (`Dependencies`, `Nucleus`, `Features`), aligning the Code Search path-filter row with a leading `IconName::Folder`.
+
+### Fixed
+- **Workspace Code Search Multi-Character Staleness & Result/Preview Polish (`hadron-chamber`)**:
+  - Fixed rapid multi-character typing (e.g., `plan` appearing stuck on `p` results) by introducing `workspace_io::search_workspace_files_cancellable` with an atomic `workspace_search_cancel_seq` checked on every directory/file walk, a `160ms` `InputEvent::Change` debounce (keeping `PressEnter`, `Aa`, `.*`, and Clear immediate), pre-stat skipping of known binary extensions (preserving NUL-byte defence in depth), and an honest `"Searching for \"<query>\"…"` loading state whenever a stale report's query differs from the current input.
+  - Wired `workspace_search_input` and `workspace_search_path_input` into Escape dismissal (`dismiss_focused_inspector_search`) and added click `stop_propagation` on `#workspace-search-controls`.
+  - Upgraded Code Search result cards with clickable/collapsible file group headers (muted directory prefix + semibold filename, Collapse/Expand All toggle), UTF-8-safe single-line `before` prefix clipping, and matched query span highlighting inside the file preview `Match context` card (`workspace_io::find_query_match_range`).
+- **Inline `Files` / `Search` Sub-Tabs & Slim Active Search Borders (`hadron-chamber`)**:
+  - Updated `widgets::capsule_tab_pill` (`app/widgets.rs`) to `.flex().flex_row().items_center().justify_center().gap_1()` so multi-child pills (`Files` / `Search` icon + label + match badge) stay inline on a single horizontal row, and removed redundant local flex overrides in `app/render/terminal.rs`.
+  - Disabled `gpui-component`'s external `3px` focus halo (`t.focus_ring = false` in `Chamber::apply_theme_and_typography`) while keeping a crisp `1px` `t.ring` active border (`0.55` dark / `0.65` `Daylight Paper`), slimming oversized active borders across all 31 bordered inputs in `File Tree`, `Mission`, `Chat`, `Log`, `Git`, `Visualizer`, and `Settings`.
+- **`Stats > Swarm Eval` Trend Table Alignment (`hadron-chamber`)**:
+  - Right-aligned numeric columns (`Turns`, `Err`, `Gate p50`, `DW/Mis/Adv`, widened to `68px`) and added theme-tokenized active/hover row borders in `app/render/stats/eval.rs`.
+
+## [0.34.9] - 2026-12-19
+
+### Added
+- **Workspace Global Code Search (`hadron-chamber`)**:
+  - Added jailed, bounded off-thread workspace content search (`workspace_io::search_workspace_files`, `clip_search_line`, `extract_line_context`) supporting literal and `1 MiB`-capped regex queries, case-sensitivity (`Aa`) and regex (`.*`) toggles, symlink/NUL-binary/`1 MiB`-file and `.git`/`.hadron`/`target`/`node_modules` exclusions, deterministic sorted groups, and hard file/match truncation caps.
+  - Added a `Files | Search` capsule toggle in the File Tree header (`FileTreeMode`), `Ctrl+Shift+F` / `Cmd+Shift+F` (`FocusWorkspaceSearch`) binding, monotonic `workspace_search_seq` background scheduling (zero render-thread disk I/O), and click-to-open-at-line preview highlighting.
+- **Swarm Execution Timeline / Parallel Swimlane Gantt (`hadron-chamber`)**:
+  - Added pure in-memory `SwarmTimeline` projection (`model/timeline.rs`) pairing per-quark turn spans, merge-gate spans, exact sweep-line peak concurrency, and parallel overlap ratios directly from `&[Event]`.
+  - Added `Mission > Timeline` (`MissionSubtab::Timeline`, `app/render/timeline.rs`) rendering a display-only, theme-tokenized horizontal swimlane Gantt chart with `All` / `30m` / `10m` zoom presets, summary KPI strip, Merge Gate lane, and click-to-inspect card with "Jump to Message".
+- **Reusable Prompt Templates & `/template` Workflow Macros (`hadron-lattice`, `hadron-chamber`, `docs`)**:
+  - Added `hadron_lattice::templates` supporting repo-local `.hadron/templates/<slug>.md` (overriding global `~/.hadron/templates/<slug>.md`), optional YAML front-matter (`description`, `target`, `vars`), strict ASCII single-segment slug validation with symlink and `256 KiB` guards, atomic saves via `json_store::write_text_atomic`, and single-pass `{{var}}` / `{{var|default}}` substitution reporting missing required variables.
+  - Added `/template` (`list`, `show`, `save [--global]`, `delete [--global]`, `use [key=val ...]`) in `text::COMMANDS`, `app/actions/templates_cmd.rs`, and `docs/commands.md` running all disk I/O strictly off-thread via `cx.background_executor()`.
+- **Session USD Cost Budget Guardrails, `/budget` & Live Meter (`hadron-lattice`, `hadron-gluon`, `hadron-chamber`, `docs`)**:
+  - Added optional `max_session_cost_usd` and `cost_warning_pct` (default `80%`) to `Team` (`hadron-lattice/src/team/mod.rs`) with SSOT `active_session_cost_usd` and `evaluate_session_cost_budget` helpers.
+  - Wired live startup and hot-reload budget tracking into `hadron-gluon` (`cli/mod.rs`, `engine.rs`, `engine/run/{mod,dispatch}.rs`): emits a single non-waking `Severity::Warning` alert at `cost_warning_pct`, pauses non-override quark dispatches with a `Severity::Error` notice at cap, resets alert dedup after `/clear` or mutating `/budget` changes, and honors `--override-budget` on direct human turns.
+  - Added `/budget [status|<usd>|warn <pct>|clear]` persisting off-thread via `TeamSaveCoordinator`, updated `docs/commands.md`, and rendered a live theme-tokenized **Session Cost Budget** progress meter in `ChatTab::Stats`.
+- **Merge-Gate Intelligence, `eval --trend --check` & Chamber Trend Dashboard (`hadron-gatekeeper`, `hadron-gluon`, `hadron-chamber`)**:
+  - Hardened `TestFailureMinimizer` (`crates/hadron-gatekeeper/src/test_minimizer.rs`) with UTF-8-safe slicing, deterministic `BTreeMap` ordering, and `error[E...]` compiler error + `--> file:line:col` extraction, and wired it live into `hadron-gluon/src/merge.rs` red-gate failure handbacks alongside per-stage `GateStageTiming` (`rebase_ms`, `audit_ms`, `test_ms`, `AffectedScope`).
+  - Upgraded `eval --trend` (`hadron-gluon/src/eval/mod.rs`, `cli/eval.rs`) to skip `< 5`-turn active sessions in `latest_vs_previous`, added `Turn Errors` and `Turn p50` metrics, and added `--check` regression threshold flags (`--max-double-wakes`, `--min-gate-pass-pct`, `--max-skill-misfires`) exiting non-zero on breach.
+  - Added Chamber `/eval --trend [N]` off-thread execution (`app/actions/eval_cmd.rs`) and a theme-tokenized **Multi-Session Trend** gate pass-rate sparkline strip and history table in `Stats > Swarm Eval` (`app/render/stats/eval.rs`).
+
+### Changed
+- **SSOT Source-Guard Migration & Patch Update (`hadron-chamber`, `deps`)**:
+  - Migrated the remaining 15 manual `#[cfg(test)]` split source guards across `app/render/{artifacts,overlays,gate_explorer,nucleus_graph,visualizer,titlebar}.rs` onto SSOT `widgets::prod_code_only` / `widgets::prod_code_with_strings`.
+  - Updated `notify` (`v9.0.0 -> v9.0.1`) in `Cargo.lock`.
+
+## [0.34.8] - 2026-12-19
+
+### Added
+- **Adaptive `Git > Graph` Layout, Scope Tabs & UI Refresh (`hadron-chamber`)**:
+  - Replaced global whole-history `git_graph_max_lanes` with per-row adaptive `gutter_lanes` (`vcs::layout_graph_rows`, O(n) ±20-row sliding-window max, 1-lane dot-only gutter during active search) so branch-heavy repositories no longer leave wide blank gaps on narrow history regions while keeping vertical rails continuous.
+  - Added `GraphScope` (`All`, `Current`, `First-parent`) and `Snapshots` toggle (`vcs::commit_graph_scoped` / `build_commit_graph_args`), excluding `refs/hadron/*`, `refs/reaped/*`, and `refs/tags/archive/*` before `--all` when Snapshots is off, and refreshing strictly off the render thread with monotonic `GraphLoadTicket { seq, query }` sequencing (`apply_graph_load`) so rapid scope toggles never apply stale walks or strand loading indicators.
+  - Modernized `Git > Graph` rows with `widgets::panel_eyebrow`, `widgets::capsule_tab_bar`, `widgets::kbd_hint` footer, hollow merge dots, `HEAD` halo ring, `compact_relative_date`, responsive narrow-pane `graph_row_layout` column shedding (`author` → `date` → ref pills while preserving `subject` breathing room), aligned `expanded_panel` (`.gap_2()`), and clean `"No commits."` handling for unborn 0-commit repositories.
+- **Multi-Session Trajectory Trends (`hadron-gluon`, `hadron-chamber`)**:
+  - Added `hadron-gluon eval --trend [N]` / `--trend=N` (and `hadron eval --trend [N]`, defaulting to 5 sessions across `.hadron/sessions/*.jsonl` and `.hadron/field.jsonl`) computing per-session summaries and latest-vs-previous deltas (gate pass rate, gate p50/p90 latency, double-wakes, skill misfires, advisories) in Markdown table and `--json` formats (emitting explicit `"latest_vs_previous": null` for single-session reports).
+- **CI RustSec Security Audit Gate (`ci`, `deps`)**:
+  - Added a read-only `security-audit` CI job (`cargo audit`) to `.github/workflows/ci.yml`, aligned `hadron-forge-mcp` `base64` to `"0.22"` to remove duplicate `base64` inside `hadron-forge-mcp`, and applied compatible patch updates in `Cargo.lock` (`async-io 2.7.0`, `block-buffer 0.12.3`, `rangemap 1.10.0`, `smallvec 1.16.7`).
+
+### Fixed
+- **Gatekeeper `liveness.rs` Cross-File Splits & Hunk Header Parsing (`hadron-gatekeeper`)**:
+  - Scoped cross-file `pub` removal count-matching in `crates/hadron-gatekeeper/src/liveness.rs` by `crate_bucket` so intra-crate module splits (including deleted files) no longer trigger false unwired advisories while cross-crate additions, visibility promotions, and test-to-production moves remain audited.
+  - Added hunk state tracking (`in_hunk` + `parse_hunk_header`) in `liveness.rs` so deleted/added lines inside hunks yielding `--- ` or `+++ ` are never misread as diff file headers.
+- **Chamber Test Scoping & Syntax-Aware Source-Guard Filtering (`hadron-chamber`)**:
+  - Scoped `vcs::github::parse_dependabot_alerts_json` to `#[cfg(test)]` (with a private test import in `vcs/mod.rs`), eliminating the unused production re-export.
+  - Unified `include_str!` source-guard tests in `app/render/git/tests.rs`, `diff_inspector.rs`, and `crates_graph.rs` onto `app/widgets.rs` comment/string-literal stripping helpers with UTF-8 char-boundary/line-aligned window slicing (`line_aligned_window`), and replaced `prod_code_slice`'s early-`mod tests;` truncation with syntax-aware `#[cfg(test)]` item masking (`cfg_test_line_mask`) so early external `#[cfg(test)] mod tests;` declarations never blind guards to production code below them.
+
 ## [0.34.7] - 2026-12-18
 
 ### Changed

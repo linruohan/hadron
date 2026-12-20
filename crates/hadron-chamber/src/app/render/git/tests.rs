@@ -1,6 +1,6 @@
     use super::{
-        apply_diff_expand_collapse, compute_hunk_line_numbers, lane_color_rgb,
-        parse_hunk_start_lines, Chamber, LANE_COLORS, LANE_COLORS_LIGHT,
+        apply_diff_expand_collapse, compact_relative_date, compute_hunk_line_numbers,
+        lane_color_rgb, parse_hunk_start_lines, Chamber, LANE_COLORS, LANE_COLORS_LIGHT,
     };
     use crate::vcs::{RefDecoration, RefKind, WorktreeFileCollision, WorktreeInfo};
 
@@ -217,7 +217,11 @@
             ..Default::default()
         };
         // Verify continuation canvas helper constructs without panicking for multiple lanes
-        let _elem = Chamber::render_rail_continuation_canvas(&row, 2);
+        let _elem = Chamber::render_rail_continuation_canvas(
+            &row,
+            crate::vcs::GraphGutter::Rails { lanes: 2 },
+        );
+        let _dot = Chamber::render_rail_continuation_canvas(&row, crate::vcs::GraphGutter::DotOnly);
     }
 
     #[test]
@@ -231,7 +235,44 @@
             node_col: Some(0),
             ..Default::default()
         };
-        let _elem = Chamber::render_rail_canvas(&row, 2, 24.0);
+        let _elem = Chamber::render_rail_canvas(&row, crate::vcs::GraphGutter::Rails { lanes: 2 }, 24.0);
+        let _dot = Chamber::render_rail_canvas(&row, crate::vcs::GraphGutter::DotOnly, 24.0);
+    }
+
+    #[test]
+    fn compact_relative_date_shortens_git_relative_dates() {
+        assert_eq!(compact_relative_date("45 seconds ago"), "45s");
+        assert_eq!(compact_relative_date("1 minute ago"), "1m");
+        assert_eq!(compact_relative_date("2 hours ago"), "2h");
+        assert_eq!(compact_relative_date("3 days ago"), "3d");
+        assert_eq!(compact_relative_date("5 weeks ago"), "5w");
+        assert_eq!(compact_relative_date("11 months ago"), "11mo");
+        assert_eq!(compact_relative_date("1 year, 2 months ago"), "1y");
+        assert_eq!(compact_relative_date("  4 years ago "), "4y");
+        // Unrecognised shapes pass through (trimmed) rather than being mangled.
+        assert_eq!(compact_relative_date("in the future"), "in the future");
+        assert_eq!(compact_relative_date("2h ago"), "2h ago");
+        assert_eq!(compact_relative_date(""), "");
+    }
+
+    #[test]
+    fn rebuild_graph_rows_pairs_every_row_with_a_gutter_and_dots_search_results() {
+        // `layout_graph_rows` is the pure core; this pins how `build_graph_rows` output
+        // feeds it — search results go dot-only, unfiltered rows keep rails.
+        let raw_graph = "\
+* 1111111|1111111111111111||Alice|1h ago|HEAD -> main|feat(ui): graph search
+| * 2222222|2222222222222222|1111111|Bob|2h ago||fix: side lane
+|/
+* 3333333|3333333333333333||Bob|3h ago|tag: v1.0|fix(gate): race guard
+";
+        let unfiltered = Chamber::build_graph_rows(raw_graph, false, "");
+        let laid = crate::vcs::layout_graph_rows(unfiltered, false);
+        assert!(laid.iter().all(|d| d.gutter() == crate::vcs::GraphGutter::Rails { lanes: 2 }));
+
+        let searched = Chamber::build_graph_rows(raw_graph, false, "bob");
+        let laid = crate::vcs::layout_graph_rows(searched, true);
+        assert_eq!(laid.len(), 2);
+        assert!(laid.iter().all(|d| d.gutter() == crate::vcs::GraphGutter::DotOnly));
     }
 
     #[test]
@@ -868,6 +909,9 @@ index 111..222 100644
             include_str!("diff.rs"),
             include_str!("remote.rs"),
         ]
+        .into_iter()
+        .map(crate::app::widgets::prod_code_only)
+        .collect::<Vec<_>>()
         .join("\n");
         assert!(
             git_prod.contains("should_mount_working_diff_filter("),
@@ -1007,13 +1051,22 @@ index 111..222 100644
             );
         }
 
-        let git_prod = [
+        let git_sources = [
             include_str!("mod.rs"),
             include_str!("graph.rs"),
             include_str!("diff.rs"),
             include_str!("remote.rs"),
-        ]
-        .join("\n");
+        ];
+        let git_prod = git_sources
+            .into_iter()
+            .map(crate::app::widgets::prod_code_only)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let git_with_strings = git_sources
+            .into_iter()
+            .map(crate::app::widgets::prod_code_with_strings)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
             git_prod.contains("Collapsible::new()"),
             "git.rs must wrap Git > Remote sections in Collapsible::new()"
@@ -1031,9 +1084,9 @@ index 111..222 100644
             "git.rs file headers must use file_icon_path and .truncate()"
         );
         assert!(
-            git_prod.contains("Kbd::label(\"j\")")
-                && git_prod.contains("Kbd::label(\"k\")")
-                && git_prod.contains("Kbd::label(\"Enter\")"),
+            git_with_strings.contains("Kbd::label(\"j\")")
+                && git_with_strings.contains("Kbd::label(\"k\")")
+                && git_with_strings.contains("Kbd::label(\"Enter\")"),
             "git.rs must render Kbd::label hints for j/k/Enter navigation"
         );
         assert!(
@@ -1176,7 +1229,7 @@ index 111..222 100644
             ("chat.rs", include_str!("../chat.rs")),
             ("settings/acp_probe.rs", include_str!("../../settings/acp_probe.rs")),
         ] {
-            let prod = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
+            let prod = crate::app::widgets::prod_code_only(src);
             assert!(
                 prod.contains("gpui_component::clipboard::Clipboard::new("),
                 "{name} must use native gpui_component::clipboard::Clipboard::new"
@@ -1186,12 +1239,183 @@ index 111..222 100644
                 "{name} must not retain hand-rolled IconName::Copy buttons"
             );
         }
-        let http_prod = include_str!("../../settings/http_probe.rs")
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or("");
+        let http_prod = crate::app::widgets::prod_code_only(include_str!(
+            "../../settings/http_probe.rs"
+        ));
         assert!(
             http_prod.contains("probe_error_copy_row("),
             "settings/http_probe.rs must delegate error copy note to SSOT probe_error_copy_row"
+        );
+    }
+
+    #[test]
+    fn git_source_guards_strip_comments_and_string_literals() {
+        let prose_and_comments = concat!(
+            "// should_mount_working_diff_filter( Kbd::label(\"j\") IconName::Copy\n",
+            "/* Collapsible::new() .motion_id(\"x\") ForceDirectedGraph step_simulation */\n",
+            "const DOC: &str = \"gpui_component::clipboard::Clipboard::new( IconName::Copy probe_error_copy_row(\";\n",
+            "const RAW: &str = r#\"should_mount_working_diff_filter( .motion_id(\"#;\n",
+        );
+        let stripped = crate::app::widgets::prod_code_only(prose_and_comments);
+        assert!(!stripped.contains("should_mount_working_diff_filter("));
+        assert!(!stripped.contains("Collapsible::new()"));
+        assert!(!stripped.contains(".motion_id("));
+        assert!(!stripped.contains("ForceDirectedGraph"));
+        assert!(!stripped.contains("IconName::Copy"));
+        assert!(!stripped.contains("gpui_component::clipboard::Clipboard::new("));
+        assert!(!stripped.contains("probe_error_copy_row("));
+
+        let with_strings = crate::app::widgets::prod_code_with_strings(prose_and_comments);
+        assert!(!with_strings.contains("Kbd::label(\"j\")"));
+
+        let real_code = concat!(
+            "fn demo() { let _ = (should_mount_working_diff_filter(true, 1, 2), ",
+            "Kbd::label(\"j\"), IconName::Copy, d.motion_id(\"a\")); }\n",
+        );
+        assert!(crate::app::widgets::prod_code_only(real_code).contains(".motion_id("));
+        assert!(crate::app::widgets::prod_code_only(real_code).contains("IconName::Copy"));
+        assert!(crate::app::widgets::prod_code_with_strings(real_code).contains("Kbd::label(\"j\")"));
+    }
+
+    #[test]
+    fn graph_row_layout_drops_author_then_date_then_refs_before_the_subject() {
+        use super::graph::{graph_row_layout, GraphMetaColumns as Meta, GraphRefPills as Refs};
+        let lanes = |n: usize| n as f32 * 14.0;
+
+        // Wide pane: every column, pills capped at the 190px chip maximum.
+        let wide = graph_row_layout(900.0, lanes(3), 5);
+        assert_eq!(wide.meta, Meta::AuthorAndDate);
+        assert_eq!(wide.refs, Refs::Pills { count: 2, max_w: 190.0 });
+        assert_eq!(wide.subject_min_w, 96.0);
+        assert_eq!(graph_row_layout(900.0, lanes(3), 0).refs, Refs::Hidden);
+
+        // 500px pane, 10-lane burst: author goes first, date and one pill stay.
+        let burst = graph_row_layout(500.0, lanes(10), 1);
+        assert_eq!(burst.meta, Meta::DateOnly);
+        assert_eq!(burst.refs, Refs::Pills { count: 1, max_w: 106.0 });
+
+        // 380px pane, 10 lanes: date goes too, refs collapse to the `+N` chip.
+        let narrow = graph_row_layout(380.0, lanes(10), 1);
+        assert_eq!(narrow.meta, Meta::None);
+        assert_eq!(narrow.refs, Refs::OverflowOnly);
+        assert_eq!(narrow.subject_min_w, 96.0);
+
+        // 380px pane, 15 lanes: no room even for the chip; the subject keeps what is left.
+        let worst = graph_row_layout(380.0, lanes(15), 2);
+        assert_eq!(worst.meta, Meta::None);
+        assert_eq!(worst.refs, Refs::Hidden);
+        assert_eq!(worst.subject_min_w, 62.0);
+
+        // Default 300px inspector, 3 lanes: one compact pill instead of none.
+        assert_eq!(graph_row_layout(300.0, lanes(3), 1).refs, Refs::Pills { count: 1, max_w: 46.0 });
+
+        // Metadata never comes back as the pane narrows (author strictly before date).
+        let rank = |m: Meta| match m {
+            Meta::AuthorAndDate => 2,
+            Meta::DateOnly => 1,
+            Meta::None => 0,
+        };
+        let mut last = 2;
+        for w in (200..=1000).rev().step_by(5) {
+            let r = rank(graph_row_layout(w as f32, lanes(4), 1).meta);
+            assert!(r <= last, "metadata reappeared at {w}px");
+            last = r;
+        }
+    }
+
+    #[test]
+    fn graph_row_layout_never_squeezes_the_subject_in_narrow_branch_heavy_panes() {
+        use super::graph::{graph_row_layout, GraphMetaColumns as Meta, GraphRefPills as Refs};
+        for w in (380..=500).step_by(10) {
+            for lanes in 10..=15usize {
+                for refs in 0..=4usize {
+                    let w = w as f32;
+                    let gutter = lanes as f32 * 14.0;
+                    let layout = graph_row_layout(w, gutter, refs);
+                    assert_ne!(layout.meta, Meta::AuthorAndDate, "{w}px/{lanes} lanes keeps author");
+                    let after_hash = w - 34.0 - gutter - 66.0 - 8.0;
+                    assert_eq!(layout.subject_min_w, after_hash.clamp(0.0, 96.0));
+                    let meta_w = match layout.meta {
+                        Meta::AuthorAndDate => 146.0,
+                        Meta::DateOnly => 42.0,
+                        Meta::None => 0.0,
+                    };
+                    let refs_w = match layout.refs {
+                        Refs::Hidden => 0.0,
+                        Refs::OverflowOnly => 36.0,
+                        Refs::Pills { count, max_w } => {
+                            assert!(max_w >= 44.0 && count <= refs);
+                            count as f32 * (8.0 + max_w) + if refs > count { 36.0 } else { 0.0 }
+                        }
+                    };
+                    assert!(
+                        after_hash - meta_w - refs_w >= layout.subject_min_w - 0.01,
+                        "{w}px/{lanes} lanes/{refs} refs squeezes the subject: {layout:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn graph_load_ticket_rejects_an_older_walk_after_a_to_b_to_a() {
+        use crate::app::GraphLoadTicket;
+        use crate::vcs::{GraphQuery, GraphScope};
+        let a = GraphQuery::default();
+        let b = GraphQuery { scope: GraphScope::Current, ..a };
+
+        // Showing A; a refresh walk for A is in flight (non-superseding ticket).
+        let mut current = GraphLoadTicket::default();
+        let older_a = current;
+        // A → B → A: each scope switch supersedes every earlier ticket.
+        current = current.superseding(b);
+        let load_b = current;
+        current = current.superseding(a);
+        let load_a = current;
+
+        assert_eq!(older_a.query, current.query, "a query-only guard would have applied it");
+        assert_ne!(older_a, current, "older A walk must not apply or clear loading");
+        assert_ne!(load_b, current);
+        assert_eq!(load_a, current);
+        // The next scope switch supersedes the live ticket in turn.
+        assert_eq!(current.superseding(a).seq, load_a.seq + 1);
+    }
+
+    #[test]
+    fn graph_loads_are_ticketed_and_only_scope_switches_supersede() {
+        let set_query_src = crate::app::widgets::prod_code_only(include_str!("graph.rs"));
+        let loaders = [
+            ("render/git/mod.rs", include_str!("mod.rs")),
+            ("render/terminal.rs", include_str!("../terminal.rs")),
+            ("actions/mod.rs", include_str!("../../actions/mod.rs")),
+            ("actions/commands.rs", include_str!("../../actions/commands.rs")),
+            ("app/mod.rs", include_str!("../../mod.rs")),
+        ];
+        let mut supersede_calls = set_query_src.matches("next_graph_load_ticket()").count();
+        for (name, src) in loaders {
+            // Not `prod_code_only`: it cuts at the first `#[cfg(test)]\nmod `, and
+            // `actions/mod.rs` declares `mod tests;` on line 17, which would leave nothing.
+            let prod = crate::app::widgets::strip_comments_and_string_literals(src, true);
+            assert!(prod.contains("current_graph_load_ticket()"), "{name} must load with a ticket");
+            assert!(!prod.contains("graph_query.load("), "{name} walks without a ticket");
+            supersede_calls += prod.matches("next_graph_load_ticket()").count();
+        }
+        assert_eq!(supersede_calls, 1, "only set_graph_query may supersede graph loads");
+        let set_query = set_query_src
+            .split("fn set_graph_query(")
+            .nth(1)
+            .expect("set_graph_query exists");
+        assert!(set_query[..set_query.find("cx.spawn").unwrap()].contains("next_graph_load_ticket()"));
+    }
+
+    #[test]
+    fn expanded_commit_panel_shares_the_row_gap_so_the_diff_aligns_with_the_hash() {
+        let prod = crate::app::widgets::prod_code_only(include_str!("graph.rs"));
+        let start = prod.find("let expanded_panel = h_flex()").expect("expanded_panel");
+        let end = start + prod[start..].find(".child(continuation_rail)").expect("rail child");
+        assert!(
+            prod[start..end].contains(".gap_2()"),
+            "expanded_panel must use the commit line's gap_2: {}",
+            &prod[start..end]
         );
     }

@@ -1554,6 +1554,69 @@ impl Chamber {
                 self.post_chat_message(Actor::Gluon, body, cx);
                 true
             }
+            "budget" => {
+                let sub = match crate::text::parse_budget_subcommand(args) {
+                    Ok(sub) => sub,
+                    Err(msg) => {
+                        self.post_chat_message(Actor::Gluon, msg, cx);
+                        return true;
+                    }
+                };
+                let spent_usd = hadron_lattice::active_session_cost_usd(&self.events);
+                match sub {
+                    crate::text::BudgetSubcommand::Status => {
+                        let resolved = resolve_team(&self.team, &self.global);
+                        let body = crate::text::format_budget_status_notice(
+                            resolved.evaluate_session_cost_budget(spent_usd),
+                        );
+                        self.post_chat_message(Actor::Gluon, body, cx);
+                    }
+                    crate::text::BudgetSubcommand::SetLimit(usd) => {
+                        self.team.max_session_cost_usd = Some(usd);
+                        self.save_repo_team(cx);
+                        let resolved = resolve_team(&self.team, &self.global);
+                        let status = resolved.evaluate_session_cost_budget(spent_usd);
+                        let body = format!(
+                            "Session cost budget cap set to `${usd:.2}`.\n{}",
+                            crate::text::format_budget_status_notice(status)
+                        );
+                        self.post_chat_message(Actor::Gluon, body, cx);
+                        cx.notify();
+                    }
+                    crate::text::BudgetSubcommand::SetWarningPct(pct) => {
+                        self.team.cost_warning_pct = Some(pct);
+                        self.save_repo_team(cx);
+                        let resolved = resolve_team(&self.team, &self.global);
+                        let status = resolved.evaluate_session_cost_budget(spent_usd);
+                        let body = format!(
+                            "Session cost budget warning threshold set to `{pct}%`.\n{}",
+                            crate::text::format_budget_status_notice(status)
+                        );
+                        self.post_chat_message(Actor::Gluon, body, cx);
+                        cx.notify();
+                    }
+                    crate::text::BudgetSubcommand::Clear => {
+                        self.team.max_session_cost_usd = None;
+                        self.save_repo_team(cx);
+                        let resolved = resolve_team(&self.team, &self.global);
+                        let body = if let Some(global_cap) = resolved.effective_max_session_cost_usd() {
+                            format!(
+                                "Repo session cost budget cap cleared (inherited global `~/.hadron/team.json` cap of `${global_cap:.2}` still applies).\n{}",
+                                crate::text::format_budget_status_notice(
+                                    resolved.evaluate_session_cost_budget(spent_usd)
+                                )
+                            )
+                        } else {
+                            format!(
+                                "Session cost budget cap cleared (active session spend: `${spent_usd:.2}`)."
+                            )
+                        };
+                        self.post_chat_message(Actor::Gluon, body, cx);
+                        cx.notify();
+                    }
+                }
+                true
+            }
             "find" | "search" => {
                 // Local only: narrows the Chat list in memory, posts nothing. An empty
                 // query clears the filter.
@@ -1781,6 +1844,7 @@ impl Chamber {
             }
             "git-init" => {
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+                let graph_ticket = self.current_graph_load_ticket();
                 cx.spawn(async move |this, cx| {
                     let bg_repo = repo_root.clone();
                     let outcome = cx
@@ -1793,7 +1857,7 @@ impl Chamber {
                                     let remote_branches =
                                         crate::vcs::list_remote_branches(&bg_repo, &base);
                                     let worktrees = crate::vcs::list_worktrees(&bg_repo);
-                                    let graph = crate::vcs::commit_graph(&bg_repo);
+                                    let graph = graph_ticket.load(&bg_repo);
                                     Ok((msg, base, branches, remote_branches, worktrees, graph))
                                 }
                                 Err(e) => Err(format!("Failed to initialize git repository: {e}")),
@@ -1807,8 +1871,7 @@ impl Chamber {
                                 chamber.git_branches = Some(branches);
                                 chamber.git_remote_branches = Some(remote_branches);
                                 chamber.git_worktrees = Some(worktrees);
-                                chamber.git_log_graph = graph;
-                                chamber.rebuild_graph_rows();
+                                chamber.apply_graph_load(graph_ticket, graph);
                             }
                             chamber.post_chat_message(Actor::Gluon, msg, cx);
                         }
@@ -1964,19 +2027,32 @@ impl Chamber {
             "replay" => {
                 let body = match resolve_replay_target(&self.events, args) {
                     Ok(None) => {
-                        self.task_scrub = None;
+                        self.timeline_scrub = None;
+                        self.timeline_pan_end = None;
+                        self.timeline_selected = None;
                         self.right_rail_tab = RightRailTab::Mission;
-                        self.mission_subtab = MissionSubtab::TimeTravel;
+                        self.mission_subtab = MissionSubtab::Timeline;
                         self.prefs.inspector_collapsed = false;
-                        "**Time Travel**: jumped to live stream in Mission > Time Travel.".to_string()
+                        "**Timeline**: jumped to live stream in Mission > Timeline.".to_string()
                     }
                     Ok(Some((matched_id, ts))) => {
-                        self.task_scrub = Some(ts);
+                        let now = chrono::Utc::now();
+                        let timeline = crate::model::timeline::project_swarm_timeline(
+                            &self.events,
+                            &self.view.messages,
+                            &self.last_gate_activities,
+                            now,
+                        );
+                        self.timeline_selected = timeline
+                            .resolve_event_selection(&self.events, ts)
+                            .map(|(sel, _)| sel);
+                        self.timeline_scrub = Some(ts);
+                        self.timeline_pan_end = timeline.center_on_ts(self.timeline_zoom, ts, now);
                         self.right_rail_tab = RightRailTab::Mission;
-                        self.mission_subtab = MissionSubtab::TimeTravel;
+                        self.mission_subtab = MissionSubtab::Timeline;
                         self.prefs.inspector_collapsed = false;
                         format!(
-                            "**Time Travel**: scrubbed to event `{}` ({}) in Mission > Time Travel.",
+                            "**Timeline**: scrubbed to event `{}` ({}) in Mission > Timeline.",
                             matched_id,
                             ts.format("%Y-%m-%d %H:%M:%S UTC")
                         )
@@ -1997,6 +2073,10 @@ impl Chamber {
                     move || execute_clip_command(&repo_root, &args_owned),
                     cx,
                 );
+                true
+            }
+            "template" => {
+                self.handle_template_command(args, cx);
                 true
             }
             _ => {

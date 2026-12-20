@@ -475,40 +475,26 @@ impl super::Chamber {
             .border_color(theme::hairline_border())
             .bg(theme::glass_card().opacity(0.35))
             .child(
-                h_flex()
-                    .flex_1()
-                    .min_w(px(140.0))
-                    .items_center()
-                    .gap_1p5()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        Icon::new(IconName::Search)
-                            .xsmall()
-                            .text_color(theme::text_muted()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.visualizer_crate_filter_input).xsmall().w_full()),
-                    )
-                    .when(has_crate_query, |row| {
-                        row.child(
-                            widgets::chip_button("vis-crate-filter-clear")
-                                .px_1p5()
-                                .py_0p5()
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("Clear crate filter").build(window, cx)
-                                })
-                                .child(Icon::new(IconName::Close).xsmall())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.visualizer_crate_filter_input
-                                        .update(cx, |s, cx| s.set_value("", window, cx));
-                                    this.visualizer_crate_filter_query.clear();
-                                    cx.notify();
-                                })),
+                widgets::compact_search_row(
+                    Input::new(&self.visualizer_crate_filter_input)
+                        .xsmall()
+                        .w_full(),
+                    has_crate_query.then(|| {
+                        widgets::search_clear_button(
+                            "vis-crate-filter-clear",
+                            "Clear crate filter",
                         )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.visualizer_crate_filter_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            this.visualizer_crate_filter_query.clear();
+                            cx.notify();
+                        }))
+                        .into_any_element()
                     }),
+                )
+                .flex_1()
+                .min_w(px(140.0)),
             )
             .child(
                 h_flex()
@@ -1621,52 +1607,122 @@ mod tests {
         );
     }
 
+    fn line_aligned_window(src: &str, anchor_idx: usize, max_bytes: usize) -> &str {
+        let start = src[..anchor_idx].rfind('\n').map_or(0, |n| n + 1);
+        let mut end = src.len().min(start.saturating_add(max_bytes));
+        while end < src.len() && !src.is_char_boundary(end) {
+            end += 1;
+        }
+        if end < src.len() {
+            if let Some(rel_nl) = src[end..].find('\n') {
+                end += rel_nl + 1;
+            } else {
+                end = src.len();
+            }
+        }
+        &src[start..end]
+    }
+
+    fn verify_crates_canvas_overlay_guards(src: &str) -> Result<(), &'static str> {
+        let prod_with_str = crate::app::widgets::prod_code_with_strings(src);
+
+        // Node cards must stop both MouseDownEvent and MouseUpEvent propagation.
+        let card_idx = prod_with_str
+            .find("crate-node-card-")
+            .ok_or("crate-node-card element must exist")?;
+        let card_window = crate::app::widgets::strip_comments_and_string_literals(
+            line_aligned_window(&prod_with_str, card_idx, 4500),
+            true,
+        );
+        if !card_window.contains(".on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())")
+            || !card_window
+                .contains(".on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())")
+        {
+            return Err("crate node cards must stop both MouseDownEvent and MouseUpEvent propagation");
+        }
+
+        // Legend / zoom toolbar pill must stop MouseDown + MouseUp and include Reset button.
+        let legend_idx = prod_with_str
+            .find(".id(\"crates-canvas-legend\")")
+            .ok_or("#crates-canvas-legend must exist")?;
+        let legend_raw = line_aligned_window(&prod_with_str, legend_idx, 2400);
+        let legend_code = crate::app::widgets::strip_comments_and_string_literals(legend_raw, true);
+        if !legend_code.contains(".on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())")
+            || !legend_code.contains(".on_mouse_up(")
+            || !legend_code.contains("cx.stop_propagation()")
+            || !legend_raw.contains("crates-zoom-out")
+            || !legend_raw.contains("crates-zoom-in")
+            || !legend_raw.contains("crates-canvas-reset")
+        {
+            return Err(
+                "#crates-canvas-legend must stop MouseDown/MouseUp propagation and expose zoom + Reset controls",
+            );
+        }
+
+        // Canvas container must support double-click reset, drag pan, scroll zoom, and on_mouse_up_out.
+        let canvas_idx = prod_with_str
+            .find(".id(\"crates-canvas-container\")")
+            .ok_or("#crates-canvas-container must exist")?;
+        let canvas_code = crate::app::widgets::strip_comments_and_string_literals(
+            line_aligned_window(&prod_with_str, canvas_idx, 3500),
+            true,
+        );
+        if !canvas_code.contains("ev.click_count >= 2")
+            || !canvas_code.contains(".on_mouse_move(")
+            || !canvas_code.contains(".on_mouse_up_out(")
+            || !canvas_code.contains(".on_scroll(")
+        {
+            return Err(
+                "#crates-canvas-container must support pan/zoom/double-click reset and mouse-up-out cleanup",
+            );
+        }
+
+        Ok(())
+    }
+
     #[test]
     fn crates_canvas_overlays_stop_bubbling_and_canvas_supports_pan_zoom_reset() {
         // Canvas `had_canvas_mouse_down` deselection gating is structurally enforced by
         // `InvariantLinter` at the merge gate.
-        let src = include_str!("crates_graph.rs");
-        let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap_or(src);
+        verify_crates_canvas_overlay_guards(include_str!("crates_graph.rs"))
+            .unwrap_or_else(|err| panic!("{err}"));
+    }
 
-        // Node cards must stop both MouseDownEvent and MouseUpEvent propagation.
-        let card_idx = prod
-            .find("crate-node-card-")
-            .expect("crate-node-card element must exist");
-        let card_window = &prod[card_idx..prod.len().min(card_idx + 4500)];
-        assert!(
-            card_window.contains(".on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())")
-                && card_window
-                    .contains(".on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())"),
-            "crate node cards must stop both MouseDownEvent and MouseUpEvent propagation"
+    #[test]
+    fn crates_canvas_source_guard_ignores_comments_and_string_literals() {
+        let spoofed_in_strings_and_comments = concat!(
+            "// .id(\"crates-canvas-legend\") .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())\n",
+            "fn fake() {\n",
+            "    let _ = \"crate-node-card-\";\n",
+            "    let _ = \".on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()) .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())\";\n",
+            "}\n",
         );
+        assert!(
+            verify_crates_canvas_overlay_guards(spoofed_in_strings_and_comments).is_err(),
+            "commented or string-literal handlers must not satisfy crates_graph overlay guard"
+        );
+    }
 
-        // Legend / zoom toolbar pill must stop MouseDown + MouseUp and include Reset button.
-        let legend_idx = prod
-            .find(".id(\"crates-canvas-legend\")")
-            .expect("#crates-canvas-legend must exist");
-        let legend_window = &prod[legend_idx..prod.len().min(legend_idx + 2400)];
-        assert!(
-            legend_window
-                .contains(".on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())")
-                && legend_window.contains(".on_mouse_up(")
-                && legend_window.contains("cx.stop_propagation()")
-                && legend_window.contains("crates-zoom-out")
-                && legend_window.contains("crates-zoom-in")
-                && legend_window.contains("crates-canvas-reset"),
-            "#crates-canvas-legend must stop MouseDown/MouseUp propagation and expose zoom + Reset controls"
+    #[test]
+    fn crates_canvas_overlay_guards_handle_multibyte_utf8_near_window_boundaries() {
+        let pad = "─".repeat(900); // 2700 UTF-8 bytes of 3-byte `─` chars
+        let synthetic = format!(
+            "fn demo() {{\n\
+             let _a = \"crate-node-card-\"; // {pad}\n\
+             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())\n\
+             .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())\n\
+             .id(\"crates-canvas-legend\") // {pad}\n\
+             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())\n\
+             .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())\n\
+             let _z = (\"crates-zoom-out\", \"crates-zoom-in\", \"crates-canvas-reset\");\n\
+             .id(\"crates-canvas-container\") // {pad}\n\
+             let _ev = ev.click_count >= 2;\n\
+             .on_mouse_move(|_, _, _| {{}})\n\
+             .on_mouse_up_out(MouseButton::Left, |_, _, _| {{}})\n\
+             .on_scroll(|_, _, _| {{}})\n\
+             }}\n"
         );
-
-        // Canvas container must support double-click reset, drag pan, scroll zoom, and on_mouse_up_out.
-        let canvas_idx = prod
-            .find(".id(\"crates-canvas-container\")")
-            .expect("#crates-canvas-container must exist");
-        let canvas_window = &prod[canvas_idx..prod.len().min(canvas_idx + 3500)];
-        assert!(
-            canvas_window.contains("ev.click_count >= 2")
-                && canvas_window.contains(".on_mouse_move(")
-                && canvas_window.contains(".on_mouse_up_out(")
-                && canvas_window.contains(".on_scroll("),
-            "#crates-canvas-container must support pan/zoom/double-click reset and mouse-up-out cleanup"
-        );
+        verify_crates_canvas_overlay_guards(&synthetic)
+            .unwrap_or_else(|err| panic!("unexpected failure with multi-byte padding: {err}"));
     }
 }

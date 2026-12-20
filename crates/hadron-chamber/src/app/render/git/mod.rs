@@ -134,6 +134,7 @@ impl Chamber {
                                     }
                                     this.git_initializing = true;
                                     let root = crate::vcs::repo_root_of(&this.path).to_path_buf();
+                                    let graph_ticket = this.current_graph_load_ticket();
                                     cx.spawn(async move |this, cx| {
                                         let outcome = cx
                                             .background_executor()
@@ -147,7 +148,7 @@ impl Chamber {
                                                 let remote_branches =
                                                     crate::vcs::list_remote_branches(&root, &base);
                                                 let worktrees = crate::vcs::list_worktrees(&root);
-                                                let graph = crate::vcs::commit_graph(&root);
+                                                let graph = graph_ticket.load(&root);
                                                 Ok::<_, String>((
                                                     msg,
                                                     base,
@@ -176,8 +177,7 @@ impl Chamber {
                                                     chamber.git_branches = Some(branches);
                                                     chamber.git_remote_branches = Some(remote_branches);
                                                     chamber.git_worktrees = Some(worktrees);
-                                                    chamber.git_log_graph = graph;
-                                                    chamber.rebuild_graph_rows();
+                                                    chamber.apply_graph_load(graph_ticket, graph);
                                                 }
                                                 Err(e) => {
                                                     chamber.post_chat_message(
@@ -780,6 +780,7 @@ impl Chamber {
                 let worktrees_seq = this.git_worktrees_refresh_seq;
                 cx.notify();
                 let root = crate::vcs::repo_root_of(&this.path).to_path_buf();
+                let graph_ticket = this.current_graph_load_ticket();
                 cx.spawn(async move |this, cx| {
                     let (fetch_res, fp, base, branches, remote_branches, worktrees, graph, remote_info) = cx
                         .background_executor()
@@ -790,7 +791,7 @@ impl Chamber {
                             let branches = crate::vcs::list_branches(&root, &base);
                             let remote_branches = crate::vcs::list_remote_branches(&root, &base);
                             let worktrees = crate::vcs::list_worktrees(&root);
-                            let graph = crate::vcs::commit_graph(&root);
+                            let graph = graph_ticket.load(&root);
                             let remote_info = crate::vcs::get_remote_tracking_info(&root);
                             (fetch_res, fp, base, branches, remote_branches, worktrees, graph, remote_info)
                         })
@@ -803,9 +804,8 @@ impl Chamber {
                             chamber.git_branches = Some(branches);
                             chamber.git_remote_branches = Some(remote_branches);
                             chamber.git_worktrees = Some(worktrees);
-                            chamber.git_log_graph = graph;
                             chamber.git_remote_info = Some(remote_info);
-                            chamber.rebuild_graph_rows();
+                            chamber.apply_graph_load(graph_ticket, graph);
                         }
                         match fetch_res {
                             Ok(msg) => {
@@ -842,42 +842,24 @@ impl Chamber {
             )
             .child(fetch_btn);
 
-        let search_bar = h_flex()
-            .w_full()
-            .min_w_0()
-            .items_center()
-            .gap_1p5()
-            .pb_2()
-            // Prevent clicks inside the filter input from bubbling up to `git-tab-panel`
-            // and stealing focus back to `this.git_focus`.
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                Icon::new(IconName::Search)
-                    .xsmall()
-                    .text_color(theme::text_muted()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&self.git_branch_filter_input).xsmall().w_full()),
-            )
-            .when(has_query, |row| {
-                row.child(
-                    widgets::chip_button("git-branch-filter-clear")
-                        .px_1p5()
-                        .py_0p5()
-                        .tooltip(|window, cx| Tooltip::new("Clear branch filter").build(window, cx))
-                        .child(Icon::new(IconName::Close).xsmall())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.git_branch_filter_input
-                                .update(cx, |s, cx| s.set_value("", window, cx));
-                            this.git_branch_filter_query.clear();
-                            this.git_cursor_branch = None;
-                            cx.notify();
-                        })),
-                )
-            });
+        // Prevent clicks inside the filter input from bubbling up to `git-tab-panel`
+        // and stealing focus back to `this.git_focus` (handled by `compact_search_row`).
+        let search_bar = widgets::compact_search_row(
+            Input::new(&self.git_branch_filter_input).xsmall().w_full(),
+            has_query.then(|| {
+                widgets::search_clear_button("git-branch-filter-clear", "Clear branch filter")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.git_branch_filter_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        this.git_branch_filter_query.clear();
+                        this.git_cursor_branch = None;
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }),
+        )
+        .w_full()
+        .pb_2();
 
         let rows: gpui::AnyElement = if self.git_branches.is_none() && self.git_remote_branches.is_none() {
             Self::muted("Loading branches...").into_any_element()
@@ -1294,6 +1276,7 @@ impl Chamber {
             .and_then(|sha| {
                 self.git_graph_rows
                     .iter()
+                    .map(|d| &d.row)
                     .find_map(|r| {
                         r.full_hash
                             .as_ref()
@@ -1385,7 +1368,7 @@ impl Chamber {
         if let Some(ix) = self
             .git_graph_rows
             .iter()
-            .position(|r| r.full_hash.as_deref() == Some(full_hash))
+            .position(|d| d.row.full_hash.as_deref() == Some(full_hash))
         {
             self.git_graph_list.splice(ix..ix + 1, 1);
         }
@@ -1936,5 +1919,7 @@ use diff::{
 };
 #[cfg(test)]
 use graph::{lane_color_rgb, LANE_COLORS, LANE_COLORS_LIGHT};
+#[cfg(test)]
+use graph::compact_relative_date;
 #[cfg(test)]
 mod tests;

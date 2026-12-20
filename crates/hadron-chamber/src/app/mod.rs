@@ -44,7 +44,7 @@ use hadron_lattice::{
 };
 
 use crate::config::{self, ChamberPrefs, Identity};
-use crate::model::{self, ChamberView, MessageRow, RosterRow, StatsWindow, SwarmTask, TaskState};
+use crate::model::{self, ChamberView, MessageRow, RosterRow, StatsWindow};
 use crate::theme;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -203,8 +203,8 @@ use identity::{
 
 mod tabs;
 use tabs::{
-    BranchScope, ChatTab, GitSubtab, InfoTab, MissionSubtab, Rail, RightRailTab, RosterTab,
-    VisualizerMode,
+    BranchScope, ChatTab, FileTreeMode, GitSubtab, InfoTab, MissionSubtab, Rail, RightRailTab,
+    RosterTab, VisualizerMode,
 };
 
 mod providers;
@@ -223,7 +223,7 @@ use widgets::{
     markdown_style, menu_button, mode_color, mode_hint, mode_label, mode_tag, next_global_mode,
     next_mode, next_sandbox_mode, panel_eyebrow, progress_meter, sandbox_tag, session_card,
     settings_card_section, settings_field, settings_field_stacked, stat_tile, stat_tile_with_note,
-    streaming_drafts, task_row, text_button,
+    streaming_drafts, text_button,
 };
 
 mod actions;
@@ -263,6 +263,7 @@ actions!(
         ToggleFocus,
         FocusChat,
         FindInView,
+        FocusWorkspaceSearch,
         Dismiss,
         ToggleProcessManager,
         NewTerminalTab,
@@ -359,6 +360,29 @@ pub(super) struct TerminalTab {
     pub title: String,
     pub term: Option<crate::pty::PtyTerminal>,
     pub error: Option<String>,
+}
+
+/// One background `git log --graph` walk: the query it walks and the load id it was
+/// issued under. [`Chamber::apply_graph_load`] applies it only while both still match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct GraphLoadTicket {
+    seq: u64,
+    query: crate::vcs::GraphQuery,
+}
+
+impl GraphLoadTicket {
+    /// Walk the graph for this ticket's query (blocking — background executors only).
+    fn load(self, repo_root: &std::path::Path) -> Option<String> {
+        self.query.load(repo_root)
+    }
+
+    /// The next ticket for `query`, superseding `self` and every ticket issued before it.
+    fn superseding(self, query: crate::vcs::GraphQuery) -> Self {
+        Self {
+            seq: self.seq.wrapping_add(1),
+            query,
+        }
+    }
 }
 
 struct Chamber {
@@ -523,6 +547,14 @@ struct Chamber {
     git_scroll: ScrollHandle,
     git_subtab: GitSubtab,
     mission_subtab: MissionSubtab,
+    pub(in crate::app) timeline_zoom: crate::model::timeline::TimelineZoom,
+    pub(in crate::app) timeline_view_mode: crate::model::timeline::TimelineViewMode,
+    pub(in crate::app) timeline_status_filter: crate::model::timeline::TimelineStatusFilter,
+    pub(in crate::app) timeline_selected: Option<crate::model::timeline::TimelineSelection>,
+    pub(in crate::app) timeline_pan_end: Option<chrono::DateTime<chrono::Utc>>,
+    pub(in crate::app) timeline_scrub: Option<chrono::DateTime<chrono::Utc>>,
+    pub(in crate::app) timeline_scroll: ScrollHandle,
+    pub(in crate::app) timeline_list_scroll: ScrollHandle,
     pub(in crate::app) gate_streams:
         std::collections::BTreeMap<String, render::gate_explorer::QuarkGateStream>,
     pub(in crate::app) selected_gate_quark: Option<String>,
@@ -568,14 +600,23 @@ struct Chamber {
     pub(super) git_remote_issues_open: bool,
     git_initializing: bool,
     quarks_auto_detecting: bool,
-    pub git_show_snapshots: bool,
+    /// Scope + snapshot toggle the Graph subtab walks with. Every `git log --graph` load
+    /// captures it and is applied only while it still matches
+    /// ([`Chamber::apply_graph_load`]).
+    pub(super) git_graph_query: crate::vcs::GraphQuery,
+    /// A scope/snapshot reload is in flight.
+    pub(super) git_graph_loading: bool,
+    /// Monotonic id of the newest scope/snapshot graph load
+    /// ([`Chamber::next_graph_load_ticket`]). A load issued under an older id never
+    /// applies, so after `A → B → A` an older `A` walk can neither clear
+    /// `git_graph_loading` nor overwrite the newer result.
+    pub(super) git_graph_load_seq: u64,
     /// The Graph subtab's rows, already parsed, snapshot-filtered and connector-collapsed,
-    /// plus the lane count their rail gutter is sized from. Derived state, rebuilt by
-    /// [`Chamber::rebuild_graph_rows`] only when `git_log_graph` or `git_show_snapshots`
-    /// changes — GPUI re-renders on every hover, and re-parsing the whole `git log` there
-    /// is what made the tab lag.
-    pub(super) git_graph_rows: Vec<crate::vcs::GraphRow>,
-    pub(super) git_graph_max_lanes: usize,
+    /// each paired with its adaptive rail gutter. Derived state, rebuilt by
+    /// [`Chamber::rebuild_graph_rows`] only when `git_log_graph`, the query, or the search
+    /// filter changes — GPUI re-renders on every hover, and re-parsing the whole `git log`
+    /// there is what made the tab lag.
+    pub(super) git_graph_rows: Vec<crate::vcs::GraphDisplayRow>,
     /// Virtual list state for the Graph subtab: without it every commit builds an element
     /// and a lane `canvas` on every frame, so an uncapped walk would be unaffordable.
     pub(super) git_graph_list: gpui::ListState,
@@ -600,12 +641,8 @@ struct Chamber {
     pub(super) diff3way_list: gpui::ListState,
     /// Active drag state for the borderless Chat <-> Inspector splitter `(start_x, start_width)`.
     pub(super) inspector_resize_drag: Option<(f32, f32)>,
-    /// Scroll position of the Tasks pane.
+    /// Scroll position of the Schedules pane.
     tasks_scroll: ScrollHandle,
-    /// Scroll position of the Time Travel inspector pane.
-    time_travel_scroll: ScrollHandle,
-    /// Timeline scrub instant for the Tasks tab. `None` means live.
-    pub(super) task_scrub: Option<chrono::DateTime<chrono::Utc>>,
     pub(super) plan_collapsed_tasks: std::collections::HashSet<String>,
     pub(super) plan_dag_expanded: bool,
     pub(super) plan_context_collapsed: bool,
@@ -927,12 +964,24 @@ struct Chamber {
     pub(super) update_poll_generation: u64,
     pub(super) last_update_check_at: Option<std::time::Instant>,
     file_tree_open: Option<crate::sys::WorkspaceFilePreview>,
+    pub(super) file_tree_open_highlight_line: Option<usize>,
+    pub(super) file_tree_mode: FileTreeMode,
     file_tree_expanded: std::collections::HashSet<String>,
     pub(super) file_tree_clipboard: Option<FileTreeClipboard>,
     pub(super) file_tree_pending_op: Option<FileTreePendingOp>,
     pub(super) file_tree_op_input: Entity<InputState>,
     pub(super) file_tree_filter_input: Entity<InputState>,
     pub(super) file_tree_hide_ignored: bool,
+    pub(super) workspace_search_input: Entity<InputState>,
+    pub(super) workspace_search_path_input: Entity<InputState>,
+    pub(super) workspace_search_case_sensitive: bool,
+    pub(super) workspace_search_use_regex: bool,
+    pub(super) workspace_search_seq: u64,
+    pub(super) workspace_search_cancel_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub(super) workspace_search_loading: bool,
+    pub(super) workspace_search_report: Option<crate::workspace_io::WorkspaceSearchReport>,
+    pub(super) workspace_search_collapsed_files: std::collections::HashSet<String>,
+    workspace_search_scroll: ScrollHandle,
     pub(super) terminals: Vec<TerminalTab>,
     pub(super) active_terminal_index: usize,
     pub(super) terminal_grid_mode: bool,
@@ -1246,6 +1295,16 @@ impl Chamber {
             InputState::new(window, cx)
                 .placeholder("Filter files…")
         });
+        let workspace_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .submit_on_enter(true)
+                .placeholder("Search code across workspace…")
+        });
+        let workspace_search_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .submit_on_enter(true)
+                .placeholder("Path filter (e.g. crates/hadron-gluon)…")
+        });
         let git_branch_filter_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Filter branches…")
@@ -1449,6 +1508,24 @@ impl Chamber {
             cx.subscribe_in(&file_tree_filter_input, window, |_, _, _: &InputEvent, _, cx| {
                 cx.notify()
             }),
+            cx.subscribe_in(
+                &workspace_search_input,
+                window,
+                |this, _, event: &InputEvent, _, cx| match event {
+                    InputEvent::Change => this.run_workspace_search_debounced(cx),
+                    InputEvent::PressEnter { .. } => this.run_workspace_search_in_background(cx),
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &workspace_search_path_input,
+                window,
+                |this, _, event: &InputEvent, _, cx| match event {
+                    InputEvent::Change => this.run_workspace_search_debounced(cx),
+                    InputEvent::PressEnter { .. } => this.run_workspace_search_in_background(cx),
+                    _ => {}
+                },
+            ),
             cx.subscribe_in(&git_branch_filter_input, window, |this, input, event: &InputEvent, _, cx| {
                 if let InputEvent::Change = event {
                     this.git_branch_filter_query = input.read(cx).value().to_string();
@@ -2105,6 +2182,7 @@ impl Chamber {
                     chamber.git_working_diff_seq,
                     chamber.git_worktrees_refresh_seq,
                     chamber.mission_plan_refresh_seq,
+                    chamber.current_graph_load_ticket(),
                 ))
             }) {
                 Ok(Some(s)) => s,
@@ -2154,6 +2232,7 @@ impl Chamber {
                         state.20,
                         state.21,
                         state.22,
+                        state.23,
                     )
                 })
                 .await;
@@ -2435,6 +2514,14 @@ impl Chamber {
             git_scroll: ScrollHandle::new(),
             git_subtab: GitSubtab::Branches,
             mission_subtab: MissionSubtab::Plan,
+            timeline_zoom: crate::model::timeline::TimelineZoom::All,
+            timeline_view_mode: crate::model::timeline::TimelineViewMode::Swimlanes,
+            timeline_status_filter: crate::model::timeline::TimelineStatusFilter::All,
+            timeline_selected: None,
+            timeline_pan_end: None,
+            timeline_scrub: None,
+            timeline_scroll: ScrollHandle::new(),
+            timeline_list_scroll: ScrollHandle::new(),
             gate_streams: std::collections::BTreeMap::new(),
             selected_gate_quark: None,
             gate_test_filter: render::gate_explorer::GateTestFilter::All,
@@ -2475,9 +2562,10 @@ impl Chamber {
             git_remote_issues_open: true,
             git_initializing: false,
             quarks_auto_detecting: false,
-            git_show_snapshots: false,
+            git_graph_query: crate::vcs::GraphQuery::default(),
+            git_graph_loading: false,
+            git_graph_load_seq: 0,
             git_graph_rows: Vec::new(),
-            git_graph_max_lanes: 1,
             git_graph_list,
             plan_scroll: ScrollHandle::new(),
             dag_waves_scroll: ScrollHandle::new(),
@@ -2494,8 +2582,6 @@ impl Chamber {
             diff3way_list,
             inspector_resize_drag: None,
             tasks_scroll: ScrollHandle::new(),
-            time_travel_scroll: ScrollHandle::new(),
-            task_scrub: None,
             plan_collapsed_tasks: std::collections::HashSet::new(),
             plan_dag_expanded: false,
             plan_context_collapsed: true,
@@ -2665,12 +2751,24 @@ impl Chamber {
             git_statuses: std::collections::HashMap::new(),
             completion_files,
             file_tree_open: None,
+            file_tree_open_highlight_line: None,
+            file_tree_mode: FileTreeMode::Files,
             file_tree_expanded: std::collections::HashSet::new(),
             file_tree_clipboard: None,
             file_tree_pending_op: None,
             file_tree_op_input,
             file_tree_filter_input,
             file_tree_hide_ignored: false,
+            workspace_search_input,
+            workspace_search_path_input,
+            workspace_search_case_sensitive: false,
+            workspace_search_use_regex: false,
+            workspace_search_seq: 0,
+            workspace_search_cancel_seq: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            workspace_search_loading: false,
+            workspace_search_report: None,
+            workspace_search_collapsed_files: std::collections::HashSet::new(),
+            workspace_search_scroll: ScrollHandle::new(),
             terminals: Vec::new(),
             active_terminal_index: 0,
             terminal_grid_mode: false,
@@ -3001,6 +3099,8 @@ fn default_key_bindings() -> Vec<KeyBinding> {
         // Find in the current view: Chat -> `/find ` in the composer, Log -> its search box.
         KeyBinding::new("cmd-f", FindInView, None),
         KeyBinding::new("ctrl-f", FindInView, None),
+        KeyBinding::new("ctrl-shift-f", FocusWorkspaceSearch, None),
+        KeyBinding::new("cmd-shift-f", FocusWorkspaceSearch, None),
         // Quick REPL & Tool Scratchpad overlay (Capability #16)
         KeyBinding::new("cmd-k", ToggleReplOverlay, None),
         KeyBinding::new("ctrl-shift-k", ToggleReplOverlay, None),
@@ -3289,7 +3389,13 @@ impl Chamber {
 
             t.border = brd.into();
             t.input = in_bg.into();
-            t.ring = acc.opacity(0.6).into();
+            // Keep focused inputs slim (`1px` `t.ring` border only) instead of painting
+            // gpui-component's external `3px` focus-ring halo (which creates a 4px border
+            // and gets clipped by `overflow_hidden()` rail containers).
+            t.focus_ring = false;
+            t.ring = acc
+                .opacity(if theme::is_dark() { 0.55 } else { 0.65 })
+                .into();
             t.caret = theme::caret().into();
             t.drag_border = acc.into();
             t.drop_target = acc.opacity(0.2).into();
@@ -3322,27 +3428,27 @@ impl Chamber {
             t.primary = acc.into();
             t.primary_hover = acc.opacity(0.88).into();
             t.primary_active = acc.opacity(0.76).into();
-            t.primary_foreground = contrast_foreground_for_bg(acc);
+            t.primary_foreground = theme::contrast_foreground_for_bg(acc);
 
             t.success = succ.into();
             t.success_hover = succ.opacity(0.88).into();
             t.success_active = succ.opacity(0.76).into();
-            t.success_foreground = contrast_foreground_for_bg(succ);
+            t.success_foreground = theme::contrast_foreground_for_bg(succ);
 
             t.warning = warn.into();
             t.warning_hover = warn.opacity(0.88).into();
             t.warning_active = warn.opacity(0.76).into();
-            t.warning_foreground = contrast_foreground_for_bg(warn);
+            t.warning_foreground = theme::contrast_foreground_for_bg(warn);
 
             t.info = inf.into();
             t.info_hover = inf.opacity(0.88).into();
             t.info_active = inf.opacity(0.76).into();
-            t.info_foreground = contrast_foreground_for_bg(inf);
+            t.info_foreground = theme::contrast_foreground_for_bg(inf);
 
             t.danger = err.into();
             t.danger_hover = err.opacity(0.88).into();
             t.danger_active = err.opacity(0.76).into();
-            t.danger_foreground = contrast_foreground_for_bg(err);
+            t.danger_foreground = theme::contrast_foreground_for_bg(err);
 
             t.button = bg_surf.into();
             t.button_hover = bg_surf_raised.into();
@@ -3440,16 +3546,6 @@ impl Chamber {
             t.font_size = px(ui_size);
             t.mono_font_size = px(mono_size);
         });
-    }
-}
-
-/// Choose a high-contrast foreground color (`#0f0f0f` vs `#ffffff`) for a solid semantic fill.
-fn contrast_foreground_for_bg(bg: Rgba) -> Hsla {
-    let lum = 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b;
-    if lum >= 0.42 {
-        gpui::rgb(0x0f0f0f).into()
-    } else {
-        gpui::rgb(0xffffff).into()
     }
 }
 
@@ -3922,6 +4018,10 @@ mod tests {
         assert!(bindings.iter().any(|b| b.contains("ToggleThemePolarity") && b.contains(r#"key: "l""#)));
         // Find in view: Ctrl+F / Cmd+F -> FindInView
         assert!(bindings.iter().any(|b| b.contains("FindInView") && b.contains(r#"key: "f""#)));
+        // Global workspace code search: Ctrl+Shift+F / Cmd+Shift+F -> FocusWorkspaceSearch
+        assert!(bindings
+            .iter()
+            .any(|b| b.contains("FocusWorkspaceSearch") && b.contains(r#"key: "f""#)));
     }
 
     #[test]
@@ -4335,6 +4435,16 @@ mod tests {
         let verify_tokens = |cx: &gpui::App, expected_mode: ThemeMode| {
             let t = gpui_component::Theme::global(cx);
             assert_eq!(t.mode, expected_mode);
+            assert!(
+                !t.focus_ring,
+                "Theme::focus_ring must stay false so focused search/filter inputs paint a slim 1px ring border"
+            );
+            let expected_ring_opacity = if expected_mode == ThemeMode::Dark {
+                0.55
+            } else {
+                0.65
+            };
+            assert_eq!(t.ring, theme::accent().opacity(expected_ring_opacity).into());
             assert_eq!(t.background, theme::canvas_base());
             assert_eq!(t.foreground, theme::text().into());
             assert_eq!(t.muted, theme::bg_elevated().into());
@@ -4345,12 +4455,12 @@ mod tests {
             assert_eq!(t.accent, theme::surface_active().into());
             assert_eq!(t.accent_foreground, theme::text().into());
             assert_eq!(t.primary, theme::accent().into());
-            assert_eq!(t.primary_foreground, contrast_foreground_for_bg(theme::accent()));
+            assert_eq!(t.primary_foreground, theme::contrast_foreground_for_bg(theme::accent()));
             assert_eq!(t.success, theme::success().into());
             assert_eq!(t.warning, theme::warning().into());
             assert_eq!(t.info, theme::info().into());
             assert_eq!(t.danger, theme::error().into());
-            assert_eq!(t.danger_foreground, contrast_foreground_for_bg(theme::error()));
+            assert_eq!(t.danger_foreground, theme::contrast_foreground_for_bg(theme::error()));
             assert_eq!(t.colors.list, theme::bg_base().into());
             assert_eq!(t.list_even, theme::bg_surface().into());
             assert_eq!(t.list_head, theme::bg_surface().into());

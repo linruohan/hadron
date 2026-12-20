@@ -8,32 +8,100 @@ pub(crate) fn is_eval_invocation<I: IntoIterator<Item = String>>(args: I) -> boo
     args.into_iter().next().as_deref() == Some("eval")
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct EvalArgs {
     pub(super) field_path: Option<PathBuf>,
     pub(super) recent: Option<usize>,
+    pub(super) trend: Option<usize>,
     pub(super) json: bool,
     pub(super) baseline: Option<PathBuf>,
     pub(super) team_path: Option<PathBuf>,
+    pub(super) check: bool,
+    pub(super) max_double_wakes: Option<usize>,
+    pub(super) max_skill_misfires: Option<usize>,
+    pub(super) min_gate_pass_pct: Option<f64>,
     pub(super) help: bool,
 }
 
 pub(super) const EVAL_USAGE: &str =
-    "usage: hadron-gluon eval [<field.jsonl> | --field <field.jsonl>] [--recent <N>] [--json] [--baseline <report.json>] [--team <team.json>]";
+    "usage: hadron-gluon eval [<field.jsonl> | --field <field.jsonl>] [--recent <N>] [--trend [N]] [--json] [--baseline <report.json>] [--team <team.json>] [--check] [--max-double-wakes <N>] [--max-skill-misfires <N>] [--min-gate-pass-pct <PCT>]";
+
+fn parse_non_negative_usize(flag: &str, raw: &str) -> Result<usize, String> {
+    if raw.is_empty() {
+        return Err(format!("{flag} requires a non-negative integer"));
+    }
+    raw.parse::<usize>()
+        .map_err(|_| format!("invalid {flag} value `{raw}`"))
+}
+
+fn parse_pct(raw: &str) -> Result<f64, String> {
+    if raw.is_empty() {
+        return Err("--min-gate-pass-pct requires a number in 0..=100".to_string());
+    }
+    let val = raw
+        .parse::<f64>()
+        .map_err(|_| format!("invalid --min-gate-pass-pct value `{raw}`"))?;
+    if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+        return Err(format!(
+            "--min-gate-pass-pct must be between 0 and 100 (got {raw})"
+        ));
+    }
+    Ok(val)
+}
+
+fn parse_positive_trend_count(raw: &str) -> Result<usize, String> {
+    if raw.is_empty() {
+        return Err("--trend requires a positive integer".to_string());
+    }
+    let n = raw
+        .parse::<usize>()
+        .map_err(|_| format!("invalid --trend count `{raw}`"))?;
+    if n == 0 {
+        return Err("--trend requires a positive integer".to_string());
+    }
+    Ok(n)
+}
 
 pub(crate) fn parse_eval_args<I: IntoIterator<Item = String>>(args: I) -> Result<EvalArgs, String> {
-    let mut it = args.into_iter();
+    let mut it = args.into_iter().peekable();
     let _subcmd = it.next();
     let mut field_path: Option<PathBuf> = None;
     let mut recent: Option<usize> = None;
+    let mut trend: Option<usize> = None;
     let mut json = false;
     let mut baseline: Option<PathBuf> = None;
     let mut team_path: Option<PathBuf> = None;
+    let mut check = false;
+    let mut max_double_wakes: Option<usize> = None;
+    let mut max_skill_misfires: Option<usize> = None;
+    let mut min_gate_pass_pct: Option<f64> = None;
     let mut help = false;
 
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--json" => json = true,
+            "--check" => check = true,
+            "--max-double-wakes" => {
+                let raw = it
+                    .next()
+                    .ok_or_else(|| "--max-double-wakes requires a non-negative integer".to_string())?;
+                max_double_wakes = Some(parse_non_negative_usize("--max-double-wakes", &raw)?);
+                check = true;
+            }
+            "--max-skill-misfires" => {
+                let raw = it
+                    .next()
+                    .ok_or_else(|| "--max-skill-misfires requires a non-negative integer".to_string())?;
+                max_skill_misfires = Some(parse_non_negative_usize("--max-skill-misfires", &raw)?);
+                check = true;
+            }
+            "--min-gate-pass-pct" => {
+                let raw = it
+                    .next()
+                    .ok_or_else(|| "--min-gate-pass-pct requires a number in 0..=100".to_string())?;
+                min_gate_pass_pct = Some(parse_pct(&raw)?);
+                check = true;
+            }
             "--recent" => {
                 let raw = it
                     .next()
@@ -42,6 +110,24 @@ pub(crate) fn parse_eval_args<I: IntoIterator<Item = String>>(args: I) -> Result
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --recent count `{raw}`"))?;
                 recent = Some(n);
+            }
+            "--trend" => {
+                let count = match it.peek() {
+                    Some(next) if !next.is_empty() && next.bytes().all(|b| b.is_ascii_digit()) => {
+                        let raw = it.next().expect("peeked item");
+                        parse_positive_trend_count(&raw)?
+                    }
+                    Some(next)
+                        if !next.starts_with('-')
+                            && !next.ends_with(".jsonl")
+                            && !next.contains('/')
+                            && !next.contains('\\') =>
+                    {
+                        return Err(format!("invalid --trend count `{next}`"));
+                    }
+                    _ => crate::eval::DEFAULT_TREND_SESSIONS,
+                };
+                trend = Some(count);
             }
             "--field" => {
                 let path = it.next().ok_or_else(|| "--field requires a file path".to_string())?;
@@ -71,6 +157,10 @@ pub(crate) fn parse_eval_args<I: IntoIterator<Item = String>>(args: I) -> Result
                     .map_err(|_| format!("invalid --recent count `{raw}`"))?;
                 recent = Some(n);
             }
+            other if other.starts_with("--trend=") => {
+                let raw = &other["--trend=".len()..];
+                trend = Some(parse_positive_trend_count(raw)?);
+            }
             other if other.starts_with("--field=") => {
                 let path = &other["--field=".len()..];
                 if path.is_empty() {
@@ -80,6 +170,21 @@ pub(crate) fn parse_eval_args<I: IntoIterator<Item = String>>(args: I) -> Result
                     return Err("field path specified more than once".to_string());
                 }
                 field_path = Some(PathBuf::from(path));
+            }
+            other if other.starts_with("--max-double-wakes=") => {
+                let raw = &other["--max-double-wakes=".len()..];
+                max_double_wakes = Some(parse_non_negative_usize("--max-double-wakes", raw)?);
+                check = true;
+            }
+            other if other.starts_with("--max-skill-misfires=") => {
+                let raw = &other["--max-skill-misfires=".len()..];
+                max_skill_misfires = Some(parse_non_negative_usize("--max-skill-misfires", raw)?);
+                check = true;
+            }
+            other if other.starts_with("--min-gate-pass-pct=") => {
+                let raw = &other["--min-gate-pass-pct=".len()..];
+                min_gate_pass_pct = Some(parse_pct(raw)?);
+                check = true;
             }
             other if !other.starts_with('-') => {
                 if field_path.is_some() {
@@ -91,14 +196,50 @@ pub(crate) fn parse_eval_args<I: IntoIterator<Item = String>>(args: I) -> Result
         }
     }
 
+    if trend.is_some() && (recent.is_some() || baseline.is_some()) {
+        return Err("--trend cannot be combined with --recent or --baseline".to_string());
+    }
+
     Ok(EvalArgs {
         field_path,
         recent,
+        trend,
         json,
         baseline,
         team_path,
+        check,
+        max_double_wakes,
+        max_skill_misfires,
+        min_gate_pass_pct,
         help,
     })
+}
+
+fn build_thresholds(parsed: &EvalArgs) -> Option<crate::eval::EvalThresholds> {
+    if !parsed.check {
+        return None;
+    }
+    Some(crate::eval::EvalThresholds {
+        max_double_wakes: Some(parsed.max_double_wakes.unwrap_or(0)),
+        max_skill_misfires: Some(parsed.max_skill_misfires.unwrap_or(0)),
+        min_gate_pass_pct: parsed.min_gate_pass_pct,
+    })
+}
+
+fn report_threshold_breaches(
+    thresholds: &crate::eval::EvalThresholds,
+    report: &crate::eval::TrajectoryEvalReport,
+    label: &str,
+) -> i32 {
+    let breaches = thresholds.check(report);
+    if breaches.is_empty() {
+        0
+    } else {
+        for breach in &breaches {
+            term::error(Source::Gluon, &format!("eval --check [{label}]: {breach}"));
+        }
+        1
+    }
 }
 
 pub(crate) fn resolve_default_eval_field_path(cwd: &std::path::Path) -> PathBuf {
@@ -133,10 +274,36 @@ pub fn run_eval_cli<I: IntoIterator<Item = String>>(args: I) -> anyhow::Result<i
         return Ok(0);
     }
 
+    let thresholds = build_thresholds(&parsed);
     let field_path = parsed.field_path.unwrap_or_else(|| {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         resolve_default_eval_field_path(&cwd)
     });
+    if let Some(n) = parsed.trend {
+        let trend =
+            crate::eval::evaluate_field_trend(&field_path, parsed.team_path.as_deref(), n)?;
+        if parsed.json {
+            println!("{}", trend.to_json_pretty()?);
+        } else {
+            print!("{}", trend.to_markdown());
+        }
+        if let Some(thresholds) = thresholds {
+            let target = trend
+                .sessions
+                .iter()
+                .rev()
+                .find(|s| crate::eval::is_substantive_trend_session(s))
+                .or_else(|| trend.sessions.last());
+            if let Some(entry) = target {
+                return Ok(report_threshold_breaches(
+                    &thresholds,
+                    &entry.report,
+                    &entry.session_id,
+                ));
+            }
+        }
+        return Ok(0);
+    }
     let report = match parsed.recent {
         Some(n) => {
             crate::eval::evaluate_field_with_recent(&field_path, parsed.team_path.as_deref(), n)?
@@ -164,6 +331,10 @@ pub fn run_eval_cli<I: IntoIterator<Item = String>>(args: I) -> anyhow::Result<i
         None
     };
 
+    let breaches = thresholds
+        .as_ref()
+        .map(|t| t.check(&report))
+        .unwrap_or_default();
     if parsed.json {
         if let Some(delta) = delta {
             let combined = crate::eval::EvalComparisonOutput { report, delta };
@@ -178,5 +349,166 @@ pub fn run_eval_cli<I: IntoIterator<Item = String>>(args: I) -> anyhow::Result<i
         }
         print!("{md}");
     }
-    Ok(0)
+    if breaches.is_empty() {
+        Ok(0)
+    } else {
+        for breach in &breaches {
+            term::error(Source::Gluon, &format!("eval --check [eval]: {breach}"));
+        }
+        Ok(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn eval_trend_args_parse_defaults_counts_and_conflicts() {
+        let default_trend = parse_eval_args(argv(&["eval", "--trend"])).unwrap();
+        assert_eq!(default_trend.trend, Some(crate::eval::DEFAULT_TREND_SESSIONS));
+        assert!(!default_trend.json);
+
+        let flag_after = parse_eval_args(argv(&["eval", "--trend", "--json"])).unwrap();
+        assert_eq!(flag_after.trend, Some(crate::eval::DEFAULT_TREND_SESSIONS));
+        assert!(flag_after.json);
+
+        let path_after = parse_eval_args(argv(&["eval", "--trend", ".hadron/field.jsonl"])).unwrap();
+        assert_eq!(path_after.trend, Some(crate::eval::DEFAULT_TREND_SESSIONS));
+        assert_eq!(path_after.field_path, Some(PathBuf::from(".hadron/field.jsonl")));
+
+        let spaced_n = parse_eval_args(argv(&["eval", "--trend", "8", "--json"])).unwrap();
+        assert_eq!(spaced_n.trend, Some(8));
+        assert!(spaced_n.json);
+
+        let eq_n = parse_eval_args(argv(&["eval", "--trend=3"])).unwrap();
+        assert_eq!(eq_n.trend, Some(3));
+
+        assert!(parse_eval_args(argv(&["eval", "--trend", "0"])).is_err());
+        assert!(parse_eval_args(argv(&["eval", "--trend=0"])).is_err());
+        assert!(parse_eval_args(argv(&["eval", "--trend="])).is_err());
+        assert!(parse_eval_args(argv(&["eval", "--trend", "abc"])).is_err());
+        assert!(parse_eval_args(argv(&["eval", "--trend=abc"])).is_err());
+        assert!(parse_eval_args(argv(&["eval", "--trend", "--recent", "2"])).is_err());
+        assert!(parse_eval_args(argv(&["eval", "--trend", "--baseline", "b.json"])).is_err());
+    }
+
+    #[test]
+    fn run_eval_cli_executes_trend_in_markdown_and_json() {
+        let dir = tempdir().unwrap();
+        let hadron_dir = dir.path().join(".hadron");
+        let s1 = hadron_dir.join("sessions").join("20261218_090000");
+        std::fs::create_dir_all(&s1).unwrap();
+        let s1_field = s1.join("field.jsonl");
+        let active_field = hadron_dir.join("field.jsonl");
+
+        let ev = hadron_lattice::Event::new(
+            hadron_lattice::Actor::Human,
+            None,
+            hadron_lattice::Kind::Message {
+                body: "@opus run".to_string(),
+            },
+        );
+        hadron_lattice::io::append_event(&s1_field, &ev).unwrap();
+        hadron_lattice::io::append_event(&active_field, &ev).unwrap();
+
+        assert_eq!(
+            run_eval_cli(argv(&[
+                "eval",
+                active_field.to_str().unwrap(),
+                "--trend=2",
+            ]))
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            run_eval_cli(argv(&[
+                "eval",
+                "--field",
+                active_field.to_str().unwrap(),
+                "--trend",
+                "--json",
+            ]))
+            .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn eval_check_flags_parse_and_exit_nonzero_on_breach() {
+        let parsed = parse_eval_args(argv(&[
+            "eval",
+            "--trend",
+            "--max-double-wakes=1",
+            "--max-skill-misfires",
+            "2",
+            "--min-gate-pass-pct=95.5",
+        ]))
+        .unwrap();
+        assert!(parsed.check);
+        assert_eq!(parsed.max_double_wakes, Some(1));
+        assert_eq!(parsed.max_skill_misfires, Some(2));
+        assert_eq!(parsed.min_gate_pass_pct, Some(95.5));
+        assert!(parse_eval_args(argv(&["eval", "--min-gate-pass-pct=101"])).is_err());
+        assert!(parse_eval_args(argv(&["eval", "--min-gate-pass-pct=-1"])).is_err());
+        assert!(parse_eval_args(argv(&["eval", "--max-double-wakes=nope"])).is_err());
+
+        let dir = tempdir().unwrap();
+        let hadron_dir = dir.path().join(".hadron");
+        std::fs::create_dir_all(&hadron_dir).unwrap();
+        let active_field = hadron_dir.join("field.jsonl");
+        let root = hadron_lattice::Event::new(
+            hadron_lattice::Actor::Human,
+            None,
+            hadron_lattice::Kind::Message {
+                body: "@opus check".to_string(),
+            },
+        );
+        hadron_lattice::io::append_event(&active_field, &root).unwrap();
+        for _ in 0..2 {
+            let assign = hadron_lattice::Event::new(
+                hadron_lattice::Actor::Gluon,
+                Some(hadron_lattice::QuarkId::new("opus")),
+                hadron_lattice::Kind::Assign {
+                    task: "work".to_string(),
+                    invariants: vec![],
+                },
+            )
+            .answering(Some(root.id));
+            hadron_lattice::io::append_event(&active_field, &assign).unwrap();
+        }
+
+        // Default --check enforces max_double_wakes=0 -> exit 1.
+        assert_eq!(
+            run_eval_cli(argv(&["eval", active_field.to_str().unwrap(), "--check"])).unwrap(),
+            1
+        );
+        // Relaxing --max-double-wakes 1 passes -> exit 0.
+        assert_eq!(
+            run_eval_cli(argv(&[
+                "eval",
+                active_field.to_str().unwrap(),
+                "--max-double-wakes",
+                "1",
+            ]))
+            .unwrap(),
+            0
+        );
+        // --trend --check also catches breach on latest substantive session.
+        assert_eq!(
+            run_eval_cli(argv(&[
+                "eval",
+                active_field.to_str().unwrap(),
+                "--trend",
+                "--check",
+            ]))
+            .unwrap(),
+            1
+        );
+    }
 }

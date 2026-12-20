@@ -132,33 +132,34 @@ impl GitSubtab {
 }
 
 /// The sub-views inside [`RightRailTab::Mission`]: implementation plan & wave DAG,
-/// live swarm task feed, live merge-gate test explorer, time-travel scrubber, and
-/// shared Artifact Bus.
+/// parallel swimlane execution timeline (with integrated task handoffs and time-travel
+/// scrubbing), dedicated scheduled jobs, live merge-gate test explorer, and shared
+/// Artifact Bus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum MissionSubtab {
     #[default]
     Plan,
-    Tasks,
+    Timeline,
+    Schedules,
     Gate,
-    TimeTravel,
     Artifacts,
 }
 
 impl MissionSubtab {
     pub(super) const ALL: [MissionSubtab; 5] = [
         MissionSubtab::Plan,
-        MissionSubtab::Tasks,
+        MissionSubtab::Timeline,
+        MissionSubtab::Schedules,
         MissionSubtab::Gate,
-        MissionSubtab::TimeTravel,
         MissionSubtab::Artifacts,
     ];
 
     pub(super) fn index(self) -> usize {
         match self {
             MissionSubtab::Plan => 0,
-            MissionSubtab::Tasks => 1,
-            MissionSubtab::Gate => 2,
-            MissionSubtab::TimeTravel => 3,
+            MissionSubtab::Timeline => 1,
+            MissionSubtab::Schedules => 2,
+            MissionSubtab::Gate => 3,
             MissionSubtab::Artifacts => 4,
         }
     }
@@ -170,9 +171,9 @@ impl MissionSubtab {
     pub(super) fn label(self) -> &'static str {
         match self {
             MissionSubtab::Plan => "Plan & Waves",
-            MissionSubtab::Tasks => "Swarm Tasks",
+            MissionSubtab::Timeline => "Timeline",
+            MissionSubtab::Schedules => "Schedules",
             MissionSubtab::Gate => "Gate",
-            MissionSubtab::TimeTravel => "Time Travel",
             MissionSubtab::Artifacts => "Artifacts",
         }
     }
@@ -213,6 +214,26 @@ impl VisualizerMode {
             VisualizerMode::CratesAndModules => "Dependencies",
             VisualizerMode::Features => "Features",
             VisualizerMode::NucleusGraph => "Nucleus Graph",
+        }
+    }
+}
+
+/// Sub-mode inside [`RightRailTab::FileTree`]: workspace directory browser or
+/// full-text / regex workspace code search (`Ctrl+Shift+F`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum FileTreeMode {
+    #[default]
+    Files,
+    Search,
+}
+
+impl FileTreeMode {
+    pub(super) const ALL: [FileTreeMode; 2] = [FileTreeMode::Files, FileTreeMode::Search];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            FileTreeMode::Files => "Files",
+            FileTreeMode::Search => "Search",
         }
     }
 }
@@ -372,13 +393,16 @@ mod tests {
         assert_eq!(MissionSubtab::ALL.len(), 5);
         assert_eq!(MissionSubtab::default(), MissionSubtab::Plan);
         assert_eq!(MissionSubtab::from_index(0), MissionSubtab::Plan);
-        assert_eq!(MissionSubtab::from_index(1), MissionSubtab::Tasks);
-        assert_eq!(MissionSubtab::from_index(2), MissionSubtab::Gate);
-        assert_eq!(MissionSubtab::from_index(3), MissionSubtab::TimeTravel);
+        assert_eq!(MissionSubtab::from_index(1), MissionSubtab::Timeline);
+        assert_eq!(MissionSubtab::from_index(2), MissionSubtab::Schedules);
+        assert_eq!(MissionSubtab::from_index(3), MissionSubtab::Gate);
         assert_eq!(MissionSubtab::from_index(4), MissionSubtab::Artifacts);
+        assert_eq!(MissionSubtab::Plan.label(), "Plan & Waves");
+        assert_eq!(MissionSubtab::Timeline.label(), "Timeline");
+        assert_eq!(MissionSubtab::Schedules.label(), "Schedules");
         assert_eq!(MissionSubtab::Gate.label(), "Gate");
-        assert_eq!(MissionSubtab::TimeTravel.label(), "Time Travel");
         assert_eq!(MissionSubtab::Artifacts.label(), "Artifacts");
+        assert_eq!(MissionSubtab::from_index(99), MissionSubtab::Plan);
         assert_eq!(GitSubtab::from_index(2), GitSubtab::Changes);
     }
 

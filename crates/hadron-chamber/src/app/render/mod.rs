@@ -7,8 +7,7 @@ use super::*;
 
 mod titlebar;
 mod roster;
-// `pub(crate)` only so `widgets::task_row` can reuse `chat::format_duration` rather
-// than growing a second copy of it.
+// `pub(crate)` so `roster`, `timeline`, and `visualizer` reuse `chat::format_duration`.
 pub(crate) mod chat;
 mod terminal;
 mod git;
@@ -24,7 +23,7 @@ pub(super) mod dag_visualizer;
 pub(crate) mod pty_grid;
 mod flamechart;
 pub(super) mod diff_inspector;
-mod scrubber;
+pub(super) mod schedules;
 mod artifacts;
 pub mod split_canvas;
 pub mod diff_steering;
@@ -33,6 +32,7 @@ pub mod canvas;
 pub mod nucleus_graph;
 pub mod selector;
 pub(super) mod gate_explorer;
+mod timeline;
 
 pub use gpui_component::scroll::ScrollableElement;
 
@@ -168,6 +168,9 @@ impl Render for Chamber {
             .on_action(cx.listener(|this, _: &ToggleFocus, window, cx| this.toggle_focus(window, cx)))
             .on_action(cx.listener(|this, _: &FocusChat, window, cx| this.focus_chat_input(window, cx)))
             .on_action(cx.listener(|this, _: &FindInView, window, cx| this.find_in_view(window, cx)))
+            .on_action(cx.listener(|this, _: &FocusWorkspaceSearch, window, cx| {
+                this.focus_workspace_search(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.handle_escape_dismiss(window, cx)))
             .on_action(
                 cx.listener(|this, _: &ToggleProcessManager, _, cx| this.toggle_process_manager(cx)),

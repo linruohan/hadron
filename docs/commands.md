@@ -62,6 +62,7 @@ Skill commands post a message carrying canonical triggers so the Gluon engine au
 | `/release` | `/release` | Execute repository release workflow strictly following `.hadron/nucleus/release.md`. | `/release` |
 | `/review` | `/review [@Quark]` | Request peer review on active branch before merge gate. | `/review @Quark` |
 | `/add-skill` | `/add-skill <name>` | Add a custom skill from file (`@path/to/file.md`) or paste content. | `/add-skill @skills/lint.md` |
+| `/template` | `/template [list\|show <slug>\|save [--global] <slug> <body>\|delete [--global] <slug>\|use <slug> [key=val ...]]` | Manage and run reusable prompt templates stored in `.hadron/templates/` (repo override) and `~/.hadron/templates/` (global), supporting YAML front-matter (`description`, `target`, `vars`) and `{{var}}`/`{{var\|default}}` substitution. | `/template use sec-audit branch=main` |
 
 ---
 
@@ -138,13 +139,14 @@ Skill commands post a message carrying canonical triggers so the Gluon engine au
 | `/health` | `/health` | Show daemon PID, process state, build stamp, repo root, and active worktree count. | `/health` |
 | `/status` | `/status [@Quark]` | Show status (permission mode, session tokens, quota, branch state). | `/status @Quark` |
 | `/stats` | `/stats` | Switch to telemetry and token spend statistics tab. | `/stats` |
-| `/eval` | `/eval [--recent <N> \| <N>]` | Run offline trajectory evaluation over the current field or active + up to `N` (`1..=50`) recent archived sessions and post a non-waking health, turn/gate latency (p50/p90/max), & reliability summary. | `/eval --recent 5` |
+| `/eval` | `/eval [--recent <N> \| --trend [N] \| <N>]` | Run offline trajectory evaluation over the current field, active + up to `N` (`1..=50`) recent archived sessions, or a multi-session trend table + deltas (`--trend [N]`, default `5`) and post a non-waking health, latency, & reliability summary. | `/eval --trend 5` |
 | `/spend` | `/spend [@Quark] [window]` | Show spend per seat over window (`today`, `week`, `all`). | `/spend @Quark week` |
+| `/budget` | `/budget [status \| <usd> \| warn <pct> \| clear]` | View or configure the active session USD cost budget cap and warning alert threshold (`team.json` `max_session_cost_usd` / `cost_warning_pct`); pauses non-override Gluon dispatches when reached. | `/budget 10.00` |
 | `/sessions` | `/sessions` | List archived sessions with explicit or deterministically inferred titles and timestamps. | `/sessions` |
 | `/rename` | `/rename <name>` | Explicitly name or rename the active session (takes precedence over automatic session naming). | `/rename router-refactor` |
 | `/resume` | `/resume [id]` | Reopen an archived session as the live active session. | `/resume router-refactor` |
 | `/fork-field` | `/fork-field <event_id>` | Fork a resumable archived session from a historical event ULID (or unique prefix) under `.hadron/sessions/<fork_id>/` with an explicit session name. | `/fork-field 01J8...` |
-| `/replay` | `/replay [event_id \| live]` | Scrub `Mission > Time Travel` to a historical event ULID (or jump back to `live`). | `/replay 01J8...` |
+| `/replay` | `/replay [event_id \| live]` | Scrub `Mission > Timeline` to a historical event ULID (or jump back to `live`). | `/replay 01J8...` |
 | `/export` | `/export [id]` | Export the current session transcript as Markdown. | `/export` |
 | `/find` (alias `/search`) | `/find <query>` | Filter chat messages live in place via the non-clobbering inline Chat Find bar (`Ctrl+F` / `Cmd+F`) with role filter chips (`All`, `Human`, `Quarks`, `Errors`) and one-click **Clear filters** recovery (`Esc` resets without writing a field event). | `/find merge gate` |
 | `/clear` | `/clear [--soft \| --keep-context]` | Stamp/refine an inferred session title if not manually named, archive, and clear the current chat history (supports `--soft` and `--keep-context`). | `/clear` |

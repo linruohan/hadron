@@ -23,6 +23,62 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.11",
+        date: Some("2026-12-19"),
+        added: &[
+            "Unified Mission > Timeline with Time Travel, Zoom/Pan & Handoffs (hadron-chamber): Folded Time Travel and Swarm Tasks into Mission > Timeline with Swimlanes | Tasks toggle, 5-level zoom (All/30m/10m/5m/2m), pan/step controls, 16-bucket minimap scrubber, @from -> @to handoff links and inspector pills, scrollable Markdown preview, Jump to Message, and off-thread Fork Here",
+            "Dedicated Mission > Schedules Subtab (hadron-chamber): Extracted app/render/schedules.rs as a dedicated display-only Scheduled Tasks view with KPI pills, semantic due/overdue/missing-task badges, SSOT chip_button + vector icons, missed-policy tags, empty-state CTA, and off-thread Run Now / Enable / Disable actions",
+        ],
+        changed: &[
+            "Consolidated Mission Subtabs 6 -> 5 & Repointed /replay (hadron-chamber, docs): Narrowed MissionSubtab to Plan & Waves, Timeline, Schedules, Gate, and Artifacts, moved live task counts to Timeline, added due/active badges to Schedules, repointed /replay to Mission > Timeline, and deleted obsolete render/scrubber.rs",
+        ],
+        fixed: &[
+            "Absent ACP Usage Telemetry (hadron-chamber): Omitted absent Option<u32> ACP spend fields in Timeline inspector telemetry instead of rendering fabricated zeros",
+        ],
+    },
+    Release {
+        version: "0.34.10",
+        date: Some("2026-12-19"),
+        added: &[
+            "Mission > Timeline Visual Craft, Filters & Tooltips (hadron-chamber): Added All | Live | Issues status filter pills, hairline vertical axis gridlines, live Now playhead line and axis dot, rich hover tooltips on every turn and merge-gate bar, contrast-adaptive wide gate micro-labels, and per-lane compact duration and token subtitles",
+            "SSOT Adaptive Contrast & Unified Compact Search Chrome (hadron-chamber): Promoted theme::contrast_foreground_for_bg across Chamber theme tokens, Timeline (with blend_rgba track compositing), and Time Travel, and unified compact_search_row and search_clear_button across File Tree, Code Search, Mission, Chat, Log, Git, and Visualizer",
+        ],
+        changed: &[],
+        fixed: &[
+            "Workspace Code Search Multi-Character Staleness & Preview Polish (hadron-chamber): Added 160ms typing debounce, atomic cooperative walk cancellation, binary-extension pre-filtering, honest stale-query loading state, Escape dismissal, clickable/collapsible file groups with muted directory prefixes, single-line prefix clipping, and Match context query highlighting",
+            "Inline File Tree Sub-Tabs & Slim Active Search Borders (hadron-chamber): Made widgets::capsule_tab_pill inline flex so Files/Search icon, label, and match badge stay on one row, disabled gpui-component's 3px focus_ring halo to leave a crisp 1px active ring across dark and Daylight Paper themes, and right-aligned Stats > Swarm Eval trend numeric columns",
+        ],
+    },
+    Release {
+        version: "0.34.9",
+        date: Some("2026-12-19"),
+        added: &[
+            "Workspace Global Code Search (hadron-chamber): Added jailed off-thread content search with Files | Search toggle, Ctrl+Shift+F / Cmd+Shift+F shortcut, literal and 1 MiB-capped regex matching, case sensitivity, binary/symlink/skip-dir guards, and click-to-open-at-line preview highlighting",
+            "Swarm Execution Timeline (hadron-chamber): Added Mission > Timeline horizontal swimlane Gantt chart built strictly from in-memory events with All / 30m / 10m zoom presets, peak concurrency and overlap KPIs, Merge Gate lane, and click-to-inspect Jump to Message",
+            "Reusable Prompt Templates & /template (hadron-lattice, hadron-chamber): Added .hadron/templates/ (repo override) and ~/.hadron/templates/ (global) prompt macros with YAML front-matter, strict slug validation, atomic writes, {{var}} / {{var|default}} substitution, and off-thread /template list|show|save|delete|use",
+            "Session USD Cost Budget Guardrails & /budget (hadron-lattice, hadron-gluon, hadron-chamber): Added max_session_cost_usd and cost_warning_pct in team config, live Gluon warning and cap-pause guardrails with --override-budget support, /budget command, and a theme-tokenized Stats cost budget meter",
+            "Merge-Gate Intelligence, eval --trend --check & Swarm Eval Trend UI (hadron-gatekeeper, hadron-gluon, hadron-chamber): Hardened TestFailureMinimizer for UTF-8 and compiler errors and wired it into red-gate handbacks with per-stage gate timing, added eval --trend --check regression thresholds, Chamber /eval --trend [N], and the Stats > Swarm Eval sparkline and history table",
+        ],
+        changed: &[
+            "SSOT Source-Guard Migration & Patch Update (hadron-chamber, deps): Migrated the remaining 15 manual cfg-test split guards across render modules onto shared widgets helpers and updated notify to 9.0.1",
+        ],
+        fixed: &[],
+    },
+    Release {
+        version: "0.34.8",
+        date: Some("2026-12-19"),
+        added: &[
+            "Adaptive Git Graph Layout, Scope Tabs & UI Refresh (hadron-chamber): Replaced whole-history max lane width with per-row adaptive sliding-window gutters (and 1-lane dot gutters during search), added All/Current/First-parent scope tabs and Snapshots toggle excluding internal refs, monotonic GraphLoadTicket sequencing, hollow merge dots, HEAD halo, responsive narrow-pane column shedding, aligned expanded panels, and unborn 0-commit repo handling",
+            "Multi-Session Trajectory Trends (hadron-gluon, hadron-chamber): Added hadron eval --trend [N] (and hadron-gluon eval --trend [N]) comparing the latest N sessions with per-session metrics, latest-vs-previous deltas, and consistent JSON output",
+            "CI RustSec Security Audit Gate (ci, deps): Added a read-only security-audit cargo-audit job to CI, aligned hadron-forge-mcp base64 to 0.22, and applied compatible Cargo.lock patch updates (async-io 2.7.0, block-buffer 0.12.3, rangemap 1.10.0, smallvec 1.16.7)",
+        ],
+        changed: &[],
+        fixed: &[
+            "Gatekeeper Liveness Splits & Hunk Header Parsing (hadron-gatekeeper): Scoped cross-file pub removal matching in liveness.rs by crate bucket so intra-crate splits do not trigger false advisories while cross-crate additions stay audited, and tracked hunk state so lines starting with --- or +++ inside hunks are not parsed as file headers",
+            "Chamber Test Scoping & Syntax-Aware Source Guards (hadron-chamber): Test-scoped parse_dependabot_alerts_json, unified include_str! source guards on widgets.rs comment and string stripping with UTF-8 line-aligned slicing, and replaced prod_code_slice truncation with syntax-aware cfg(test) item masking",
+        ],
+    },
+    Release {
         version: "0.34.7",
         date: Some("2026-12-18"),
         added: &[],
