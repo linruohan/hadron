@@ -2111,3 +2111,161 @@ fn deserializes_legacy_v1_report_without_breakdown_maps() {
     assert!(!serialized.contains("liveness_advisory_symbols"));
     assert!(!serialized.contains("evidence_advisory_reasons"));
 }
+
+#[test]
+fn check_binary_drift_handles_alignment_mismatch_and_unknown_inputs() {
+    // Aligned version and SHA -> None.
+    assert_eq!(
+        check_binary_drift(Some("d97bdce3"), Some("d97bdce3"), "0.34.11", Some("0.34.11")),
+        None
+    );
+    // Short vs full SHA prefix match (case-insensitive) -> None.
+    assert_eq!(
+        check_binary_drift(
+            Some("d97bdce3"),
+            Some("D97BDCE3abcdef123456"),
+            "0.34.11",
+            Some("v0.34.11")
+        ),
+        None
+    );
+    // Unknown SHA or unavailable git with matching versions -> graceful None.
+    assert_eq!(
+        check_binary_drift(Some("unknown"), Some("d97bdce3"), "0.34.11", Some("0.34.11")),
+        None
+    );
+    assert_eq!(
+        check_binary_drift(Some("d97bdce3"), None, "0.34.11", None),
+        None
+    );
+    assert_eq!(check_binary_drift(None, None, "0.34.11", None), None);
+
+    // SHA mismatch only -> Some with rebuild hint.
+    let sha_drift =
+        check_binary_drift(Some("d208e30f"), Some("d97bdce3"), "0.34.11", Some("0.34.11"))
+            .expect("sha drift must be reported");
+    assert!(sha_drift.sha_mismatch);
+    assert!(!sha_drift.version_mismatch);
+    let warn = sha_drift.to_markdown_warning();
+    assert!(warn.contains("v0.34.11 @ d208e30f"));
+    assert!(warn.contains("v0.34.11 @ d97bdce3"));
+    assert!(warn.contains(BINARY_DRIFT_REBUILD_HINT));
+
+    // Version + SHA mismatch -> Some flagging both.
+    let both = check_binary_drift(Some("d208e30f"), Some("d97bdce3"), "0.34.8", Some("0.34.11"))
+        .expect("version and sha drift must be reported");
+    assert!(both.sha_mismatch);
+    assert!(both.version_mismatch);
+    assert!(both.to_markdown_warning().contains("v0.34.8 @ d208e30f"));
+    assert!(both.to_markdown_warning().contains("v0.34.11 @ d97bdce3"));
+
+    // Version mismatch with git unavailable -> Some flagging version_mismatch only.
+    let ver_only = check_binary_drift(Some("unknown"), None, "0.34.8", Some("0.34.11"))
+        .expect("version drift must be reported");
+    assert!(!ver_only.sha_mismatch);
+    assert!(ver_only.version_mismatch);
+    assert!(ver_only.to_markdown_warning().contains(BINARY_DRIFT_REBUILD_HINT));
+}
+
+#[test]
+fn parse_workspace_version_reads_only_workspace_package_section() {
+    let toml = r#"
+[package]
+name = "other"
+version = "9.9.9"
+
+[workspace.package]
+edition = "2021"
+version = "0.34.11" # release version
+
+[workspace.dependencies]
+version = "1.2.3"
+"#;
+    assert_eq!(parse_workspace_version(toml).as_deref(), Some("0.34.11"));
+    assert_eq!(parse_workspace_version("[package]\nversion = \"1.0.0\"\n"), None);
+}
+
+#[test]
+fn detect_binary_drift_is_graceful_outside_git_repo() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(detect_binary_drift(dir.path()), None);
+}
+
+#[test]
+fn detect_binary_drift_skips_unrelated_git_repos() {
+    let dir = tempfile::tempdir().unwrap();
+    let run_git = |args: &[&str]| {
+        let mut cmd = hadron_lattice::wsl::git_command(dir.path());
+        cmd.args(args);
+        let out = hadron_lattice::sys::process::run_bounded(
+            cmd,
+            std::time::Duration::from_secs(5),
+            "test git",
+        )
+        .expect("git command should run");
+        assert!(out.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    std::fs::write(dir.path().join("README.md"), "hello\n").unwrap();
+    run_git(&["add", "README.md"]);
+    run_git(&["commit", "-q", "-m", "initial"]);
+
+    // Even with a real HEAD SHA that differs from HADRON_GLUON_BUILD_SHA, a
+    // non-Hadron repository must never report stale Hadron binary drift.
+    assert_eq!(detect_binary_drift(dir.path()), None);
+}
+
+#[test]
+fn eval_and_trend_reports_render_and_serialize_binary_drift_purely() {
+    let mut report = evaluate_field_events(&[], &[], &[]);
+    assert_eq!(report.binary_drift, None);
+
+    // Pure to_markdown() must NOT shell out to git or emit drift when binary_drift is None.
+    let clean_md = report.to_markdown();
+    assert!(!clean_md.contains("Stale `hadron-gluon` binary"));
+
+    // skip_serializing_if = "Option::is_none" omits binary_drift from baseline JSON.
+    let clean_json = report.to_json_pretty().expect("serialize eval report");
+    assert!(!clean_json.contains("binary_drift"));
+
+    // Backwards-compatible deserialization of legacy JSON without binary_drift.
+    let parsed_legacy: TrajectoryEvalReport =
+        serde_json::from_str(&clean_json).expect("deserialize legacy eval JSON");
+    assert_eq!(parsed_legacy.binary_drift, None);
+
+    // When attached, drift renders in Markdown and serializes in JSON.
+    let drift = check_binary_drift(Some("d208e30f"), Some("cd996d6e"), "0.34.8", Some("0.34.12"))
+        .expect("drift must be constructed");
+    report.binary_drift = Some(drift.clone());
+    let drift_md = report.to_markdown();
+    assert!(drift_md.contains("Stale `hadron-gluon` binary"));
+    assert!(drift_md.contains(BINARY_DRIFT_REBUILD_HINT));
+    let drift_json = report.to_json_pretty().expect("serialize eval report with drift");
+    let roundtrip: TrajectoryEvalReport =
+        serde_json::from_str(&drift_json).expect("roundtrip eval JSON with drift");
+    assert_eq!(roundtrip.binary_drift.as_ref(), Some(&drift));
+
+    // Same guarantees for TrajectoryTrendReport.
+    let mut trend = TrajectoryTrendReport {
+        schema_version: EVAL_SCHEMA_VERSION,
+        requested_sessions: 3,
+        sessions: vec![],
+        latest_vs_previous: None,
+        binary_drift: None,
+    };
+    assert!(!trend.to_markdown().contains("Stale `hadron-gluon` binary"));
+    let clean_trend_json = trend.to_json_pretty().expect("serialize trend report");
+    assert!(!clean_trend_json.contains("binary_drift"));
+    let parsed_trend_legacy: TrajectoryTrendReport =
+        serde_json::from_str(&clean_trend_json).expect("deserialize legacy trend JSON");
+    assert_eq!(parsed_trend_legacy.binary_drift, None);
+
+    trend.binary_drift = Some(drift.clone());
+    assert!(trend.to_markdown().contains(BINARY_DRIFT_REBUILD_HINT));
+    let drift_trend_json = trend.to_json_pretty().expect("serialize trend report with drift");
+    let trend_roundtrip: TrajectoryTrendReport =
+        serde_json::from_str(&drift_trend_json).expect("roundtrip trend JSON with drift");
+    assert_eq!(trend_roundtrip.binary_drift.as_ref(), Some(&drift));
+}

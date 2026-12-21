@@ -5,6 +5,109 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.17] - 2026-12-21
+
+### Security
+- **Bounded Backend Stream, Subprocess Stderr, LSP Header & Workspace Reads (`hadron-gluon`, `hadron-forge`, `hadron-chamber`)**:
+  - Bounded `statusline::run_shim` stdin reads (`read_bounded_stdin`, `256 KiB` cap via `.take(...)`), preserving exit-0 / `"hadron"` fallback behavior on oversized or invalid UTF-8 input.
+  - Closed the post-stat TOCTOU growth window in `scout.rs` (`read_bounded_scout_file`, `.take(MAX_SCOUT_FILE_BYTES + 1)`).
+  - Replaced unbounded CLI subprocess stderr buffering in `adapter/runner.rs` with `read_bounded_stderr_tail` (`256 KiB` rolling tail buffer draining the full pipe so children never block on full pipes while preserving recent quota/error diagnostics).
+  - Hardened `hadron-forge/src/lsp.rs::read_lsp_frame` with per-line header capping (`MAX_LSP_HEADER_LINE_BYTES = 16 KiB`), header count capping (`MAX_LSP_HEADERS = 64`), and explicit rejection of missing `Content-Length` or mid-header EOF.
+  - Bounded `hadron-chamber/src/sys.rs::read_workspace_file` (`MAX_WORKSPACE_FILE_BYTES = 8 MiB` via `File::open` + `.take(...)`) while preserving workspace path jailing.
+
+### Changed
+- **Automated `Unbounded Stream Read Guard` in Merge Gate (`hadron-gatekeeper`)**:
+  - Added `UnboundedStreamReadTracker` (`Unbounded Stream Read Guard`) to `InvariantLinter` blocking newly added unbounded `.read_to_end(` and `stdin().read_to_string(` calls in production Rust while permitting single-line, multi-line, context-line, and variable-bound `.take(limit)` chains and rejecting zero-argument `Option::take()` bypasses (`has_bounded_take`).
+
+### Fixed
+- **Bounded `field/poll` Pagination & Streaming Event Counting (`hadron-gluon`)**:
+  - Bounded `rpc_server/dispatcher.rs::poll_field_page_bounded` at `MAX_FIELD_POLL_READ_BYTES` (`8 MiB`), advancing `next_offset` strictly past complete events and returning `InvalidData` on oversized single lines instead of looping with zero progress.
+  - Replaced `field/poll`'s double whole-file `read_events().unwrap_or(0)` with a streaming `BufReader` line counter (`count_field_events`) that propagates I/O errors as JSON-RPC `-32000`.
+
+## [0.34.16] - 2026-12-21
+
+### Changed
+- **Compatible Dependency Upgrades (`deps`, `Cargo.lock`)**:
+  - Applied 8 compatible crate updates (`gpui-base`, `gpui-component`, `gpui-component-macros`, and `gpui-kit-assets` `1.0.0 → 1.1.0`; `tokio` `1.54.2 → 1.55.0`; `base62` `2.2.6 → 2.3.0`; `notify-rust` `4.19.0 → 4.19.1`; `ordered-stream` `0.2.0 → 0.2.1`) while preserving exact `=0.3.0` pins for `gpui`, `gpui_platform`, and `gpui_renderer_wgpu`.
+- **Workspace Home-Directory SSOT Consolidation (`hadron-gluon`, `hadron-gatekeeper`, `hadron-forge-mcp`, `hadron-chamber`)**:
+  - Consolidated remaining raw `HOME`/`USERPROFILE` environment lookups onto `hadron_lattice::user_home_dir()` and `user_hadron_dir()` across `engine/nucleus.rs`, `worktree.rs`, `adapter/cli_stream.rs`, `sandbox.rs`, `tools/semantic.rs`, `vcs/mod.rs`, and `sys.rs` while preserving `sandbox.rs`'s Linux `starts_with('/')` guard and Windows Cargo `%USERPROFILE%\.cargo` resolution.
+
+### Fixed
+- **ACP Registry Stale-Cache Precedence, Retryable Refresh & Cross-Platform Fallback (`hadron-gluon`)**:
+  - Emitted `HADRON_BUNDLED_ACP_REGISTRY_EPOCH` from `crates/hadron-gluon/build.rs` and added `bundled_registry_epoch()`, pure `select_registry_source()`, and bundle-aware `is_registry_cache_stale()` in `adapter/registry/loader.rs` so pre-upgrade `~/.hadron/acp_registry.json` caches and older Zed fallback copies never shadow newer bundled registry snapshots (preventing upgraded installs from serving withdrawn entries like `agoragentic-acp`).
+  - Replaced the permanent one-shot `REFRESH_STARTED` latch with a poison-resilient `Mutex<RefreshState>` (10-minute retry cooldown + RAII `InFlightGuard`), added `-f` (`-fsSL`) to `curl`, prevented refresh re-entrancy via `load_cached_registry_without_refresh()`, and made Zed fallback paths cross-platform across Linux, macOS, and Windows.
+- **Unquoted Command Sentence-Boundary Parsing (`hadron-gatekeeper`)**:
+  - Updated `claim_auditor::extract_unquoted_command_prefix` to stop at sentence-ending periods followed by whitespace or EOL while preserving file paths and globs (`tests/test_foo.py`, `go test ./...`, `pytest .`).
+
+## [0.34.15] - 2026-12-21
+
+### Security
+- **Upgraded `rmcp` to `3.16.0` (`hadron-forge-mcp`, `deps`)**:
+  - Upgraded `rmcp` (`2.2.0 → 3.16.0`) in `crates/hadron-forge-mcp/Cargo.toml` and `Cargo.lock` (retaining identical `["server", "transport-io", "macros"]` features with zero `<3.9.0` copies remaining), resolving RustSec advisories `RUSTSEC-2026-0457` and `RUSTSEC-2026-0462` and restoring green `security-audit` CI on `main`.
+
+### Changed
+- **Off-Thread ACP Wizard Catalogue Caching & Deduplicated Source-Guard Stripper (`hadron-chamber`, `hadron-gluon`)**:
+  - Extracted pure `QuarkKind::available_agents_from_registry(Option<&AcpRegistryData>)` in `crates/hadron-gluon/src/adapter/registry/mod.rs` and cached `cached_available_agents` on `Chamber` (seeded once from `bundled_registry()` and refreshed off-thread via `refresh_available_agents_in_background` on `cx.background_executor()` when opening Settings, `Providers`, or the Add Quark wizard) so `WizardState::PickPreset` never reads `~/.hadron/acp_registry.json` on the GPUI render thread.
+  - Deduplicated `theme.rs`'s comment/string stripper onto `crate::app::widgets::strip_comments_and_string_literals` (-175 lines) while preserving exact 1-based line numbers for source-guard diagnostics.
+- **Render-Thread ACP Registry Guard & Filtered-Test Claim Remediation (`hadron-gatekeeper`)**:
+  - Extended `InvariantLinter`'s `UI Render-Thread I/O Guard` (`has_sync_registry_io`) to block added production calls to `available_agents(`, `load_cached_registry(`, and `fetch_and_cache_registry(` in Chamber strict UI paths and UI methods outside `background_executor` closures while allowing pure `available_agents_from_registry(`.
+  - Hardened `claim_auditor` to extract unquoted test-runner commands, classify `--doc`-only and `-- --ignored` runs as narrowed scopes, populate `narrowed_scope` on pass claims even when `gate_command` is empty, and append explicit full-suite remediation guidance on narrowed/filtered pass claims and ledger scope mismatches.
+
+### Fixed
+- **Refreshed Bundled ACP Registry Snapshot & Removed Withdrawn `agoragentic-acp` (`hadron-gluon`, Issue #4)**:
+  - Refreshed `crates/hadron-gluon/src/adapter/registry/acp_registry.json` from the upstream ACP registry CDN (`39 → 46` agents), dropping the withdrawn `agoragentic-acp` (`agoragentic-mcp@1.3.0`) entry and adding upstream updates (`bob`, `gitlab-duo`, `kimchi`, `kimi-code`, `kiro`, `minimax-code`, `muse-code`, `opencode-v2`) with regression tests in both `hadron-gluon` and `hadron-chamber`.
+- **Cross-Platform Windows Home Paths & Interrupted-Turn Test Lost-Wakeup Race (`hadron-gluon`)**:
+  - Replaced raw `$HOME` lookups in `adapter/registry/loader.rs` (`cache_path`, `fallback_path`) and `worktree/build_cache.rs` with `hadron_lattice::{user_hadron_dir, user_home_dir}` (and `std::env::temp_dir().join(".hadron")` fallback) so Windows users read/write `%USERPROFILE%\.hadron\acp_registry.json` cleanly.
+  - Fixed a lost-wakeup race in `engine::tests::interrupted_turn_carries_wip_onto_resumed_branch_without_running_superseded_merge_gate` (`WipCarryQuark::excite`: reset `cancelled` before publishing `cwd`, check `cancelled` before `select!`, switch `notify_waiters()` to `notify_one()`, and widen timeout to `15s`) to eliminate the Windows CI timeout failure.
+
+## [0.34.14] - 2026-12-20
+
+### Changed
+- **Hadron Collider Ring H-Triad App Icon & Unified Cross-Platform Icon Packaging (`hadron-chamber`, `assets`, `packaging`)**:
+  - Replaced the legacy Bohr-atom app icon with the new machined Collider Ring `H` + glowing translucent 3-quark glass triad across `assets/hadron_app_icon.png` (`1024×1024` RGBA), multi-frame SSOT `crates/hadron-chamber/assets/hadron.ico` (`16/24/32/48/64/128/256px`), vector `assets/hadron.svg`, and macOS `assets/hadron.icns`, removing the duplicate root `assets/hadron.ico` and stale fallback in `crates/hadron-chamber/build.rs`.
+  - Embedded `hadron-mark.svg` (`HADRON_MARK_ICON`) into `ChamberAssets` for the Project Selector and About modal (keeping the top-left `3 line` app menu untouched) and added the app icon header to `README.md`.
+  - Fixed `assets/hadron.desktop` (`Exec=hadron`, `StartupWMClass=hadron`, `Icon=hadron`), set `WindowOptions.app_id: Some("hadron".into())` in `crates/hadron-chamber/src/app/mod.rs`, updated `install.sh` (+ `tests/test_install_script.sh`) to install Linux XDG icons and `.desktop` entries, and updated `.github/workflows/release.yml` to ship platform-native icons (`.ico` on Windows, `.svg`/`.png`/`.desktop` on Linux, `.icns` on macOS).
+
+### Fixed
+- **Restored Chat, Artifact & Log Text Drag-Selection & Copy-Paste (`hadron-chamber`)**:
+  - Memoized `widgets::github_syntax_theme()` in a bounded (cap 8) poison-tolerant cache keyed by `(is_dark, 18 packed RGBA tokens)` so `markdown_style()` returns the identical `Arc<HighlightTheme>` on every render frame; previously, per-frame JSON parsing produced a fresh `Arc` that missed `gpui-component 1.0`'s `Arc::ptr_eq` `shared_code_block_highlighter` cache and triggered `gpui-base 1.0` reflow clearing `selected_text()` on every draw.
+  - Added regression tests covering `Arc::ptr_eq` reuse across theme polarity switches and full chat-stack drag-selection, re-render retention, post-titlebar-click selection, and right-click `Copy Selected Text` while preserving `StuckSelectionGuard` and Windows `WindowControlArea` hit-testing.
+
+## [0.34.13] - 2026-12-20
+
+### Changed
+- **Window-Scoped `Mission > Timeline` KPIs & Inspector Close-Button Height Parity (`hadron-chamber`)**:
+  - Added `TimelineViewport::overlaps`, `TimelineWindowMetrics`, and `SwarmTimeline::metrics_for_viewport` (`model/timeline.rs`) wired into `timeline_kpi_strip` (`app/render/timeline.rs`) so `Turns`, `Peak Parallel`, `Avg Turn`, and `Gate Pass` dynamically reflect the active zoomed/panned time window (`All`, `30m`, `10m`, `5m`, `2m`, plus panned views) with clipped sweep-line concurrency (preventing boundary-grazing turns from inflating concurrency) and window-scope tooltips.
+  - Aligned `timeline-close-inspector` (`×`) height in `inspector_actions` to `TIMELINE_INSPECTOR_ACTION_H = 22.0` (`22×22` centered square matching `Jump to Message`, `Fork Here`, and the `Copy` wrapper) while preserving the compact smaller height of `<`, `>`, `+`, `-` timeline time-filter controls.
+- **Pure, Repo-Scoped `hadron-gluon eval` Binary Drift & `--json` Output (`hadron-gluon`)**:
+  - Added `#[serde(default, skip_serializing_if = "Option::is_none")] pub binary_drift: Option<BinaryDrift>` to `TrajectoryEvalReport` and `TrajectoryTrendReport` (`eval/mod.rs`), removed hidden `current_dir()` / `git rev-parse` calls from `to_markdown()`, and computed `binary_drift` once in `cli/eval.rs` scoped to `field_path`'s directory so both Markdown and `--json` outputs reflect the evaluated repo while keeping legacy JSON baselines 100% compatible.
+- **Comment- & String-Stripped `app/mod.rs` Source-Guard Tests (`hadron-chamber`)**:
+  - Migrated `every_reproject_call_goes_through_sync_view` and `chamber_new_source_uses_unified_deferred_startup_without_wsl_sync_branch` (`app/mod.rs`) to scan `widgets::prod_code_only` and assert the single production `self.reproject(` call lives inside `Chamber::sync_view`.
+
+### Fixed
+- **Whitespace-Trimmed `AcpQuark::running_model()` (`hadron-gluon`)**:
+  - Normalized `AcpQuark::running_model()` (`adapter/acp/mod.rs`) to trim surrounding whitespace and return `None` for blank strings consistently with `resolved_turn_model()`.
+
+## [0.34.12] - 2026-12-20
+
+### Added
+- **Zero-Cargo `text::COMMANDS` ↔ `docs/commands.md` Parity Guard (`hadron-gatekeeper`)**:
+  - Added `CommandsDocsParityGuard` (`CommandsDocsParityTracker` in `invariant_linter/{mod,guards}.rs`) to flag newly added or `listed: false → true` flipped `Command` entries in `crates/hadron-chamber/src/text.rs` whenever `docs/commands.md` is not updated in the same diff, while ignoring in-place gloss edits, unlisted aliases, and `#[cfg(test)]` helpers.
+- **Stale Binary Drift Warning in `hadron-gluon eval` (`hadron-gluon`)**:
+  - Added `BinaryDrift`, `check_binary_drift`, `parse_workspace_version`, and `detect_binary_drift` (`eval/mod.rs`) wired into both `TrajectoryEvalReport::to_markdown` and `TrajectoryTrendReport::to_markdown`, surfacing a concise rebuild warning (`cargo build -p hadron-gluon --bin hadron-gluon`) when the running binary lags behind a Hadron checkout's `HEAD` SHA or `[workspace.package]` version (and gracefully skipping non-Hadron git repos or unavailable `git`).
+
+### Changed
+- **Flexing `Mission > Timeline` Inspector Card, Render-Frame Caching & Dead-Code Cleanup (`hadron-chamber`)**:
+  - Upgraded `timeline-inspector-card` (`Turn` / `Gate` / `Event` with body) and `inspector_markdown_preview` (`app/render/timeline.rs`) to flex cleanly into all leftover bottom space on a persistent `timeline_inspector_scroll` (resetting to top when selection changes or on `/replay` via `set_timeline_selection`) with an SSOT `Copy` action, uncapped `Swimlanes`/`Tasks` height when no item is selected, and added content-fitted `timeline_body_max_h` clamping when the inspector is open.
+  - Added `CachedSwarmTimeline` (`RefCell` cache cleared in `clear_projection_caches`) with `compute_timeline_cache_key` and in-place `refresh_live_end_timestamps` so steady-state frames avoid re-projecting and re-parsing plan tasks, and removed unused `Chamber::breadcrumb_bar` (`app/render/breadcrumb.rs`) for zero workspace compiler warnings.
+- **SSOT `GATE_HANDBACK_MARKER` & Compatible Dependency Refresh (`hadron-lattice`, `hadron-gluon`, `hadron-chamber`, `deps`)**:
+  - Promoted `GATE_HANDBACK_MARKER` to `hadron-lattice` (`event/mod.rs`, re-exported at crate root), replacing duplicate definitions in `hadron-gluon/src/engine/merge.rs` and `hadron-chamber/src/app/render/chat.rs` and removing the cross-crate `include_str!` guard test.
+  - Applied compatible `Cargo.lock` refreshes (`libc 0.2.191 → 0.2.192`, `zbus` / `zbus_macros 6.7.0 → 6.8.0`, adding transitive `zoter 0.3.0`) while keeping exact-pinned `gpui =0.3.0` and breaking major dependencies unchanged.
+
+### Fixed
+- **Live ACP Model Attribution into `Usage.model` & Cost Guardrails (`hadron-gluon`)**:
+  - Added `AcpQuark::resolved_turn_model()` (`adapter/acp/mod.rs`, `session.rs`) preferring non-blank `running_model()` with fallback to the configured seat model and wired it into `Usage.model` so live ACP turns flow accurate model attribution into `Usage::cost_usd()`, `/budget` guardrails, and Stats telemetry.
+
 ## [0.34.11] - 2026-12-19
 
 ### Added

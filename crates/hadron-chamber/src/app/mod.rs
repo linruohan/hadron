@@ -217,6 +217,8 @@ use providers::{
 };
 
 mod widgets;
+#[cfg(test)]
+pub(crate) use widgets::strip_comments_and_string_literals;
 use widgets::{
     control_button, drag_region, effective_presence_state, effort_tag, empty_hint,
     fallback_pick_image, format_num, frame_corner_radii, kv_row, log_row,
@@ -354,6 +356,26 @@ pub(super) struct CachedPlanDag {
     pub landed_commits: std::collections::HashSet<String>,
     pub progress: (usize, usize, usize, Vec<(String, mentions::StepStatus)>),
     pub task_groups: Vec<(String, Vec<(String, mentions::StepStatus)>)>,
+}
+
+/// Fingerprint of every in-memory Chamber input to `render::timeline::build_enriched_timeline`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::app) struct TimelineCacheKey {
+    pub events_len: usize,
+    pub last_event_id: Option<hadron_lattice::Ulid>,
+    pub messages_len: usize,
+    pub gate_activities_hash: u64,
+    pub active_plan_hash: u64,
+    pub research_titles_len: usize,
+    pub research_titles_hash: u64,
+}
+
+/// Cached enriched `SwarmTimeline` projection held in `Chamber::cached_swarm_timeline` so
+/// 100ms/500ms live ticks do not re-project events or re-parse plan Markdown on steady frames.
+#[derive(Debug, Clone)]
+pub(in crate::app) struct CachedSwarmTimeline {
+    pub key: TimelineCacheKey,
+    pub timeline: crate::model::timeline::SwarmTimeline,
 }
 
 pub(super) struct TerminalTab {
@@ -555,6 +577,8 @@ struct Chamber {
     pub(in crate::app) timeline_scrub: Option<chrono::DateTime<chrono::Utc>>,
     pub(in crate::app) timeline_scroll: ScrollHandle,
     pub(in crate::app) timeline_list_scroll: ScrollHandle,
+    pub(in crate::app) timeline_inspector_scroll: ScrollHandle,
+    pub(in crate::app) cached_swarm_timeline: std::cell::RefCell<Option<CachedSwarmTimeline>>,
     pub(in crate::app) gate_streams:
         std::collections::BTreeMap<String, render::gate_explorer::QuarkGateStream>,
     pub(in crate::app) selected_gate_quark: Option<String>,
@@ -836,6 +860,10 @@ struct Chamber {
     _window_activation_sub: Subscription,
     _settings_subs: Vec<Subscription>,
     providers: Vec<ConfiguredQuark>,
+    /// Cached merged add-quark catalogue (compiled presets + ACP registry),
+    /// seeded once from `bundled_registry()` and refreshed off-thread when opening
+    /// Settings or entering `WizardState::PickPreset`.
+    cached_available_agents: Vec<hadron_gluon::adapter::registry::CatalogueEntry>,
     wizard_state: WizardState,
     /// Offered-model probe for the ACP quark whose Settings are open — drives the model
     /// dropdown. `None` for a non-ACP target or before the first probe. See `providers`.
@@ -2522,6 +2550,8 @@ impl Chamber {
             timeline_scrub: None,
             timeline_scroll: ScrollHandle::new(),
             timeline_list_scroll: ScrollHandle::new(),
+            timeline_inspector_scroll: ScrollHandle::new(),
+            cached_swarm_timeline: std::cell::RefCell::new(None),
             gate_streams: std::collections::BTreeMap::new(),
             selected_gate_quark: None,
             gate_test_filter: render::gate_explorer::GateTestFilter::All,
@@ -2673,6 +2703,10 @@ impl Chamber {
             _window_activation_sub,
             _settings_subs,
             providers,
+            cached_available_agents:
+                hadron_gluon::adapter::registry::QuarkKind::available_agents_from_registry(
+                    hadron_gluon::adapter::registry::loader::bundled_registry().as_ref(),
+                ),
             wizard_state: WizardState::None,
             acp_model_probe: None,
             acp_probe_seq: 0,
@@ -3743,6 +3777,7 @@ pub fn run(field_path: Option<String>, chamber_lock_file: Option<std::fs::File>)
         }
 
         let window_options = WindowOptions {
+            app_id: Some("hadron".into()),
             titlebar: Some(gpui::TitlebarOptions {
                 title: Some("Hadron".into()),
                 ..TitleBar::title_bar_options()
@@ -3821,9 +3856,9 @@ mod tests {
     /// (see `sync-view-log-list-state-ssot`). `Chamber::sync_view` is the one place
     /// allowed to call it; everything else must call `sync_view` instead. A hand-written
     /// allowlist of "already fixed" call sites would not catch a *new* one added later —
-    /// exactly the class of bug this guards — so this scans the real source text of
-    /// every file that used to hold a bare call, via `include_str!` (this file, `mod.rs`,
-    /// is deliberately NOT one of them, so the search needle below can't match itself).
+    /// exactly the class of bug this guards — so this scans the comment-, string-, and
+    /// `#[cfg(test)]`-stripped production source of every file that used to hold a bare
+    /// call via `crate::app::widgets::prod_code_only`.
     #[test]
     fn every_reproject_call_goes_through_sync_view() {
         let files: &[(&str, &str)] = &[
@@ -3837,12 +3872,30 @@ mod tests {
             ("input.rs", include_str!("input.rs")),
         ];
         let needle = ["self", ".reproject("].concat();
-        let total: usize = files.iter().map(|(_, text)| text.matches(&needle).count()).sum();
+        let mut total = 0usize;
+        let mut actions_mod_prod = String::new();
+        for (name, text) in files {
+            let prod = crate::app::widgets::prod_code_only(text);
+            total += prod.matches(&needle).count();
+            if *name == "actions/mod.rs" {
+                actions_mod_prod = prod;
+            }
+        }
         assert_eq!(
             total, 1,
             "expected exactly one `self.reproject(` call (inside Chamber::sync_view) \
-             across actions/{{mod,commands,sessions,team,eval_cmd,git_hooks}}.rs/reload.rs/input.rs, found {total} — \
-             a new or migrated call site must go through `sync_view` instead"
+             across production code in actions/{{mod,commands,sessions,team,eval_cmd,git_hooks}}.rs/reload.rs/input.rs, \
+             found {total} — a new or migrated call site must go through `sync_view` instead"
+        );
+        let sync_view_fn = actions_mod_prod
+            .split("pub(super) fn sync_view(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n    pub(super) fn ").next())
+            .expect("Chamber::sync_view section in actions/mod.rs");
+        assert_eq!(
+            sync_view_fn.matches(&needle).count(),
+            1,
+            "the single production `self.reproject(` call must live inside Chamber::sync_view"
         );
     }
 
@@ -4246,7 +4299,7 @@ mod tests {
 
     #[test]
     fn chamber_new_source_uses_unified_deferred_startup_without_wsl_sync_branch() {
-        let mod_src = include_str!("mod.rs");
+        let mod_src = crate::app::widgets::prod_code_only(include_str!("mod.rs"));
         let new_fn = mod_src
             .split("fn new(")
             .nth(1)

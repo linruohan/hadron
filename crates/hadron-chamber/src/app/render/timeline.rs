@@ -13,9 +13,142 @@ use crate::model::timeline::{
     TimelineViewport, TimelineZoom, TIMELINE_LIST_WINDOW_SIZE,
 };
 use gpui_component::ActiveTheme;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 /// Fixed width of the left swimlane label column (shared by axis row, quark lanes, and gate lane).
 const LANE_LABEL_WIDTH_PX: f32 = 140.0;
+
+/// Uniform height (px) for action buttons in the Timeline inspector header
+/// (`Jump to Message`, `Fork Here`, and the square `×` close button) so the
+/// icon-only close chip matches its text-labeled siblings while leaving the
+/// compact `<`, `>`, `+`, `-` time-filter buttons untouched.
+pub(crate) const TIMELINE_INSPECTOR_ACTION_H: f32 = 22.0;
+
+/// Content-fitted height bounds for the upper Timeline pane while `timeline-inspector-card` is open.
+const TIMELINE_SWIMLANES_MIN_H: f32 = 140.0;
+const TIMELINE_SWIMLANES_MAX_H: f32 = 340.0;
+const TIMELINE_TASKS_MIN_H: f32 = 140.0;
+const TIMELINE_TASKS_MAX_H: f32 = 320.0;
+
+/// Compute the compact upper-pane max height (px) when `timeline-inspector-card` is open so
+/// small sessions never waste blank vertical space inside Swimlanes/Tasks while larger sessions
+/// stay scrollable and leave the remaining bottom space for the flexing inspector description.
+pub(crate) fn timeline_body_max_h(
+    view_mode: TimelineViewMode,
+    lane_count: usize,
+    has_gates: bool,
+    visible_task_rows: usize,
+) -> f32 {
+    match view_mode {
+        TimelineViewMode::Swimlanes => {
+            let axis_h = 30.0;
+            let lanes_h = (lane_count as f32) * 50.0;
+            let gate_h = if has_gates { 44.0 } else { 0.0 };
+            let chrome_h = 26.0;
+            (chrome_h + axis_h + lanes_h + gate_h)
+                .clamp(TIMELINE_SWIMLANES_MIN_H, TIMELINE_SWIMLANES_MAX_H)
+        }
+        TimelineViewMode::Tasks => {
+            let rows_h = (visible_task_rows as f32) * 68.0;
+            let chrome_h = 26.0;
+            (chrome_h + rows_h).clamp(TIMELINE_TASKS_MIN_H, TIMELINE_TASKS_MAX_H)
+        }
+    }
+}
+
+pub(crate) fn compute_timeline_cache_key(
+    events: &[hadron_lattice::Event],
+    messages_len: usize,
+    gate_activities: &[hadron_lattice::live::Activity],
+    active_plan_content: Option<&(String, String)>,
+    research_titles: &std::collections::HashMap<String, Option<String>>,
+) -> TimelineCacheKey {
+    let mut gate_hasher = DefaultHasher::new();
+    gate_activities.len().hash(&mut gate_hasher);
+    for act in gate_activities {
+        act.quark.as_str().hash(&mut gate_hasher);
+        act.started
+            .map(|t| t.timestamp_millis())
+            .hash(&mut gate_hasher);
+        act.at.timestamp_millis().hash(&mut gate_hasher);
+        act.detail.hash(&mut gate_hasher);
+    }
+
+    let mut plan_hasher = DefaultHasher::new();
+    if let Some((path, content)) = active_plan_content {
+        1u8.hash(&mut plan_hasher);
+        path.hash(&mut plan_hasher);
+        content.len().hash(&mut plan_hasher);
+        content.hash(&mut plan_hasher);
+    } else {
+        0u8.hash(&mut plan_hasher);
+    }
+
+    // Order-independent XOR fold so HashMap iteration order never causes spurious cache misses.
+    let mut research_xor = 0u64;
+    for (k, v) in research_titles {
+        let mut h = DefaultHasher::new();
+        k.hash(&mut h);
+        v.hash(&mut h);
+        research_xor ^= h.finish();
+    }
+
+    TimelineCacheKey {
+        events_len: events.len(),
+        last_event_id: events.last().map(|e| e.id),
+        messages_len,
+        gate_activities_hash: gate_hasher.finish(),
+        active_plan_hash: plan_hasher.finish(),
+        research_titles_len: research_titles.len(),
+        research_titles_hash: research_xor,
+    }
+}
+
+/// Advance live running turn & gate end timestamps on a cached `SwarmTimeline` without
+/// re-projecting history or re-parsing plan Markdown.
+pub(crate) fn refresh_live_end_timestamps(
+    timeline: &mut SwarmTimeline,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    if timeline.running_turns == 0 && timeline.gate_running == 0 {
+        return;
+    }
+
+    let mut terminal_count = 0usize;
+    let mut all_dur_sum = 0.0f64;
+    let mut total_turns = 0usize;
+
+    for lane in &mut timeline.lanes {
+        let mut lane_dur = 0.0f64;
+        for span in &mut lane.spans {
+            if span.status == TimelineSpanStatus::Running {
+                span.end = now.max(span.start);
+            } else {
+                terminal_count += 1;
+            }
+            let d = span.duration_secs();
+            lane_dur += d;
+            all_dur_sum += d;
+            total_turns += 1;
+        }
+        if lane.active_turns > 0 {
+            lane.total_duration_secs = lane_dur;
+        }
+    }
+
+    for gate in &mut timeline.gate_spans {
+        if gate.outcome == GateRunOutcome::Running {
+            gate.end = now.max(gate.start);
+        }
+    }
+
+    if terminal_count == 0 && total_turns > 0 {
+        timeline.avg_turn_duration_secs = Some(all_dur_sum / total_turns as f64);
+    }
+
+    timeline.session_end = Some(timeline.session_end.map_or(now, |end| end.max(now)));
+}
 
 /// Fixed number of clickable activity buckets rendered in the full-session minimap track
 /// so minimap cost stays O(1) regardless of session length.
@@ -253,6 +386,29 @@ pub(crate) fn gate_outcome_color(outcome: GateRunOutcome) -> gpui::Rgba {
     }
 }
 
+/// Concise scope tooltip describing whether KPI cards reflect a zoomed or panned window.
+/// Returns `None` for the full-session unpanned `All` view.
+pub(crate) fn format_kpi_scope_tooltip(
+    zoom: TimelineZoom,
+    is_panned: bool,
+    viewport: &TimelineViewport,
+) -> Option<String> {
+    if zoom == TimelineZoom::All && !is_panned {
+        return None;
+    }
+    let range = format!(
+        "{} – {}",
+        viewport.start.with_timezone(&chrono::Local).format("%H:%M:%S"),
+        viewport.end.with_timezone(&chrono::Local).format("%H:%M:%S"),
+    );
+    let scope = if is_panned {
+        format!("Panned {} window", zoom.label())
+    } else {
+        format!("Last {} window", zoom.label())
+    };
+    Some(format!("Scoped to {scope} ({range})"))
+}
+
 /// Compact human-readable duration (`<1s` -> `0.4s`, otherwise delegates to `chat::format_duration`).
 pub(crate) fn format_span_duration(secs: f64) -> String {
     if !secs.is_finite() || secs <= 0.0 {
@@ -266,8 +422,25 @@ pub(crate) fn format_span_duration(secs: f64) -> String {
 
 impl Chamber {
     /// Project the timeline strictly from in-memory Chamber state and apply
-    /// active plan / research retitling (zero disk I/O).
+    /// active plan / research retitling (zero disk I/O), reusing `cached_swarm_timeline`
+    /// across steady-state render ticks.
     fn build_enriched_timeline(&self, now: chrono::DateTime<chrono::Utc>) -> SwarmTimeline {
+        let key = compute_timeline_cache_key(
+            &self.events,
+            self.view.messages.len(),
+            &self.last_gate_activities,
+            self.cached_active_plan_content.as_ref(),
+            &self.cached_research_titles,
+        );
+
+        if let Some(cached) = self.cached_swarm_timeline.borrow().as_ref() {
+            if cached.key == key {
+                let mut timeline = cached.timeline.clone();
+                refresh_live_end_timestamps(&mut timeline, now);
+                return timeline;
+            }
+        }
+
         let mut timeline = project_swarm_timeline(
             &self.events,
             &self.view.messages,
@@ -286,7 +459,26 @@ impl Chamber {
                 timeline.retitle_from_research(named, title);
             }
         }
+        *self.cached_swarm_timeline.borrow_mut() = Some(CachedSwarmTimeline {
+            key,
+            timeline: timeline.clone(),
+        });
         timeline
+    }
+
+    /// Update `timeline_selected` + `timeline_scrub`, resetting the inspector preview scroll
+    /// back to the top whenever the user selects a different item.
+    pub(in crate::app) fn set_timeline_selection(
+        &mut self,
+        selection: TimelineSelection,
+        ts: chrono::DateTime<chrono::Utc>,
+    ) {
+        if self.timeline_selected != Some(selection) {
+            self.timeline_inspector_scroll
+                .set_offset(gpui::point(px(0.0), px(0.0)));
+        }
+        self.timeline_selected = Some(selection);
+        self.timeline_scrub = Some(ts);
     }
 
     /// Select a timeline item, place the scrub cursor at `ts`, and center a zoomed viewport on `ts`.
@@ -298,8 +490,7 @@ impl Chamber {
         cx: &mut Context<Self>,
     ) {
         let timeline = self.build_enriched_timeline(now);
-        self.timeline_selected = Some(selection);
-        self.timeline_scrub = Some(ts);
+        self.set_timeline_selection(selection, ts);
         self.timeline_pan_end = timeline.center_on_ts(self.timeline_zoom, ts, now);
         cx.notify();
     }
@@ -383,7 +574,7 @@ impl Chamber {
             &viewport,
             cx,
         );
-        let kpi_strip = self.timeline_kpi_strip(&timeline);
+        let kpi_strip = self.timeline_kpi_strip(&timeline, &viewport, zoom);
         let inspector = self.timeline_inspector_card(&timeline, cx);
 
         if timeline.is_empty() {
@@ -502,6 +693,7 @@ impl Chamber {
             _ => (None, None),
         };
 
+        let inspector_open = inspector.is_some();
         let body: gpui::AnyElement = match view_mode {
             TimelineViewMode::Swimlanes => {
                 let ticks = viewport.tick_labels(4, &chrono::Local);
@@ -547,17 +739,28 @@ impl Chamber {
                     ));
                 }
 
-                div()
+                let mut body_box = div()
                     .relative()
                     .flex_1()
-                    .min_h_0()
                     .w_full()
-                    .max_h(px(420.0))
                     .rounded_lg()
                     .bg(theme::bg_surface())
                     .border_1()
                     .border_color(theme::border())
-                    .p_2()
+                    .p_2();
+                if inspector_open {
+                    let cap = timeline_body_max_h(
+                        TimelineViewMode::Swimlanes,
+                        filtered_lanes.len(),
+                        !filtered_gates.is_empty(),
+                        0,
+                    );
+                    body_box = body_box.min_h(px(120.0)).max_h(px(cap));
+                } else {
+                    body_box = body_box.min_h_0();
+                }
+
+                body_box
                     .child(
                         div()
                             .id("swarm-timeline-scroll")
@@ -584,6 +787,7 @@ impl Chamber {
                     &filtered_lanes,
                     linked_upstream,
                     linked_downstream,
+                    inspector_open,
                     cx,
                 )
                 .into_any_element(),
@@ -1048,13 +1252,14 @@ impl Chamber {
                         let click_now = chrono::Utc::now();
                         let tl = this.build_enriched_timeline(click_now);
                         if let Some(target_ts) = tl.ts_at_session_fraction(frac, click_now) {
-                            this.timeline_scrub = Some(target_ts);
                             this.timeline_pan_end =
                                 tl.center_on_ts(this.timeline_zoom, target_ts, click_now);
                             if let Some((sel, _)) =
                                 tl.resolve_event_selection(&this.events, target_ts)
                             {
-                                this.timeline_selected = Some(sel);
+                                this.set_timeline_selection(sel, target_ts);
+                            } else {
+                                this.timeline_scrub = Some(target_ts);
                             }
                             cx.notify();
                         }
@@ -1116,24 +1321,33 @@ impl Chamber {
             .into_any_element()
     }
 
-    fn timeline_kpi_strip(&self, timeline: &SwarmTimeline) -> impl IntoElement {
-        let overlap_pct = (timeline.parallel_overlap_ratio * 100.0).round() as u32;
-        let avg_dur = timeline
+    fn timeline_kpi_strip(
+        &self,
+        timeline: &SwarmTimeline,
+        viewport: &TimelineViewport,
+        zoom: TimelineZoom,
+    ) -> impl IntoElement {
+        let metrics = timeline.metrics_for_viewport(viewport);
+        let scope_tip = format_kpi_scope_tooltip(zoom, self.timeline_pan_end.is_some(), viewport);
+        let overlap_pct = (metrics.parallel_overlap_ratio * 100.0).round() as u32;
+        let avg_dur = metrics
             .avg_turn_duration_secs
             .map(format_span_duration)
             .unwrap_or_else(|| "—".to_string());
-        let gate_rate = match timeline.gate_pass_rate_pct() {
+        let gate_rate = match metrics.gate_pass_rate_pct() {
             Some(pct) => format!(
                 "{pct:.0}% ({}/{})",
-                timeline.gate_passed,
-                timeline.gate_passed + timeline.gate_failed
+                metrics.gate_passed,
+                metrics.gate_passed + metrics.gate_failed
             ),
-            None if timeline.gate_running > 0 => format!("{} running", timeline.gate_running),
+            None if metrics.gate_running > 0 => format!("{} running", metrics.gate_running),
             None => "—".to_string(),
         };
 
-        let kpi = |label: &'static str, value: String, tone: gpui::Rgba| {
+        let kpi = |ix: usize, label: &'static str, value: String, tone: gpui::Rgba| {
+            let tip = scope_tip.clone();
             v_flex()
+                .id(("timeline-kpi", ix))
                 .flex_1()
                 .min_w(px(88.0))
                 .px_2p5()
@@ -1143,6 +1357,11 @@ impl Chamber {
                 .border_1()
                 .border_color(theme::border())
                 .gap_0p5()
+                .when_some(tip, |card, text| {
+                    card.tooltip(move |window, cx| {
+                        Tooltip::new(SharedString::from(text.clone())).build(window, cx)
+                    })
+                })
                 .child(
                     div()
                         .text_xs()
@@ -1158,9 +1377,9 @@ impl Chamber {
                 )
         };
 
-        let gate_tone = if timeline.gate_failed > 0 {
+        let gate_tone = if metrics.gate_failed > 0 {
             theme::warning()
-        } else if timeline.gate_passed > 0 {
+        } else if metrics.gate_passed > 0 {
             theme::success()
         } else {
             theme::text()
@@ -1171,18 +1390,19 @@ impl Chamber {
             .w_full()
             .gap_1p5()
             .flex_wrap()
-            .child(kpi("Turns", timeline.total_turns.to_string(), theme::text()))
+            .child(kpi(0, "Turns", metrics.total_turns.to_string(), theme::text()))
             .child(kpi(
+                1,
                 "Peak Parallel",
-                format!("{}× ({overlap_pct}%)", timeline.peak_concurrency),
-                if timeline.peak_concurrency >= 2 {
+                format!("{}× ({overlap_pct}%)", metrics.peak_concurrency),
+                if metrics.peak_concurrency >= 2 {
                     theme::accent()
                 } else {
                     theme::text()
                 },
             ))
-            .child(kpi("Avg Turn", avg_dur, theme::text()))
-            .child(kpi("Gate Pass", gate_rate, gate_tone))
+            .child(kpi(2, "Avg Turn", avg_dur, theme::text()))
+            .child(kpi(3, "Gate Pass", gate_rate, gate_tone))
     }
 
     fn timeline_axis_row(
@@ -1427,8 +1647,7 @@ impl Chamber {
                         )
                     })
                     .on_click(cx.listener(move |this, _, _window, cx| {
-                        this.timeline_selected = Some(TimelineSelection::Turn(span_id));
-                        this.timeline_scrub = Some(span_start);
+                        this.set_timeline_selection(TimelineSelection::Turn(span_id), span_start);
                         cx.notify();
                     })),
             );
@@ -1558,8 +1777,7 @@ impl Chamber {
                         )
                     })
                     .on_click(cx.listener(move |this, _, _window, cx| {
-                        this.timeline_selected = Some(TimelineSelection::Gate(gate_id));
-                        this.timeline_scrub = Some(gate_start);
+                        this.set_timeline_selection(TimelineSelection::Gate(gate_id), gate_start);
                         cx.notify();
                     })),
             );
@@ -1606,6 +1824,7 @@ impl Chamber {
         filtered_lanes: &[(&crate::model::timeline::TimelineLane, Vec<TimelineSpan>)],
         linked_upstream: Option<usize>,
         linked_downstream: Option<usize>,
+        inspector_open: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let mut flat: Vec<TimelineSpan> = filtered_lanes
@@ -1912,17 +2131,24 @@ impl Chamber {
             );
         }
 
-        div()
+        let visible_rows = window.end.saturating_sub(window.start);
+        let mut feed_box = div()
             .relative()
             .flex_1()
-            .min_h_0()
             .w_full()
-            .max_h(px(420.0))
             .rounded_lg()
             .bg(theme::bg_surface())
             .border_1()
             .border_color(theme::border())
-            .p_2()
+            .p_2();
+        if inspector_open {
+            let cap = timeline_body_max_h(TimelineViewMode::Tasks, 0, false, visible_rows);
+            feed_box = feed_box.min_h(px(120.0)).max_h(px(cap));
+        } else {
+            feed_box = feed_box.min_h_0();
+        }
+
+        feed_box
             .child(
                 div()
                     .id("swarm-timeline-tasks-scroll")
@@ -1943,15 +2169,46 @@ impl Chamber {
         jump_id: &'static str,
         msg_ix: Option<usize>,
         fork_event_id: Option<String>,
+        copy_payload: Option<(String, String)>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let copy_btn = copy_payload.map(|(copy_key, text)| {
+            let chamber = cx.entity();
+            div()
+                .h(px(TIMELINE_INSPECTOR_ACTION_H))
+                .flex()
+                .items_center()
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    gpui_component::clipboard::Clipboard::new(SharedString::from(format!(
+                        "timeline-copy-{copy_key}"
+                    )))
+                    .label("Copy")
+                    .tooltip("Copy full description to clipboard")
+                    .value(text)
+                    .on_copied(move |copied, _window, cx| {
+                        crate::sys::copy_to_system_clipboard(copied.as_ref());
+                        let _ = chamber.update(cx, |this, cx| {
+                            this.show_toast(
+                                ToastKind::Info,
+                                "Copied timeline description to clipboard",
+                                Some(2),
+                                cx,
+                            );
+                        });
+                    }),
+                )
+        });
+
         h_flex()
             .items_center()
             .gap_1()
             .flex_wrap()
+            .when_some(copy_btn, |row, btn| row.child(btn))
             .when_some(msg_ix, |row, ix| {
                 row.child(
                     widgets::chip_button(jump_id)
+                        .h(px(TIMELINE_INSPECTOR_ACTION_H))
                         .child("Jump to Message")
                         .on_click(cx.listener(move |this, _, _window, cx| {
                             this.jump_to_timeline_message(ix, cx);
@@ -1961,6 +2218,7 @@ impl Chamber {
             .when_some(fork_event_id, |row, ev_id| {
                 row.child(
                     widgets::chip_button("timeline-fork-here")
+                        .h(px(TIMELINE_INSPECTOR_ACTION_H))
                         .tooltip(|window, cx| {
                             Tooltip::new("Fork a new archived session up to this event")
                                 .build(window, cx)
@@ -1974,6 +2232,10 @@ impl Chamber {
             })
             .child(
                 widgets::chip_button("timeline-close-inspector")
+                    .h(px(TIMELINE_INSPECTOR_ACTION_H))
+                    .w(px(TIMELINE_INSPECTOR_ACTION_H))
+                    .px_0()
+                    .justify_center()
                     .tooltip(|window, cx| Tooltip::new("Close inspector").build(window, cx))
                     .child(Icon::new(IconName::Close).xsmall())
                     .on_click(cx.listener(|this, _, _window, cx| {
@@ -1990,17 +2252,32 @@ impl Chamber {
         body: &str,
     ) -> impl IntoElement {
         div()
+            .relative()
+            .flex_1()
+            .min_h(px(96.0))
             .w_full()
-            .max_h(px(120.0))
-            .overflow_y_scrollbar()
-            .p_2()
             .rounded_md()
             .bg(theme::term_bg())
             .border_1()
             .border_color(theme::hairline_border())
-            .text_xs()
-            .text_color(theme::text())
-            .child(self.markdown_body(scope, ix, body, &self.view.roster))
+            .child(
+                div()
+                    .id("timeline-inspector-preview-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.timeline_inspector_scroll)
+                    .p_2()
+                    .pr_3()
+                    .text_xs()
+                    .text_color(theme::text())
+                    .child(self.markdown_body(scope, ix, body, &self.view.roster)),
+            )
+            .child(
+                div().absolute().top_0().bottom_0().right_0().child(
+                    Scrollbar::vertical(&self.timeline_inspector_scroll)
+                        .mode(ScrollbarMode::Always),
+                ),
+            )
     }
 
     fn timeline_inspector_card(
@@ -2134,14 +2411,20 @@ impl Chamber {
                     .unwrap_or(span.title.as_str());
                 let preview_ix = msg_ix.unwrap_or(span.id);
 
+                let copy_payload = (!preview_body.trim().is_empty())
+                    .then(|| (format!("turn-{}", span.id), preview_body.to_string()));
+
                 Some(
                     widgets::session_card()
                         .id("timeline-inspector-card")
-                        .flex_none()
+                        .flex_1()
+                        .min_h(px(160.0))
                         .w_full()
+                        .overflow_hidden()
                         .gap_1p5()
                         .child(
                             h_flex()
+                                .flex_none()
                                 .w_full()
                                 .items_center()
                                 .justify_between()
@@ -2181,11 +2464,13 @@ impl Chamber {
                                     "timeline-jump-msg",
                                     msg_ix,
                                     fork_event_id,
+                                    copy_payload,
                                     cx,
                                 )),
                         )
                         .child(
                             h_flex()
+                                .flex_none()
                                 .w_full()
                                 .items_center()
                                 .justify_between()
@@ -2206,7 +2491,7 @@ impl Chamber {
                                         .when_some(downstream_btn, |row, btn| row.child(btn)),
                                 ),
                         )
-                        .child(meta)
+                        .child(meta.flex_none())
                         .child(self.inspector_markdown_preview(
                             "timeline-turn-preview",
                             preview_ix,
@@ -2244,70 +2529,80 @@ impl Chamber {
                     String::new()
                 };
 
+                let gate_body = msg_row.filter(|m| !m.body.trim().is_empty());
+                let copy_payload =
+                    gate_body.map(|m| (format!("gate-{}", gate.id), m.body.clone()));
+
+                let mut card = widgets::session_card()
+                    .id("timeline-inspector-card")
+                    .w_full()
+                    .overflow_hidden()
+                    .gap_1p5();
+                card = if gate_body.is_some() {
+                    card.flex_1().min_h(px(160.0))
+                } else {
+                    card.flex_none()
+                };
+
                 Some(
-                    widgets::session_card()
-                        .id("timeline-inspector-card")
-                        .flex_none()
-                        .w_full()
-                        .gap_1p5()
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .flex_wrap()
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .child(
-                                            div()
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded_sm()
-                                                .bg(col.opacity(0.18))
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::BOLD)
-                                                .text_color(col)
-                                                .child(gate.outcome.label()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(theme::text())
-                                                .child(ident.name),
-                                        ),
-                                )
-                                .child(self.inspector_actions(
-                                    "timeline-jump-gate-msg",
-                                    msg_ix,
-                                    fork_event_id,
-                                    cx,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::text_secondary())
-                                .child(format!(
-                                    "{start_str} → {end_str} ({}) · {}{head_info}{files_info}",
-                                    format_span_duration(gate.duration_secs()),
-                                    gate.label
-                                )),
-                        )
-                        .when_some(
-                            msg_row.filter(|m| !m.body.trim().is_empty()),
-                            |card, m| {
-                                card.child(self.inspector_markdown_preview(
-                                    "timeline-gate-preview",
-                                    msg_ix.unwrap_or(gate.id),
-                                    &m.body,
-                                ))
-                            },
-                        )
-                        .into_any_element(),
+                    card.child(
+                        h_flex()
+                            .flex_none()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(col.opacity(0.18))
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(col)
+                                            .child(gate.outcome.label()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme::text())
+                                            .child(ident.name),
+                                    ),
+                            )
+                            .child(self.inspector_actions(
+                                "timeline-jump-gate-msg",
+                                msg_ix,
+                                fork_event_id,
+                                copy_payload,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .child(format!(
+                                "{start_str} → {end_str} ({}) · {}{head_info}{files_info}",
+                                format_span_duration(gate.duration_secs()),
+                                gate.label
+                            )),
+                    )
+                    .when_some(gate_body, |card, m| {
+                        card.child(self.inspector_markdown_preview(
+                            "timeline-gate-preview",
+                            msg_ix.unwrap_or(gate.id),
+                            &m.body,
+                        ))
+                    })
+                    .into_any_element(),
                 )
             }
             TimelineSelection::Event(ev_ix) => {
@@ -2321,14 +2616,20 @@ impl Chamber {
                 let fork_event_id = self.events.get(ev_ix).map(|e| e.id.to_string());
                 let telemetry = format_usage_telemetry(Some(m), None);
 
+                let copy_payload = (!m.body.trim().is_empty())
+                    .then(|| (format!("event-{ev_ix}"), m.body.clone()));
+
                 Some(
                     widgets::session_card()
                         .id("timeline-inspector-card")
-                        .flex_none()
+                        .flex_1()
+                        .min_h(px(160.0))
                         .w_full()
+                        .overflow_hidden()
                         .gap_1p5()
                         .child(
                             h_flex()
+                                .flex_none()
                                 .w_full()
                                 .items_center()
                                 .justify_between()
@@ -2370,11 +2671,13 @@ impl Chamber {
                                     "timeline-jump-msg",
                                     Some(ev_ix),
                                     fork_event_id,
+                                    copy_payload,
                                     cx,
                                 )),
                         )
                         .child(
                             h_flex()
+                                .flex_none()
                                 .items_center()
                                 .gap_2()
                                 .flex_wrap()
@@ -2458,10 +2761,14 @@ mod tests {
             "git_command",
             "read_workspace_file",
             "theme::field_base",
+            "overflow_y_scrollbar",
+            "max_h(px(120.0))",
+            "max_h(px(420.0))",
+            "IconName::Copy",
         ] {
             assert!(
                 !prod.contains(banned),
-                "render/timeline.rs must remain display-only and contrast-adaptive; found banned token `{banned}`"
+                "render/timeline.rs must remain display-only, contrast-adaptive, and flex-bounded; found banned token `{banned}`"
             );
         }
         assert!(
@@ -2482,12 +2789,121 @@ mod tests {
             "widgets::chip_button",
             "widgets::capsule_tab_bar",
             "widgets::capsule_tab_pill",
+            "timeline_inspector_scroll",
+            "Clipboard::new",
         ] {
             assert!(
                 prod.contains(required),
                 "render/timeline.rs must wire SSOT widget/icon/action `{required}`"
             );
         }
+    }
+
+    #[test]
+    fn timeline_body_max_h_fits_content_and_clamps_for_inspector_flex() {
+        // 1 lane, no gate -> clamped to minimum 140px
+        assert_eq!(
+            timeline_body_max_h(TimelineViewMode::Swimlanes, 1, false, 0),
+            TIMELINE_SWIMLANES_MIN_H
+        );
+        // 2 lanes + gate -> compact 200px so inspector claims remaining bottom space
+        assert_eq!(
+            timeline_body_max_h(TimelineViewMode::Swimlanes, 2, true, 0),
+            200.0
+        );
+        // Many lanes -> capped at 340px so Swimlanes scrolls and inspector stays roomy
+        assert_eq!(
+            timeline_body_max_h(TimelineViewMode::Swimlanes, 10, true, 0),
+            TIMELINE_SWIMLANES_MAX_H
+        );
+        // Tasks feed: 1 row clamps to 140px, 3 rows fits ~230px, 20 rows caps at 320px
+        assert_eq!(
+            timeline_body_max_h(TimelineViewMode::Tasks, 0, false, 1),
+            TIMELINE_TASKS_MIN_H
+        );
+        assert_eq!(
+            timeline_body_max_h(TimelineViewMode::Tasks, 0, false, 3),
+            230.0
+        );
+        assert_eq!(
+            timeline_body_max_h(TimelineViewMode::Tasks, 0, false, 20),
+            TIMELINE_TASKS_MAX_H
+        );
+    }
+
+    #[test]
+    fn timeline_cache_key_invalidates_on_inputs_and_refreshes_live_spans() {
+        let t0 = chrono::Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+        let t1 = t0 + chrono::Duration::seconds(30);
+        let t2 = t0 + chrono::Duration::seconds(75);
+
+        let mut titles_a = std::collections::HashMap::new();
+        titles_a.insert("a.md".to_string(), Some("Alpha".to_string()));
+        titles_a.insert("b.md".to_string(), Some("Beta".to_string()));
+        let mut titles_b = std::collections::HashMap::new();
+        titles_b.insert("b.md".to_string(), Some("Beta".to_string()));
+        titles_b.insert("a.md".to_string(), Some("Alpha".to_string()));
+
+        let plan_v1 = ("plan.md".to_string(), "- [ ] Task 1".to_string());
+        let plan_v2 = ("plan.md".to_string(), "- [x] Task 1".to_string());
+
+        let k1 = compute_timeline_cache_key(&[], 0, &[], Some(&plan_v1), &titles_a);
+        let k2 = compute_timeline_cache_key(&[], 0, &[], Some(&plan_v1), &titles_b);
+        let k3 = compute_timeline_cache_key(&[], 0, &[], Some(&plan_v2), &titles_a);
+        assert_eq!(k1, k2, "research title map insertion order must not bust cache");
+        assert_ne!(k1, k3, "plan content update must invalidate cached timeline");
+
+        let mut tl = SwarmTimeline {
+            session_start: Some(t0),
+            session_end: Some(t1),
+            total_turns: 1,
+            running_turns: 1,
+            gate_running: 1,
+            lanes: vec![crate::model::timeline::TimelineLane {
+                quark: "alpha".into(),
+                spans: vec![TimelineSpan {
+                    id: 0,
+                    quark: "alpha".into(),
+                    from: "human".into(),
+                    reply_to: None,
+                    title: "Live work".into(),
+                    raw_body: "Live work".into(),
+                    start: t0,
+                    end: t1,
+                    status: TimelineSpanStatus::Running,
+                    fresh_tokens: None,
+                    message_ix: None,
+                    dispatch_msg_ix: None,
+                    event_id: None,
+                    upstream_span_id: None,
+                    downstream_span_id: None,
+                    gate: None,
+                }],
+                total_turns: 1,
+                active_turns: 1,
+                total_duration_secs: 30.0,
+                total_fresh_tokens: 0,
+            }],
+            gate_spans: vec![TimelineGateSpan {
+                id: 0,
+                quark: "alpha".into(),
+                start: t0,
+                end: t1,
+                outcome: GateRunOutcome::Running,
+                label: "gating".into(),
+                head: None,
+                files_changed: 0,
+                message_ix: None,
+            }],
+            ..SwarmTimeline::default()
+        };
+
+        refresh_live_end_timestamps(&mut tl, t2);
+        assert_eq!(tl.lanes[0].spans[0].end, t2);
+        assert!((tl.lanes[0].total_duration_secs - 75.0).abs() < 1e-6);
+        assert_eq!(tl.gate_spans[0].end, t2);
+        assert_eq!(tl.session_end, Some(t2));
+        assert!((tl.avg_turn_duration_secs.unwrap() - 75.0).abs() < 1e-6);
     }
 
     #[test]
@@ -2696,6 +3112,89 @@ mod tests {
         assert_eq!(
             format_usage_telemetry(Some(&partial_usage_msg), Some(9_999)).as_deref(),
             Some("In: 1.2k · Cache: 500")
+        );
+    }
+
+    #[test]
+    fn kpi_scope_tooltip_and_inspector_action_height_parity_preserve_compact_time_controls() {
+        let vp = TimelineViewport {
+            start: chrono::Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
+            end: chrono::Utc.timestamp_opt(1_700_000_120, 0).unwrap(),
+        };
+        assert_eq!(format_kpi_scope_tooltip(TimelineZoom::All, false, &vp), None);
+        let tip_2m = format_kpi_scope_tooltip(TimelineZoom::Last2m, false, &vp).unwrap();
+        assert!(tip_2m.starts_with("Scoped to Last 2m window ("));
+        let tip_panned = format_kpi_scope_tooltip(TimelineZoom::Last30m, true, &vp).unwrap();
+        assert!(tip_panned.starts_with("Scoped to Panned 30m window ("));
+
+        // Verify KPI strip routes through viewport metrics, inspector action buttons share
+        // TIMELINE_INSPECTOR_ACTION_H (22.0), and pan/zoom time-filter buttons remain compact.
+        assert_eq!(TIMELINE_INSPECTOR_ACTION_H, 22.0);
+        let src = include_str!("timeline.rs");
+        let prod = widgets::prod_code_with_strings(src);
+
+        let kpi_start = prod
+            .find("fn timeline_kpi_strip(")
+            .expect("timeline_kpi_strip must exist");
+        let kpi_end = prod[kpi_start..]
+            .find("fn timeline_axis_row(")
+            .expect("timeline_axis_row must follow timeline_kpi_strip");
+        let kpi_body = &prod[kpi_start..kpi_start + kpi_end];
+        assert!(
+            kpi_body.contains("timeline.metrics_for_viewport(viewport)"),
+            "timeline_kpi_strip must compute KPIs from metrics_for_viewport"
+        );
+        assert!(
+            !kpi_body.contains("timeline.total_turns")
+                && !kpi_body.contains("timeline.peak_concurrency")
+                && !kpi_body.contains("timeline.avg_turn_duration_secs")
+                && !kpi_body.contains("timeline.gate_pass_rate_pct"),
+            "timeline_kpi_strip must not read global session-wide KPI fields directly"
+        );
+
+        let actions_start = prod
+            .find("fn inspector_actions(")
+            .expect("inspector_actions must exist");
+        let actions_end = prod[actions_start..]
+            .find("fn inspector_markdown_preview(")
+            .expect("inspector_markdown_preview must follow inspector_actions");
+        let actions_body = &prod[actions_start..actions_start + actions_end];
+        let close_pos = actions_body
+            .find("\"timeline-close-inspector\"")
+            .expect("timeline-close-inspector must exist");
+        let close_block = &actions_body[close_pos..];
+        assert!(
+            close_block.contains(".h(px(TIMELINE_INSPECTOR_ACTION_H))")
+                && close_block.contains(".w(px(TIMELINE_INSPECTOR_ACTION_H))")
+                && close_block.contains(".justify_center()"),
+            "timeline-close-inspector must match sibling TIMELINE_INSPECTOR_ACTION_H as a centered square"
+        );
+        assert!(
+            actions_body.matches(".h(px(TIMELINE_INSPECTOR_ACTION_H))").count() >= 4,
+            "Copy wrapper, Jump to Message, Fork Here, and Close must all share TIMELINE_INSPECTOR_ACTION_H"
+        );
+
+        let deck_start = prod
+            .find("fn timeline_command_deck(")
+            .expect("timeline_command_deck must exist");
+        let deck_end = prod[deck_start..]
+            .find("fn timeline_minimap(")
+            .expect("timeline_minimap must follow timeline_command_deck");
+        let deck_body = &prod[deck_start..deck_start + deck_end];
+        for compact_id in [
+            "\"timeline-pan-left\"",
+            "\"timeline-pan-right\"",
+            "\"timeline-zoom-out\"",
+            "\"timeline-zoom-in\"",
+        ] {
+            assert!(
+                deck_body.contains(compact_id),
+                "timeline_command_deck must retain compact control {compact_id}"
+            );
+        }
+        assert!(
+            !deck_body.contains("TIMELINE_INSPECTOR_ACTION_H"),
+            "time-filter pan/zoom buttons (<, >, +, -) must stay compact and not use TIMELINE_INSPECTOR_ACTION_H"
         );
     }
 }

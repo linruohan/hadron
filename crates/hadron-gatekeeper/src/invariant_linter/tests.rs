@@ -1,6 +1,7 @@
 use super::guards::{
     CANVAS_SIZING_GUARD_RULE, CHAMBER_CANVAS_MOUSEUP_DESELECT_RULE,
-    CHAMBER_RENDER_GLOBAL_ATOMIC_RULE, SHELL_PIPEFAIL_GREP_Q_RULE, TEST_FLOCK_UNLOCK_RULE,
+    CHAMBER_RENDER_GLOBAL_ATOMIC_RULE, COMMANDS_DOCS_PARITY_RULE, SHELL_PIPEFAIL_GREP_Q_RULE,
+    TEST_FLOCK_UNLOCK_RULE,
 };
 use super::*;
 
@@ -2254,4 +2255,265 @@ diff --git a/crates/hadron-chamber/src/app/reload.rs b/crates/hadron-chamber/src
     assert_eq!(ui_violations[2].file_path, "crates/hadron-chamber/src/app/mod.rs");
     assert_eq!(ui_violations[3].file_path, "crates/hadron-chamber/src/app/reload.rs");
     assert!(ui_violations[3].snippet.contains("let bad ="));
+}
+
+#[test]
+fn test_commands_docs_parity_guard_flags_new_listed_command_without_docs() {
+    let linter = InvariantLinter::new();
+
+    // 1. Adding a listed: true single-line Command without docs/commands.md MUST be flagged.
+    let missing_docs = "\
+diff --git a/crates/hadron-chamber/src/text.rs b/crates/hadron-chamber/src/text.rs
++++ b/crates/hadron-chamber/src/text.rs
+@@ -115,0 +116,1 @@ pub const COMMANDS: &[Command] = &[
++    Command { name: \"widget\", detail: \"Show widget\", arity: Arity::None, arg: ArgSource::None, listed: true },
+";
+    let violations: Vec<InvariantViolation> = linter
+        .lint_diff(missing_docs)
+        .into_iter()
+        .filter(|v| v.rule_name == COMMANDS_DOCS_PARITY_RULE)
+        .collect();
+    assert_eq!(violations.len(), 1, "expected 1 parity violation, got {violations:?}");
+    assert_eq!(violations[0].file_path, "crates/hadron-chamber/src/text.rs");
+    assert!(violations[0].snippet.contains("docs/commands.md"));
+    assert!(violations[0]
+        .snippet
+        .contains("docs_commands_md_stays_in_parity_with_commands_table"));
+
+    // 2. Adding a multi-line listed: true Command without docs/commands.md MUST be flagged.
+    let multiline_missing_docs = "\
+diff --git a/crates/hadron-chamber/src/text.rs b/crates/hadron-chamber/src/text.rs
++++ b/crates/hadron-chamber/src/text.rs
+@@ -115,0 +116,7 @@ pub const COMMANDS: &[Command] = &[
++    Command {
++        name: \"multi\",
++        detail: \"Multi-line command\",
++        arity: Arity::None,
++        arg: ArgSource::None,
++        listed: true,
++    },
+";
+    let multi_violations: Vec<InvariantViolation> = linter
+        .lint_diff(multiline_missing_docs)
+        .into_iter()
+        .filter(|v| v.rule_name == COMMANDS_DOCS_PARITY_RULE)
+        .collect();
+    assert_eq!(multi_violations.len(), 1, "expected 1 multi-line violation, got {multi_violations:?}");
+
+    // 3. Pairing the same addition with docs/commands.md (even later in diff) MUST pass.
+    let paired = format!(
+        "{missing_docs}\
+diff --git a/docs/commands.md b/docs/commands.md
++++ b/docs/commands.md
+@@ -40,0 +41,1 @@
++| `/widget` | Show widget |
+"
+    );
+    assert!(
+        linter
+            .lint_diff(&paired)
+            .into_iter()
+            .all(|v| v.rule_name != COMMANDS_DOCS_PARITY_RULE),
+        "paired docs/commands.md edit must satisfy {COMMANDS_DOCS_PARITY_RULE}"
+    );
+
+    // 4. Adding a listed: false alias, editing an existing listed: true command's gloss,
+    //    or unrelated text.rs edits / #[cfg(test)] helpers MUST produce zero false positives.
+    let safe_diff = "\
+diff --git a/crates/hadron-chamber/src/text.rs b/crates/hadron-chamber/src/text.rs
++++ b/crates/hadron-chamber/src/text.rs
+@@ -93,1 +93,2 @@ pub const COMMANDS: &[Command] = &[
+-    Command { name: \"help\", detail: \"Old help\", arity: Arity::None, arg: ArgSource::None, listed: true },
++    Command { name: \"help\", detail: \"Updated help\", arity: Arity::None, arg: ArgSource::None, listed: true },
++    Command { name: \"h\", detail: \"Alias for /help\", arity: Arity::None, arg: ArgSource::None, listed: false },
+@@ -66,1 +67,2 @@
++pub struct Command { pub name: &'static str }
++pub fn unrelated_helper() -> usize { 42 }
++#[cfg(test)]
++mod tests {
++    fn make() { let _ = Command { name: \"t\", detail: \"d\", arity: Arity::None, arg: ArgSource::None, listed: true }; }
++}
+";
+    let safe_violations: Vec<InvariantViolation> = linter
+        .lint_diff(safe_diff)
+        .into_iter()
+        .filter(|v| v.rule_name == COMMANDS_DOCS_PARITY_RULE)
+        .collect();
+    assert!(
+        safe_violations.is_empty(),
+        "expected zero false positives for alias/gloss/unrelated/test edits, got {safe_violations:?}"
+    );
+
+    // 5. Flipping listed: false -> listed: true without docs/commands.md MUST be flagged.
+    let flip_listed = "\
+diff --git a/crates/hadron-chamber/src/text.rs b/crates/hadron-chamber/src/text.rs
++++ b/crates/hadron-chamber/src/text.rs
+@@ -124,1 +124,1 @@ pub const COMMANDS: &[Command] = &[
+-    Command { name: \"adr\", detail: \"Settle\", arity: Arity::Body, arg: ArgSource::None, listed: false },
++    Command { name: \"adr\", detail: \"Settle\", arity: Arity::Body, arg: ArgSource::None, listed: true },
+";
+    let flip_violations: Vec<InvariantViolation> = linter
+        .lint_diff(flip_listed)
+        .into_iter()
+        .filter(|v| v.rule_name == COMMANDS_DOCS_PARITY_RULE)
+        .collect();
+    assert_eq!(flip_violations.len(), 1, "flipping listed: false -> true must be flagged");
+}
+
+#[test]
+fn test_ui_render_thread_guard_blocks_sync_registry_calls_outside_background_executor() {
+    let linter = InvariantLinter::new();
+    let diff = "\
+diff --git a/crates/hadron-chamber/src/app/settings/providers.rs b/crates/hadron-chamber/src/app/settings/providers.rs
++++ b/crates/hadron-chamber/src/app/settings/providers.rs
+@@ -2750,1 +2750,20 @@ fn render_wizard(&mut self, cx: &mut Context<Self>)
++    let bad_avail = QuarkKind::available_agents();
++    let bad_cached = hadron_gluon::adapter::registry::loader::load_cached_registry();
++    let bad_fetch = hadron_gluon::adapter::registry::loader::fetch_and_cache_registry();
++    // Pure bundled snapshot lookup is allowed on the UI thread (zero disk/network I/O).
++    let ok_pure = QuarkKind::available_agents_from_registry(bundled.as_ref());
++    // Comments and string literals must not trigger: available_agents() load_cached_registry()
++    let _note = \"available_agents() load_cached_registry() fetch_and_cache_registry()\";
++    cx.background_executor().spawn(async move {
++        let _bg_avail = QuarkKind::available_agents();
++        let _bg_cached = loader::load_cached_registry();
++        let _bg_fetch = loader::fetch_and_cache_registry();
++    });
++#[cfg(test)]
++mod tests {
++    fn ok_test() {
++        let _ = QuarkKind::available_agents();
++        let _ = loader::load_cached_registry();
++    }
++}
+diff --git a/crates/hadron-chamber/src/app/render/mod.rs b/crates/hadron-chamber/src/app/render/mod.rs
++++ b/crates/hadron-chamber/src/app/render/mod.rs
+@@ -40,1 +40,2 @@ fn helper_pane()
++    let _ = QuarkKind::available_agents();
+diff --git a/crates/hadron-chamber/src/app/widgets.rs b/crates/hadron-chamber/src/app/widgets.rs
++++ b/crates/hadron-chamber/src/app/widgets.rs
+@@ -80,1 +80,2 @@ fn helper_widget()
++    let _ = loader::load_cached_registry();
+diff --git a/crates/hadron-chamber/src/app/mod.rs b/crates/hadron-chamber/src/app/mod.rs
++++ b/crates/hadron-chamber/src/app/mod.rs
+@@ -500,1 +500,6 @@ fn open_settings(&mut self, cx: &mut Context<Self>)
++    let bad_ui_method = QuarkKind::available_agents();
++    cx.background_executor().spawn(async move {
++        let _ok_bg = QuarkKind::available_agents();
++    });
+";
+    let ui_violations: Vec<InvariantViolation> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == "UI Render-Thread I/O Guard")
+        .collect();
+    assert_eq!(
+        ui_violations.len(),
+        6,
+        "expected 3 violations in settings/providers.rs + 1 in app/render/mod.rs + 1 in app/widgets.rs + 1 in app/mod.rs UI method, and 0 for available_agents_from_registry/background_executor/comments/tests, got: {ui_violations:?}"
+    );
+    assert_eq!(ui_violations[0].file_path, "crates/hadron-chamber/src/app/settings/providers.rs");
+    assert!(ui_violations[0].snippet.contains("bad_avail"));
+    assert_eq!(ui_violations[1].file_path, "crates/hadron-chamber/src/app/settings/providers.rs");
+    assert!(ui_violations[1].snippet.contains("bad_cached"));
+    assert_eq!(ui_violations[2].file_path, "crates/hadron-chamber/src/app/settings/providers.rs");
+    assert!(ui_violations[2].snippet.contains("bad_fetch"));
+    assert_eq!(ui_violations[3].file_path, "crates/hadron-chamber/src/app/render/mod.rs");
+    assert_eq!(ui_violations[4].file_path, "crates/hadron-chamber/src/app/widgets.rs");
+    assert_eq!(ui_violations[5].file_path, "crates/hadron-chamber/src/app/mod.rs");
+    assert!(ui_violations[5].snippet.contains("bad_ui_method"));
+}
+
+#[test]
+fn test_unbounded_stream_read_guard_blocks_unbounded_and_allows_take_chains() {
+    let linter = InvariantLinter::new();
+    let diff = "\
+diff --git a/crates/hadron-gluon/src/example.rs b/crates/hadron-gluon/src/example.rs
++++ b/crates/hadron-gluon/src/example.rs
+@@ -10,1 +10,36 @@ fn read_examples()
++    // Unbounded calls must be flagged:
++    let _ = file.read_to_end(&mut buf);
++    let _ = std::io::stdin().read_to_string(&mut payload);
++    let _ = std::io::stdin()
++        .read_to_string(&mut multiline_stdin);
++    let mut raw_stdin = std::io::stdin();
++    let _ = raw_stdin.read_to_string(&mut bound_var_stdin);
++    let _ = x.take(16); y.read_to_end(&mut second_stmt);
++    // Bounded calls, fs::read_to_string, comments, strings, and tests must pass:
++    let _ = file.take(MAX_BYTES as u64).read_to_end(&mut ok_inline);
++    let _ = file
++        .by_ref()
++        .take(MAX_BYTES as u64)
++        .read_to_end(&mut ok_multiline);
++    let mut limited = reader.take(MAX_BYTES as u64);
++    let _ = limited.read_to_end(&mut ok_var);
++    let _ = std::io::stdin().take(MAX_BYTES as u64).read_to_string(&mut ok_stdin);
++    let _ = std::fs::read_to_string(&path);
++    let _note = \"file.read_to_end(&mut buf) stdin().read_to_string(&mut s)\";
++    // Context-line .take( followed by added .read_to_end( must pass:
+     ctx_file.take(1024)
++        .read_to_end(&mut ok_ctx_chain)?;
++#[cfg(test)]
++mod tests {
++    fn ok_in_test() {
++        let _ = file.read_to_end(&mut buf);
++        let _ = std::io::stdin().read_to_string(&mut s);
++    }
++}
+";
+    let violations: Vec<InvariantViolation> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == "Unbounded Stream Read Guard")
+        .collect();
+    assert_eq!(
+        violations.len(),
+        5,
+        "expected exactly 5 unbounded stream read violations, got: {violations:?}"
+    );
+    assert!(violations[0].snippet.contains("file.read_to_end(&mut buf)"));
+    assert!(violations[1].snippet.contains("stdin().read_to_string(&mut payload)"));
+    assert!(violations[2].snippet.contains("multiline_stdin"));
+    assert!(violations[3].snippet.contains("bound_var_stdin"));
+    assert!(violations[4].snippet.contains("second_stmt"));
+}
+
+#[test]
+fn test_unbounded_stream_read_guard_rejects_option_take_and_handles_same_line_let() {
+    let linter = InvariantLinter::new();
+    let diff = "\
+diff --git a/crates/hadron-gluon/src/adapter/runner.rs b/crates/hadron-gluon/src/adapter/runner.rs
++++ b/crates/hadron-gluon/src/adapter/runner.rs
+@@ -400,1 +400,22 @@ fn stderr_examples()
++    // Zero-arg Option::take() must NOT satisfy the Read::take(limit) bound:
++    let _ = child.stderr.take().unwrap().read_to_end(&mut bypass_inline);
++    let _ = child.stderr.take(  ).unwrap().read_to_end(&mut bypass_ws);
++    let mut p = child.stderr.take().unwrap();
++    let _ = p.read_to_end(&mut bypass_var);
++    let mut p2 = child.stderr.take().unwrap(); p2.read_to_end(&mut bypass_same_line);
++    if let Some(mut p3) = child.stderr.take() { p3.read_to_end(&mut bypass_if_let); }
++    // Option::take() followed by an explicit Read::take(limit) MUST pass:
++    let _ = child.stderr.take().unwrap().take(MAX_BYTES as u64).read_to_end(&mut ok_double_take);
++    // Single-line bounded let + read_to_end MUST pass:
++    let mut r = f.take(MAX_BYTES as u64); r.read_to_end(&mut ok_same_line_var);
++    // Multi-line .take(\\n cap\\n) MUST pass:
++    let _ = f.take(
++        MAX_BYTES as u64,
++    ).read_to_end(&mut ok_multiline_take);
+";
+    let violations: Vec<InvariantViolation> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == "Unbounded Stream Read Guard")
+        .collect();
+    assert_eq!(
+        violations.len(),
+        5,
+        "expected all 5 Option::take() bypass patterns blocked and all 3 bounded patterns allowed, got: {violations:?}"
+    );
+    assert!(violations[0].snippet.contains("bypass_inline"));
+    assert!(violations[1].snippet.contains("bypass_ws"));
+    assert!(violations[2].snippet.contains("bypass_var"));
+    assert!(violations[3].snippet.contains("bypass_same_line"));
+    assert!(violations[4].snippet.contains("bypass_if_let"));
 }

@@ -19,11 +19,12 @@ use guards::{
     has_fs_rename, has_fs_write, has_prod_danger_token_call, has_prod_lock_unwrap_or_expect,
     has_raw_git_or_gh_command, has_raw_powershell_command, has_render_global_atomic_bool,
     has_sh_pipe_into_grep_quiet, has_silent_persistence_error_drop, has_sync_fs_io,
-    has_sync_path_stat, has_ui_subprocess_call, has_unguarded_git_diff,
+    has_sync_path_stat, has_sync_registry_io, has_ui_subprocess_call, has_unguarded_git_diff,
     has_unguarded_rail_bare_key_binding, has_unjailed_mcp_root_join, has_window_zoom_window_call,
     line_enables_sh_pipefail, load_repo_sh_has_pipefail, update_absolute_chain_on_line,
     update_resizable_panel_chain_on_line, CanvasMouseUpDeselectTracker, CanvasSizingTracker,
-    TestFlockTracker, CHAMBER_RENDER_GLOBAL_ATOMIC_RULE, SHELL_PIPEFAIL_GREP_Q_RULE,
+    CommandsDocsParityTracker, TestFlockTracker, UnboundedStreamReadTracker,
+    CHAMBER_RENDER_GLOBAL_ATOMIC_RULE, SHELL_PIPEFAIL_GREP_Q_RULE,
 };
 use paths::{
     is_atomic_write_ssot_path, is_backend_subprocess_guarded_path, is_chamber_render_path,
@@ -224,15 +225,21 @@ impl InvariantLinter {
         let mut canvas_mouseup = CanvasMouseUpDeselectTracker::default();
         let mut sh_has_pipefail = false;
         let mut test_flock = TestFlockTracker::default();
+        let mut commands_docs_parity = CommandsDocsParityTracker::default();
+        let mut unbounded_stream_read = UnboundedStreamReadTracker::default();
+        let mut last_in_cfg_test = false;
 
         for line in diff.lines() {
             if let Some(raw_path) = line.strip_prefix("+++ b/").or_else(|| line.strip_prefix("+++ ")) {
                 canvas_sizing.flush_closed(&current_file, &mut violations);
                 canvas_mouseup.reset();
                 test_flock.flush_and_reset(&mut violations);
+                unbounded_stream_read.reset();
                 current_file = raw_path.trim().to_string();
+                commands_docs_parity.mark_file(&current_file);
                 current_line = 0;
                 cfg_test.reset();
+                last_in_cfg_test = false;
                 file_cfg_mask = load_repo_rs_cfg_test_mask(repo_root, &current_file);
                 sh_has_pipefail = load_repo_sh_has_pipefail(repo_root, &current_file);
                 in_ui_render_fn = false;
@@ -256,6 +263,9 @@ impl InvariantLinter {
                 canvas_sizing.flush_closed(&current_file, &mut violations);
                 canvas_mouseup.reset();
                 test_flock.flush_and_reset(&mut violations);
+                commands_docs_parity.reset_literal_state();
+                unbounded_stream_read.reset();
+                last_in_cfg_test = false;
                 if let Some(plus_idx) = line.find('+') {
                     let num_part = &line[plus_idx + 1..];
                     let num_str = num_part.split([',', ' ']).next().unwrap_or("0");
@@ -276,6 +286,15 @@ impl InvariantLinter {
             }
 
             if line.starts_with('-') {
+                if !line.starts_with("---")
+                    && current_file.replace('\\', "/") == "crates/hadron-chamber/src/text.rs"
+                {
+                    let mask_in_cfg_test =
+                        file_cfg_mask.get(current_line).copied().unwrap_or(false);
+                    if !last_in_cfg_test && !mask_in_cfg_test {
+                        commands_docs_parity.record_removed_line(&line[1..]);
+                    }
+                }
                 continue;
             }
 
@@ -290,6 +309,7 @@ impl InvariantLinter {
             if brace_scan_text.is_empty() && trimmed.starts_with("#[cfg(test)]") {
                 canvas_sizing.flush_closed(&current_file, &mut violations);
                 canvas_mouseup.reset();
+                unbounded_stream_read.reset();
                 continue;
             }
 
@@ -301,6 +321,7 @@ impl InvariantLinter {
                 if is_ui_render_signature(trimmed) {
                     canvas_sizing.flush_closed(&current_file, &mut violations);
                     canvas_mouseup.reset();
+                    unbounded_stream_read.reset();
                     in_ui_render_fn = true;
                     bg_exec.reset();
                     event_handler.reset();
@@ -310,6 +331,7 @@ impl InvariantLinter {
                 } else if is_fn_boundary(trimmed) {
                     canvas_sizing.flush_closed(&current_file, &mut violations);
                     test_flock.flush_and_reset(&mut violations);
+                    unbounded_stream_read.reset();
                     in_ui_render_fn = false;
                     bg_exec.reset();
                     event_handler.reset();
@@ -337,6 +359,7 @@ impl InvariantLinter {
                     .copied()
                     .unwrap_or(false);
             let effective_in_cfg_test = file_mask_in_cfg_test || in_cfg_test;
+            last_in_cfg_test = effective_in_cfg_test;
             let is_prod_rs = current_file.ends_with(".rs")
                 && !is_test_or_build_path(&current_file)
                 && !effective_in_cfg_test;
@@ -377,6 +400,23 @@ impl InvariantLinter {
                 && (is_common_test_path(&current_file) || effective_in_cfg_test);
             if is_test_rs && !is_comment_or_string_line(trimmed) {
                 test_flock.record_line(&current_file, current_line, is_added, trimmed);
+            }
+
+            if is_prod_rs
+                && current_file.replace('\\', "/") == "crates/hadron-chamber/src/text.rs"
+                && !is_comment_or_string_line(trimmed)
+            {
+                commands_docs_parity.record_line(&current_file, current_line, is_added, trimmed);
+            }
+
+            if is_prod_rs && !is_comment_or_string_line(trimmed) {
+                unbounded_stream_read.process_line(
+                    &current_file,
+                    current_line,
+                    is_added,
+                    trimmed,
+                    &mut violations,
+                );
             }
 
             if is_added {
@@ -450,13 +490,16 @@ impl InvariantLinter {
                 // `app/mod.rs`, `app/reload.rs`, `app/actions.rs`, `app/actions/*.rs`).
                 let is_strict_ui_sync_io = is_chamber_strict_ui_path(&current_file)
                     && !in_background_exec
-                    && (has_sync_fs_io(trimmed) || has_sync_path_stat(trimmed));
+                    && (has_sync_fs_io(trimmed)
+                        || has_sync_path_stat(trimmed)
+                        || has_sync_registry_io(trimmed));
                 let is_ui_path_process_or_parallelism = is_chamber_ui_path(&current_file)
                     && (has_ui_subprocess_call(trimmed) || has_available_parallelism(trimmed));
                 let is_ui_method_io = in_ui_render_fn
                     && !in_background_exec
                     && (has_sync_fs_io(trimmed)
                         || has_sync_path_stat(trimmed)
+                        || has_sync_registry_io(trimmed)
                         || has_ui_subprocess_call(trimmed)
                         || has_available_parallelism(trimmed));
                 if is_prod_rs
@@ -866,6 +909,7 @@ impl InvariantLinter {
         }
         canvas_sizing.flush_closed(&current_file, &mut violations);
         test_flock.flush_and_reset(&mut violations);
+        commands_docs_parity.flush_into(&mut violations);
 
         CustomRuleEvaluation {
             blocks: violations,

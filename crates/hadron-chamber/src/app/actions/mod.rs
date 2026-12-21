@@ -229,6 +229,7 @@ impl Chamber {
         self.turn_summaries.borrow_mut().clear();
         self.cached_stats.borrow_mut().clear();
         *self.cached_eval_report.borrow_mut() = None;
+        *self.cached_swarm_timeline.borrow_mut() = None;
     }
 
     /// Change the live chat filter (`/find`). In memory only: nothing reaches the
@@ -2797,6 +2798,7 @@ impl Chamber {
         self.set_settings_target_and_reset_scroll(SettingsTarget::Providers);
         self.wizard_state = WizardState::PickPreset;
         self.load_settings_inputs(window, cx);
+        self.refresh_available_agents_in_background(cx);
         cx.notify();
     }
 

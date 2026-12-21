@@ -23,6 +23,84 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.17",
+        date: Some("2026-12-21"),
+        added: &[
+            "Unbounded Stream Read Guard (hadron-gatekeeper): Added InvariantLinter's UnboundedStreamReadTracker blocking newly added unbounded .read_to_end( and stdin().read_to_string( calls in production Rust while allowing bounded .take(limit) chains and rejecting 0-arg Option::take() bypasses",
+        ],
+        changed: &[],
+        fixed: &[
+            "Bounded Stream, Stderr, LSP & Workspace Reads (hadron-gluon, hadron-forge, hadron-chamber): Capped statusline stdin (256 KiB), scout post-stat TOCTOU reads, CLI subprocess stderr tail buffering (256 KiB), LSP header lines (16 KiB / 64 headers), and Chamber read_workspace_file (8 MiB)",
+            "Bounded field/poll Pagination & Error Propagation (hadron-gluon): Capped rpc_server field/poll reads at 8 MiB (failing loudly on oversized single lines) and replaced double whole-file read_events().unwrap_or(0) with streaming count_field_events propagating I/O errors as JSON-RPC -32000",
+        ],
+    },
+    Release {
+        version: "0.34.16",
+        date: Some("2026-12-21"),
+        added: &[],
+        changed: &[
+            "Compatible Dependency Upgrades (deps): Applied 8 compatible updates including gpui-component/gpui-base/gpui-kit-assets 1.1.0, tokio 1.55.0, base62 2.3.0, notify-rust 4.19.1, and ordered-stream 0.2.1 while keeping gpui pinned at 0.3.0",
+            "Cross-Platform Home-Directory SSOT (workspace): Consolidated raw HOME/USERPROFILE env lookups onto hadron_lattice user_home_dir/user_hadron_dir across gluon, gatekeeper, forge-mcp, and chamber while keeping platform-specific sandbox and Cargo guards intact",
+        ],
+        fixed: &[
+            "ACP Registry Stale-Cache Precedence & Retryable Refresh (hadron-gluon): Added build-time HADRON_BUNDLED_ACP_REGISTRY_EPOCH precedence so pre-upgrade cached registries and older Zed fallbacks never shadow newer bundled snapshots, replaced the permanent one-shot refresh latch with a 10-minute retry cooldown + RAII guard, passed -fsSL to curl, and added cross-platform macOS/Windows/Linux Zed fallback paths",
+            "Claim Auditor Sentence-Period Parsing (hadron-gatekeeper): Stopped unquoted command prefix extraction at sentence-ending periods while preserving paths and globs like tests/test_foo.py and go test ./...",
+        ],
+    },
+    Release {
+        version: "0.34.15",
+        date: Some("2026-12-21"),
+        added: &[],
+        changed: &[
+            "Upgraded rmcp to 3.16.0 (hadron-forge-mcp, deps): Resolved RustSec advisories RUSTSEC-2026-0457 and RUSTSEC-2026-0462 with identical server/transport-io/macros features and zero <3.9.0 lockfile copies, restoring green security-audit CI",
+            "Off-Thread ACP Wizard Catalogue & Source-Guard SSOT (hadron-chamber, hadron-gluon): Added pure available_agents_from_registry and cached cached_available_agents on Chamber (seeded from bundled_registry and refreshed off-thread via background_executor when opening Settings/Providers/Add Quark), and deduplicated theme.rs's test comment/string stripper onto widgets.rs",
+            "Render-Thread Registry Guard & Claim Auditor Remediation (hadron-gatekeeper): Extended UI Render-Thread I/O Guard to block sync ACP registry calls outside background_executor closures, and hardened claim_auditor with unquoted command extraction, --doc/--ignored narrowed scope detection, and explicit full-suite remediation advice",
+        ],
+        fixed: &[
+            "Refreshed Bundled ACP Registry & Dropped Withdrawn agoragentic-acp (hadron-gluon, Issue #4): Updated bundled acp_registry.json from upstream ACP CDN (39 to 46 agents), removing withdrawn agoragentic-acp / agoragentic-mcp@1.3.0 with regression tests across hadron-gluon and hadron-chamber",
+            "Windows Home Path SSOT & Interrupted-Turn Test Lost-Wakeup Race (hadron-gluon): Switched registry cache/fallback and build_cache lookups from raw HOME to hadron_lattice user_hadron_dir/user_home_dir, and fixed a Notify::notify_waiters lost-wakeup race in engine tests that caused Windows CI timeouts",
+        ],
+    },
+    Release {
+        version: "0.34.14",
+        date: Some("2026-12-20"),
+        added: &[],
+        changed: &[
+            "Collider Ring H-Triad App Icon & Cross-Platform Packaging (hadron-chamber, assets, packaging): Replaced the app icon with the machined Collider Ring H + glowing 3-quark glass triad across assets/hadron_app_icon.png, 7-frame SSOT crates/hadron-chamber/assets/hadron.ico, assets/hadron.svg, and macOS assets/hadron.icns; embedded hadron-mark.svg in Project Selector and About (keeping the 3-line titlebar menu); set WindowOptions.app_id, fixed hadron.desktop (Exec=hadron), added Linux XDG icon/desktop install to install.sh, updated release.yml per-platform icon archives, and added the icon header to README.md",
+        ],
+        fixed: &[
+            "Chat, Artifact & Log Text Drag-Selection & Copy-Paste (hadron-chamber): Memoized widgets::github_syntax_theme() by (is_dark, 18 RGBA tokens) so markdown_style() reuses the same Arc<HighlightTheme> across frames, preventing gpui-component 1.0 Arc::ptr_eq highlighter cache misses from clearing selected_text() on every draw while preserving StuckSelectionGuard and Windows WindowControlArea hit-testing",
+        ],
+    },
+    Release {
+        version: "0.34.13",
+        date: Some("2026-12-20"),
+        added: &[],
+        changed: &[
+            "Window-Scoped Mission > Timeline KPIs & Inspector Close-Button Parity (hadron-chamber): Wired Turns, Peak Parallel, Avg Turn, and Gate Pass to SwarmTimeline::metrics_for_viewport so KPIs dynamically update across All/30m/10m/5m/2m and panned windows with clipped sweep-line concurrency and scope tooltips, and aligned the timeline-close-inspector (x) button to 22x22 matching Jump to Message and Fork Here while keeping compact < > + - time controls",
+            "Pure Repo-Scoped Eval Binary Drift & JSON Output (hadron-gluon): Added optional serde-defaulted binary_drift to TrajectoryEvalReport and TrajectoryTrendReport, removed hidden cwd/git side effects from to_markdown(), and computed drift once in cli/eval.rs scoped to field_path's repo for both Markdown and --json output",
+            "Comment- & String-Stripped app/mod.rs Source Guards (hadron-chamber): Migrated every_reproject_call_goes_through_sync_view and chamber_new_source_uses_unified_deferred_startup_without_wsl_sync_branch to SSOT widgets::prod_code_only",
+        ],
+        fixed: &[
+            "Whitespace-Trimmed AcpQuark::running_model() (hadron-gluon): Trimmed surrounding whitespace and omitted blank values consistently with resolved_turn_model()",
+        ],
+    },
+    Release {
+        version: "0.34.12",
+        date: Some("2026-12-20"),
+        added: &[
+            "Zero-Cargo Command Docs Parity Guard (hadron-gatekeeper): Added CommandsDocsParityGuard in InvariantLinter to catch added or newly listed chat commands in text.rs without matching docs/commands.md updates in sub-second static audits while skipping gloss edits, unlisted aliases, and tests",
+            "Stale Binary Drift Warning in Trajectory Eval (hadron-gluon): Added BinaryDrift detection to hadron-gluon eval and eval --trend reports, warning with a rebuild hint when the compiled binary lags behind a Hadron checkout's HEAD or workspace version while skipping non-Hadron repos cleanly",
+        ],
+        changed: &[
+            "Flexing Mission > Timeline Inspector & Render Caching (hadron-chamber): Let timeline-inspector-card and its Markdown preview expand into all leftover bottom space on a persistent scroll handle (reset on selection change and /replay) with a Copy button, uncapped Timeline height when closed with content-fitted sizing when open, cached SwarmTimeline projections per frame with live-span timestamp refreshes, and removed dead breadcrumb_bar",
+            "Shared GATE_HANDBACK_MARKER SSOT & Compatible Dependency Refresh (hadron-lattice, hadron-gluon, hadron-chamber, deps): Unified GATE_HANDBACK_MARKER in hadron-lattice replacing cross-crate duplicates, and refreshed compatible libc (0.2.192) and zbus (6.8.0) lockfile entries",
+        ],
+        fixed: &[
+            "Live ACP Model Attribution in Usage Telemetry (hadron-gluon): Wired AcpQuark::running_model (with seat-model fallback) into Usage.model so live ACP turns feed real model pricing into Usage::cost_usd(), /budget guardrails, and Stats",
+        ],
+    },
+    Release {
         version: "0.34.11",
         date: Some("2026-12-19"),
         added: &[

@@ -15,6 +15,8 @@ pub(super) const CHAMBER_RENDER_GLOBAL_ATOMIC_RULE: &str = "Chamber Render Globa
 pub(super) const CHAMBER_CANVAS_MOUSEUP_DESELECT_RULE: &str = "Chamber Canvas MouseUp Deselect Guard";
 pub(super) const SHELL_PIPEFAIL_GREP_Q_RULE: &str = "Shell Pipefail Grep-Q SIGPIPE Guard";
 pub(super) const TEST_FLOCK_UNLOCK_RULE: &str = "Test Flock Unlock Guard";
+pub(super) const COMMANDS_DOCS_PARITY_RULE: &str = "CommandsDocsParityGuard";
+pub(super) const UNBOUNDED_STREAM_READ_RULE: &str = "Unbounded Stream Read Guard";
 
 pub(super) fn has_window_zoom_window_call(trimmed: &str) -> bool {
     let code = strip_line_comments_and_strings(trimmed);
@@ -782,6 +784,20 @@ pub(super) fn has_sync_path_stat(trimmed: &str) -> bool {
     PATH_STAT_CALLS.iter().any(|needle| code.contains(needle))
 }
 
+/// Detect synchronous ACP registry disk/network calls (`available_agents(`,
+/// `load_cached_registry(`, `fetch_and_cache_registry(`) outside comments/strings.
+/// Pure `available_agents_from_registry(` does not match because `contains_ident_token`
+/// matches the exact trailing `(`.
+pub(super) fn has_sync_registry_io(trimmed: &str) -> bool {
+    const AVAILABLE_AGENTS: &str = concat!("available_", "agents(");
+    const LOAD_CACHED_REGISTRY: &str = concat!("load_cached_", "registry(");
+    const FETCH_AND_CACHE_REGISTRY: &str = concat!("fetch_and_cache_", "registry(");
+    let code = strip_line_comments_and_strings(trimmed);
+    contains_ident_token(&code, AVAILABLE_AGENTS)
+        || contains_ident_token(&code, LOAD_CACHED_REGISTRY)
+        || contains_ident_token(&code, FETCH_AND_CACHE_REGISTRY)
+}
+
 pub(super) fn has_prod_lock_unwrap_or_expect(trimmed: &str) -> bool {
     let code: String = strip_line_comments_and_strings(trimmed)
         .chars()
@@ -1107,5 +1123,464 @@ impl TestFlockTracker {
         }
         self.pending.clear();
         self.saw_unlock = false;
+    }
+}
+
+/// Detect `Command {` struct literal openers (excluding `struct Command {` declarations).
+fn has_command_struct_literal_opener(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let needle = b"Command";
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let before_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let after = i + needle.len();
+            let after_ok = after == bytes.len()
+                || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+            if before_ok && after_ok {
+                let mut j = after;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'{' {
+                    let prev_word = code[..i]
+                        .trim_end()
+                        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .next()
+                        .unwrap_or("");
+                    if prev_word != "struct" && prev_word != "enum" {
+                        return true;
+                    }
+                }
+            }
+            i = after;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Detect `listed: true` or `listed: false` field assignments with identifier boundaries.
+fn has_listed_bool_field(code: &str, expected: bool) -> bool {
+    let bytes = code.as_bytes();
+    let key = b"listed";
+    let val = if expected { b"true".as_slice() } else { b"false".as_slice() };
+    let mut i = 0;
+    while i + key.len() <= bytes.len() {
+        if &bytes[i..i + key.len()] == key {
+            let before_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let mut j = i + key.len();
+            if before_ok {
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b':' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j + val.len() <= bytes.len() && &bytes[j..j + val.len()] == val {
+                        let end = j + val.len();
+                        let end_ok = end == bytes.len()
+                            || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+                        if end_ok {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Extract the string literal value of a `name: "..."` field on a comment-stripped line.
+fn extract_command_name_field(code_with_strings: &str) -> Option<String> {
+    let bytes = code_with_strings.as_bytes();
+    let key = b"name";
+    let mut i = 0;
+    while i + key.len() <= bytes.len() {
+        if &bytes[i..i + key.len()] == key {
+            let before_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let mut j = i + key.len();
+            if before_ok {
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b':' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'"' {
+                        let start = j + 1;
+                        if let Some(rel_end) = code_with_strings[start..].find('"') {
+                            return Some(code_with_strings[start..start + rel_end].to_string());
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn count_brace_delta(code: &str) -> i32 {
+    let mut delta = 0i32;
+    for b in code.bytes() {
+        if b == b'{' {
+            delta += 1;
+        } else if b == b'}' {
+            delta -= 1;
+        }
+    }
+    delta
+}
+
+/// Tracks newly added `listed: true` `Command` entries in `crates/hadron-chamber/src/text.rs`
+/// and flags them at end-of-diff when `docs/commands.md` is not also touched.
+#[derive(Default)]
+pub(super) struct CommandsDocsParityTracker {
+    touched_docs_commands_md: bool,
+    removed_listed_true_names: std::collections::BTreeSet<String>,
+    pending_entries: Vec<(String, usize, String, Option<String>)>,
+    in_literal: bool,
+    brace_depth: i32,
+    saw_added_opener_or_listed: bool,
+    saw_listed_true: bool,
+    opener_line: usize,
+    opener_snippet: String,
+    cmd_name: Option<String>,
+    in_removed_literal: bool,
+    removed_brace_depth: i32,
+    removed_saw_listed_true: bool,
+    removed_cmd_name: Option<String>,
+}
+
+impl CommandsDocsParityTracker {
+    pub(super) fn mark_file(&mut self, path: &str) {
+        self.reset_literal_state();
+        if path != "/dev/null" && path.replace('\\', "/") == "docs/commands.md" {
+            self.touched_docs_commands_md = true;
+        }
+    }
+
+    pub(super) fn reset_literal_state(&mut self) {
+        self.in_literal = false;
+        self.brace_depth = 0;
+        self.saw_added_opener_or_listed = false;
+        self.saw_listed_true = false;
+        self.opener_line = 0;
+        self.opener_snippet.clear();
+        self.cmd_name = None;
+        self.in_removed_literal = false;
+        self.removed_brace_depth = 0;
+        self.removed_saw_listed_true = false;
+        self.removed_cmd_name = None;
+    }
+
+    pub(super) fn record_removed_line(&mut self, raw_code_line: &str) {
+        let trimmed = raw_code_line.trim();
+        let code = strip_line_comments_and_strings(trimmed);
+        let code_with_strings = strip_line_comments_only(trimmed);
+        if !self.in_removed_literal && has_command_struct_literal_opener(&code) {
+            self.in_removed_literal = true;
+            self.removed_brace_depth = 0;
+            self.removed_saw_listed_true = false;
+            self.removed_cmd_name = None;
+        }
+        if self.in_removed_literal {
+            if self.removed_cmd_name.is_none() {
+                self.removed_cmd_name = extract_command_name_field(&code_with_strings);
+            }
+            if has_listed_bool_field(&code, true) {
+                self.removed_saw_listed_true = true;
+            }
+            self.removed_brace_depth += count_brace_delta(&code);
+            if self.removed_brace_depth <= 0 {
+                if self.removed_saw_listed_true {
+                    if let Some(name) = self.removed_cmd_name.take() {
+                        self.removed_listed_true_names.insert(name);
+                    }
+                }
+                self.in_removed_literal = false;
+                self.removed_brace_depth = 0;
+                self.removed_saw_listed_true = false;
+                self.removed_cmd_name = None;
+            }
+        }
+    }
+
+    pub(super) fn record_line(
+        &mut self,
+        file_path: &str,
+        line_number: usize,
+        is_added: bool,
+        trimmed: &str,
+    ) {
+        let code = strip_line_comments_and_strings(trimmed);
+        let code_with_strings = strip_line_comments_only(trimmed);
+        let opens = has_command_struct_literal_opener(&code);
+        if !self.in_literal && opens {
+            self.in_literal = true;
+            self.brace_depth = 0;
+            self.saw_added_opener_or_listed = is_added;
+            self.saw_listed_true = false;
+            self.opener_line = line_number;
+            self.opener_snippet = trimmed.to_string();
+            self.cmd_name = None;
+        }
+        if self.in_literal {
+            if self.cmd_name.is_none() {
+                self.cmd_name = extract_command_name_field(&code_with_strings);
+            }
+            if has_listed_bool_field(&code, true) {
+                self.saw_listed_true = true;
+                if is_added {
+                    self.saw_added_opener_or_listed = true;
+                }
+            }
+            self.brace_depth += count_brace_delta(&code);
+            if self.brace_depth <= 0 {
+                if self.saw_added_opener_or_listed && self.saw_listed_true {
+                    self.pending_entries.push((
+                        file_path.to_string(),
+                        self.opener_line,
+                        std::mem::take(&mut self.opener_snippet),
+                        self.cmd_name.take(),
+                    ));
+                }
+                self.in_literal = false;
+                self.brace_depth = 0;
+                self.saw_added_opener_or_listed = false;
+                self.saw_listed_true = false;
+                self.opener_line = 0;
+                self.opener_snippet.clear();
+                self.cmd_name = None;
+            }
+        }
+    }
+
+    pub(super) fn flush_into(mut self, violations: &mut Vec<InvariantViolation>) {
+        if self.touched_docs_commands_md {
+            return;
+        }
+        for (file_path, line_number, snippet, cmd_name) in self.pending_entries.drain(..) {
+            if cmd_name
+                .as_deref()
+                .is_some_and(|n| self.removed_listed_true_names.contains(n))
+            {
+                continue;
+            }
+            push_unless_waived(
+                violations,
+                &snippet,
+                None,
+                InvariantViolation {
+                    rule_name: COMMANDS_DOCS_PARITY_RULE.to_string(),
+                    file_path,
+                    line_number,
+                    snippet: format!(
+                        "{snippet} // update docs/commands.md in the same diff to satisfy docs_commands_md_stays_in_parity_with_commands_table"
+                    ),
+                },
+            );
+        }
+    }
+}
+
+fn extract_let_binding_ident(code: &str) -> Option<String> {
+    let rest = code.trim_start().strip_prefix("let")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let rest = rest
+        .strip_prefix("mut")
+        .filter(|r| r.starts_with(char::is_whitespace))
+        .map(str::trim_start)
+        .unwrap_or(rest);
+    let end = rest
+        .bytes()
+        .position(|b| !(b.is_ascii_alphanumeric() || b == b'_'))
+        .unwrap_or(rest.len());
+    let ident = &rest[..end];
+    if ident.is_empty() || ident == "_" || ident.as_bytes()[0].is_ascii_digit() {
+        return None;
+    }
+    Some(ident.to_string())
+}
+
+fn extract_receiver_ident(before_dot: &str) -> Option<&str> {
+    let trimmed = before_dot.trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let start = trimmed
+        .bytes()
+        .rposition(|b| !(b.is_ascii_alphanumeric() || b == b'_'))
+        .map_or(0, |i| i + 1);
+    let ident = &trimmed[start..];
+    if ident.is_empty() || ident.as_bytes()[0].is_ascii_digit() {
+        return None;
+    }
+    Some(ident)
+}
+
+/// Returns `true` when `code` contains a `.take(...)` call with a non-empty argument
+/// (e.g. `Read::take(MAX_BYTES)` or multi-line `.take(\n MAX_BYTES)`), while rejecting
+/// zero-argument `Option::take()` calls such as `child.stderr.take()`.
+fn has_bounded_take(code: &str) -> bool {
+    let mut rest = code;
+    while let Some(idx) = rest.find(".take(") {
+        let after = &rest[idx + ".take(".len()..];
+        if !after.trim_start().starts_with(')') {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+/// Tracks `.take(...)` bounds and `stdin()` chains across single- and multi-line Rust
+/// expressions to block newly added unbounded `.read_to_end(` or `stdin().read_to_string(`
+/// calls in production code.
+#[derive(Default)]
+pub(super) struct UnboundedStreamReadTracker {
+    in_take_chain: bool,
+    in_stdin_chain: bool,
+    pending_let_var: Option<String>,
+    bounded_vars: std::collections::BTreeSet<String>,
+    stdin_vars: std::collections::BTreeSet<String>,
+}
+
+impl UnboundedStreamReadTracker {
+    pub(super) fn reset(&mut self) {
+        self.in_take_chain = false;
+        self.in_stdin_chain = false;
+        self.pending_let_var = None;
+        self.bounded_vars.clear();
+        self.stdin_vars.clear();
+    }
+
+    pub(super) fn process_line(
+        &mut self,
+        file_path: &str,
+        line_number: usize,
+        is_added: bool,
+        trimmed: &str,
+        violations: &mut Vec<InvariantViolation>,
+    ) {
+        const READ_TO_END_CALL: &str = concat!(".read_", "to_end(");
+        const READ_TO_STRING_CALL: &str = concat!(".read_", "to_string(");
+        const STDIN_CALL: &str = concat!("std", "in()");
+
+        let code = strip_line_comments_and_strings(trimmed);
+        let parts: Vec<&str> = code.split(';').collect();
+        let last_idx = parts.len().saturating_sub(1);
+        let mut violated = false;
+
+        for (idx, seg) in parts.iter().enumerate() {
+            let ends_stmt = idx < last_idx;
+            let seg_let_ident = extract_let_binding_ident(seg);
+
+            if is_added && !violated {
+                if let Some(pos) = seg.find(READ_TO_END_CALL) {
+                    let before = &seg[..pos];
+                    let crosses_brace = before.contains('{') || before.contains('}');
+                    let expr_prefix = before.rsplit(['{', '}']).next().unwrap_or(before);
+                    let bounded_inline = has_bounded_take(expr_prefix);
+                    let bounded_chain = !crosses_brace && self.in_take_chain;
+                    let bounded_var = extract_receiver_ident(expr_prefix)
+                        .is_some_and(|ident| self.bounded_vars.contains(ident));
+                    if !bounded_inline && !bounded_chain && !bounded_var {
+                        violated = true;
+                    }
+                }
+
+                if !violated {
+                    if let Some(pos) = seg.find(READ_TO_STRING_CALL) {
+                        let before = &seg[..pos];
+                        let crosses_brace = before.contains('{') || before.contains('}');
+                        let expr_prefix = before.rsplit(['{', '}']).next().unwrap_or(before);
+                        let bounded_inline = has_bounded_take(expr_prefix);
+                        let bounded_chain = !crosses_brace && self.in_take_chain;
+                        let from_stdin_inline = expr_prefix.contains(STDIN_CALL);
+                        let from_stdin_chain = !crosses_brace && self.in_stdin_chain;
+                        let from_stdin_var = extract_receiver_ident(expr_prefix)
+                            .is_some_and(|ident| self.stdin_vars.contains(ident));
+                        if (from_stdin_inline || from_stdin_chain || from_stdin_var)
+                            && !bounded_inline
+                            && !bounded_chain
+                        {
+                            violated = true;
+                        }
+                    }
+                }
+            }
+
+            // Update tracker state across both context and added lines.
+            let active_let = seg_let_ident
+                .clone()
+                .or_else(|| self.pending_let_var.clone());
+            let has_take = has_bounded_take(seg);
+            let has_stdin = seg.contains(STDIN_CALL);
+
+            if let Some(ref var) = active_let {
+                if has_take || self.in_take_chain {
+                    self.bounded_vars.insert(var.clone());
+                    self.stdin_vars.remove(var);
+                } else if has_stdin || self.in_stdin_chain {
+                    self.stdin_vars.insert(var.clone());
+                    self.bounded_vars.remove(var);
+                } else if seg_let_ident.is_some() {
+                    self.bounded_vars.remove(var);
+                    self.stdin_vars.remove(var);
+                }
+            }
+
+            if ends_stmt {
+                self.in_take_chain = false;
+                self.in_stdin_chain = false;
+                self.pending_let_var = None;
+            } else if seg.contains('{') || seg.contains('}') {
+                let tail = seg.rsplit(['{', '}']).next().unwrap_or(seg);
+                self.in_take_chain = has_bounded_take(tail);
+                self.in_stdin_chain = tail.contains(STDIN_CALL) && !self.in_take_chain;
+                self.pending_let_var = extract_let_binding_ident(tail);
+            } else {
+                if has_take {
+                    self.in_take_chain = true;
+                    self.in_stdin_chain = false;
+                } else if has_stdin {
+                    self.in_stdin_chain = true;
+                }
+                if active_let.is_some() {
+                    self.pending_let_var = active_let;
+                }
+            }
+        }
+
+        if violated {
+            push_unless_waived(
+                violations,
+                trimmed,
+                None,
+                InvariantViolation {
+                    rule_name: UNBOUNDED_STREAM_READ_RULE.to_string(),
+                    file_path: file_path.to_string(),
+                    line_number,
+                    snippet: format!(
+                        "{trimmed} // bound stream reads with `.take(MAX_BYTES)` before calling read_to_end/read_to_string"
+                    ),
+                },
+            );
+        }
     }
 }
