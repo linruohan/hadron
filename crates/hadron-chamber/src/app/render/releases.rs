@@ -23,6 +23,48 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.20",
+        date: Some("2026-12-22"),
+        added: &[],
+        changed: &[
+            "SSOT Bounded Reads & sys.rs Consolidation (hadron-lattice, hadron-forge, hadron-forge-mcp, hadron-gatekeeper, hadron-gluon, hadron-chamber): Migrated nucleus search, LSP ensure_open, MCP tools (symbols/scratch/semantic), nucleus_linter (8 MiB), and eval --baseline (32 MiB) onto SSOT read_bounded_*; deduplicated Chamber sys.rs::{read_workspace_file_bounded, wait_child_bounded} onto hadron-lattice SSOTs with bounded child reaping",
+        ],
+        fixed: &[
+            "Nucleus index.md Write Preservation (hadron-lattice, hadron-forge): Guarded promoter.rs (promote_to_note, promote_bug_postmortem) and nucleus.rs (distill_lesson) against wiping oversized or unreadable index.md files by reading via read_bounded_utf8 before writing notes and propagating non-NotFound errors",
+            "Windows GUI Startup Migration & /clear Error Toasts (hadron-chamber): Routed migrate_repo_to_catalogue and migrate_legacy_ids failures into startup ToastKind::Error notifications and propagated concrete Result<(), String> I/O errors from clear_session_in_order into /clear error toasts",
+            "Real-Process Timeout Test Stability (hadron-lattice, hadron-chamber, hadron-gluon): Widened 80ms/120ms real-process kill test deadlines (against sleep 5/10/30) to 250ms/500ms to prevent loaded/Windows CI flakes",
+        ],
+    },
+    Release {
+        version: "0.34.19",
+        date: Some("2026-12-22"),
+        added: &[
+            "SSOT Bounded File Readers & Streaming field.jsonl Reads (hadron-lattice): Added typed BoundedReadError and read_bounded_bytes/read_bounded_utf8 in json_store.rs (32 MiB JSON store cap) and switched io.rs::read_new to streaming BufReader bounded line reads (8 MiB max line, preserving exact byte offsets and torn-line retries)",
+            "Index Hook-Length Lint & .read_line( Stream Guard (hadron-gatekeeper, hadron-forge): Added Rule 9 INDEX_HOOK_MAX_CHARS = 100 checks across NucleusHealthReport, RepoMonitor, and nucleus_lint, and extended UnboundedStreamReadTracker to guard production .read_line( calls without .take(limit)",
+        ],
+        changed: &[
+            "Cross-Crate SSOT Bounded-Reader Migration & VCR Symlink Jail (hadron-gluon, hadron-forge, hadron-chamber): Consolidated scout.rs, acp/session.rs, and vcr.rs onto read_bounded_*; capped cli_stream (32 MiB), ACP registry loader (8 MiB), Forge file/inspect/audit (16 MiB), and Chamber search/nucleus reads (closing workspace search TOCTOU); canonically jailed VCR cassette files and split VcrUpstream authority on ['/', '?', '#']",
+        ],
+        fixed: &[
+            "LSP EOF Pending-Request Drain (hadron-forge, hadron-forge-mcp): Drained and failed all in-flight LSP pending_requests immediately on reader EOF or frame error instead of waiting 10s for timeout",
+            "Chamber index.md Preservation & Error Toasts (hadron-chamber): Preserved oversized/unreadable index.md in index_orphan_note instead of overwriting, and surfaced malformed team.json and startup migration save errors as deduplicated ToastKind::Error toasts",
+            "Windows NTFS Lockfile Retry & Eval Test Timeout (hadron-lattice, hadron-gluon): Retried transient Windows NTFS PermissionDenied (STATUS_DELETE_PENDING) on create_new lockfile acquisition within the lock deadline and widened cli/eval.rs git init test timeout to 30s",
+        ],
+    },
+    Release {
+        version: "0.34.18",
+        date: Some("2026-12-22"),
+        added: &[],
+        changed: &[
+            "Compatible Patch Dependency Updates (deps): Applied compatible patch updates (cipher 0.5.3, rustix 1.1.7) while preserving exact gpui 0.3.0 pins",
+        ],
+        fixed: &[
+            "Jailed ACP & Forge Screenshot Paths and Bounded Image Reads (hadron-gluon, hadron-forge): Enforced canonical root containment on screenshot directories and files in ACP extract_screenshot_images and Forge browser_bridge (blocking symlinked directory escapes, absolute paths, and .. traversal) with 8 MiB per-image and 8-image per-turn bounds",
+            "Bounded MCP Oversized-Frame Drain, VCR Local-Origin Guard & Field Probe (hadron-gluon, hadron-forge, hadron-lattice): Bounded mcp_bridge oversized-frame draining (64 KiB chunks / 16 MiB ceiling / saturating_add frame limit), enforced is_allowed_local_origin SSRF guard, atomic cassette writes, and 32 MiB read caps in vcr.rs, and capped io.rs first-line fingerprinting at 64 KiB",
+            "Abnormal-Exit Gate Diagnostics & Watch-Channel Cancellation (hadron-gluon, hadron-gatekeeper): Preserved and clustered abnormal test exits and uncoded error lines while stripping passing test ... ok noise from failed gate tails, and replaced AtomicBool + Notify::notify_waiters cancellation with shared watch::channel helper run_with_watch_cancel across local.rs and cli.rs",
+        ],
+    },
+    Release {
         version: "0.34.17",
         date: Some("2026-12-21"),
         added: &[
