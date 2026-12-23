@@ -1072,6 +1072,54 @@ impl super::Engine {
                 }
             };
 
+        let all_notebooks = if slim_turn {
+            std::collections::HashMap::new()
+        } else {
+            hadron_lattice::quark_state::load_all_quark_notebooks(&hadron_dir)
+        };
+        let quark_notebook = if slim_turn {
+            None
+        } else {
+            all_notebooks
+                .get(target.as_str())
+                .and_then(hadron_lattice::quark_state::format_notebook_prompt_section)
+        };
+
+        let quark_pride = if slim_turn {
+            None
+        } else {
+            let pride_map = hadron_lattice::reactions::compute_quark_pride_map(events);
+            let self_motto = self
+                .roster
+                .iter()
+                .find(|c| &c.id == target)
+                .and_then(|c| c.motto.as_deref());
+            let mut peer_vibes: Vec<(String, Option<String>, Option<String>)> = self
+                .roster
+                .iter()
+                .filter(|c| &c.id != target && self.is_enabled(&c.id))
+                .map(|c| {
+                    let display = c
+                        .display_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| c.id.as_str())
+                        .to_string();
+                    let mood = all_notebooks
+                        .get(c.id.as_str())
+                        .and_then(|nb| nb.mood.clone());
+                    (display, mood, c.motto.clone())
+                })
+                .collect();
+            peer_vibes.sort_by(|a, b| a.0.cmp(&b.0));
+            hadron_lattice::reactions::format_swarm_pulse_prompt(
+                self_motto,
+                pride_map.get(target.as_str()),
+                &peer_vibes,
+            )
+        };
+
         let has_forge_tools = self
             .quarks
             .get(target)
@@ -1141,6 +1189,8 @@ impl super::Engine {
             gate_baseline_summary,
             last_turn_outcome,
             rotation_handoff,
+            quark_notebook,
+            quark_pride,
             peer_touched_files,
             project_gate_rules,
         }

@@ -23,6 +23,32 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.22",
+        date: Some("2026-12-22"),
+        added: &[
+            "Quark-Visible Kudos, Achievements, Mottos & Loopback field/react (hadron-lattice, hadron-gluon, hadron-forge-mcp): Lifted reaction folding, kudos tally, and QuarkAchievement badges into SSOT hadron_lattice::reactions; added Seat.motto, inline prompt [reactions], # Swarm Pulse (budget-shed), and non-waking loopback JSON-RPC field/react fallback for sandboxed hadron_forge_react",
+            "Swarm Leaderboard, Hover Quick-React & /note + /mood Commands (hadron-chamber, docs/): Surfaced Kudos Received, Achievement Badges, Seat.motto, and clickable Swarm Leaderboard in Stats/Quark Home/Roster; gated chat quick-react buttons behind GPUI row hover; added off-thread /note and /mood slash commands with docs/commands.md parity",
+            "Surgical Batch Edit, Grep Context, Numbered Reads & Schema-v1 Clipboard (hadron-forge, hadron-forge-mcp, hadron-lattice): Added surgical old_text+new_text and GossipBus publishing to hadron_forge_batch_edit, context_lines (<=10) to hadron_forge_grep, optional line_numbers to hadron_forge_read_file, and bounded schema-v1 clipboard with hadron_forge_clip_delete/clip_clear",
+        ],
+        changed: &[
+            "Bounded Forge Reads & quark_home Warning Cleanup (hadron-forge, hadron-chamber): Migrated remaining raw fs::read_to_string calls across 7 Forge modules onto SSOT read_bounded_utf8 (MAX_FORGE_FILE_BYTES) and removed the unused QuarkTelemetrySnapshot::from_stats_and_messages wrapper",
+        ],
+        fixed: &[],
+    },
+    Release {
+        version: "0.34.21",
+        date: Some("2026-12-22"),
+        added: &[
+            "Surgical Forge MCP Tools (hadron-forge, hadron-forge-mcp): Added CAS-checked hadron_forge_replace, 1 MiB bounded regex/glob/max_matches hadron_forge_grep (skipping .hadron/ by default), and DiffScope-aware hadron_forge_git_diff (working_tree, staged, head/commit, branch, range)",
+            "Quark Personal Notebook & Non-Waking Reactions (hadron-lattice, hadron-gatekeeper, hadron-gluon, hadron-forge-mcp): Added atomic schema-v1 QuarkNotebook (Note to Self + mood, RW sandbox mount, prompt & RotationHandoff wiring, full /clear cleanup, MCP tools) and strictly non-waking Kind::Reaction events with hadron_forge_react",
+            "Receipt-Backed Quark Pride & Chat Reaction Pills (hadron-chamber): Folded WorkerReceipt verdicts into QuarkStats green streaks and pass rates, added receipt-first Quark Home milestones, off-thread notebook loading, Roster streak/mood pills, and interactive append-only chat reaction pills with quick-react buttons",
+        ],
+        changed: &[
+            "SSOT Exec Allowlist Copy (hadron-forge, hadron-forge-mcp): Derived hadron_forge_exec runtime allowlist messages and parity tests directly from hadron-forge::exec::Program::ALL",
+        ],
+        fixed: &[],
+    },
+    Release {
         version: "0.34.20",
         date: Some("2026-12-22"),
         added: &[],

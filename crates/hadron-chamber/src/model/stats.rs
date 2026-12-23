@@ -4,7 +4,55 @@ use chrono::DateTime;
 
 use super::{message_fresh, MessageRow, QuarkStats, SessionStats, SpendPoint, SpendTimeline, StatsWindow, TurnSpend};
 
+impl super::QuarkStats {
+    /// Fold a single receipt [`GateVerdict`] into receipt/streak counters (SSOT shared
+    /// between [`super::ChamberView::fold_stats`] and Roster streak badges).
+    pub fn apply_receipt_verdict(&mut self, verdict: &hadron_lattice::GateVerdict) {
+        use hadron_lattice::GateVerdict;
+        match verdict {
+            GateVerdict::Passed => {
+                self.landed_commits = self.landed_commits.saturating_add(1);
+                self.gate_attempts = self.gate_attempts.saturating_add(1);
+                self.gate_passes = self.gate_passes.saturating_add(1);
+                self.green_streak = self.green_streak.saturating_add(1);
+                self.best_green_streak = self.best_green_streak.max(self.green_streak);
+            }
+            GateVerdict::Red | GateVerdict::Rejected { .. } | GateVerdict::Conflicted => {
+                self.gate_attempts = self.gate_attempts.saturating_add(1);
+                self.green_streak = 0;
+            }
+            GateVerdict::NoCommits
+            | GateVerdict::AlreadyOnBase
+            | GateVerdict::Skipped
+            | GateVerdict::Other(_) => {}
+        }
+    }
+
+    /// Merge-gate pass rate percentage (`None` when zero attempts were recorded).
+    pub fn gate_pass_rate_pct(&self) -> Option<f64> {
+        (self.gate_attempts > 0)
+            .then(|| (self.gate_passes as f64 / self.gate_attempts as f64) * 100.0)
+    }
+}
+
 impl super::ChamberView {
+    /// Current consecutive passed-gate streak per quark over `self.messages`,
+    /// reusing [`super::QuarkStats::apply_receipt_verdict`] as the single source of truth.
+    pub fn green_streaks_by_quark(&self) -> HashMap<&str, u64> {
+        let mut per_quark: HashMap<&str, QuarkStats> = HashMap::new();
+        for m in &self.messages {
+            if let Some(receipt) = m.receipt.as_ref() {
+                per_quark
+                    .entry(m.from.as_str())
+                    .or_default()
+                    .apply_receipt_verdict(&receipt.gate);
+            }
+        }
+        per_quark
+            .into_iter()
+            .filter_map(|(id, s)| (s.green_streak > 0).then_some((id, s.green_streak)))
+            .collect()
+    }
     /// Aggregate telemetry over a [`StatsWindow`]. `archived` is the projected
     /// messages of the archived sessions (`load_archived_messages`); it is ignored for
     /// [`StatsWindow::Session`] (live field only) and, for the wider windows, merged
@@ -155,6 +203,10 @@ impl super::ChamberView {
                 _ => {}
             }
 
+            if let Some(receipt) = m.receipt.as_ref() {
+                s.apply_receipt_verdict(&receipt.gate);
+            }
+
             let has_spend_payload = m.usage.is_some() || m.legacy_used_tokens.is_some();
             let count_spend = match m.turn.as_deref() {
                 Some(tid) if has_spend_payload => counted_turns.insert(tid.to_string()),
@@ -228,10 +280,16 @@ impl super::ChamberView {
             .roster
             .iter()
             .map(|r| {
-                (
-                    r.id.clone(),
-                    stats.remove(r.id.as_str()).unwrap_or_default(),
-                )
+                let mut qs = stats.remove(r.id.as_str()).unwrap_or_default();
+                qs.kudos_received = self.kudos_received(r.id.as_str());
+                qs.achievements = super::reactions::compute_quark_achievements(
+                    qs.landed_commits,
+                    qs.gate_attempts,
+                    qs.gate_passes,
+                    qs.best_green_streak,
+                    qs.kudos_received,
+                );
+                (r.id.clone(), qs)
             })
             .collect();
         out
@@ -414,5 +472,126 @@ mod tests {
         assert_eq!(timeline.points.len(), 2);
         assert_eq!(timeline.points[0].team, 200.0);
         assert_eq!(timeline.points[1].team, 700.0);
+    }
+
+    fn receipt_row(
+        from: &str,
+        ts: chrono::DateTime<Utc>,
+        gate: hadron_lattice::GateVerdict,
+    ) -> MessageRow {
+        MessageRow {
+            receipt: Some(hadron_lattice::WorkerReceipt::from_parts(
+                "quark/test/01X",
+                Some("deadbeef"),
+                &["src/lib.rs".to_string()],
+                gate,
+                Some(1.5),
+            )),
+            ..test_message_row(from, ts, None)
+        }
+    }
+
+    #[test]
+    fn receipt_verdicts_track_streaks_resets_and_preservation() {
+        use hadron_lattice::GateVerdict;
+        let t0 = Utc::now();
+        let messages = vec![
+            receipt_row("agy", t0, GateVerdict::Passed),
+            receipt_row("agy", t0 + Duration::seconds(1), GateVerdict::NoCommits),
+            receipt_row("agy", t0 + Duration::seconds(2), GateVerdict::Passed),
+            receipt_row("agy", t0 + Duration::seconds(3), GateVerdict::AlreadyOnBase),
+            receipt_row("agy", t0 + Duration::seconds(4), GateVerdict::Skipped),
+            receipt_row("agy", t0 + Duration::seconds(5), GateVerdict::Passed),
+            receipt_row("agy", t0 + Duration::seconds(6), GateVerdict::Red),
+            receipt_row("agy", t0 + Duration::seconds(7), GateVerdict::Passed),
+            receipt_row(
+                "agy",
+                t0 + Duration::seconds(8),
+                GateVerdict::Rejected { reason: "lint".into() },
+            ),
+            receipt_row("agy", t0 + Duration::seconds(9), GateVerdict::Passed),
+            receipt_row("agy", t0 + Duration::seconds(10), GateVerdict::Conflicted),
+            receipt_row("agy", t0 + Duration::seconds(11), GateVerdict::Passed),
+            receipt_row("agy", t0 + Duration::seconds(12), GateVerdict::Other("note".into())),
+            receipt_row("agy", t0 + Duration::seconds(13), GateVerdict::Passed),
+        ];
+
+        let view = ChamberView {
+            roster: vec![test_roster_row("agy", Transport::Cli)],
+            messages: messages.clone(),
+            ..Default::default()
+        };
+
+        let stats = view.stats_for(&[], StatsWindow::Session, t0 + Duration::seconds(20));
+        let agy = &stats.per_quark.iter().find(|(id, _)| id == "agy").unwrap().1;
+        assert_eq!(agy.landed_commits, 7);
+        assert_eq!(agy.gate_passes, 7);
+        assert_eq!(agy.gate_attempts, 10);
+        assert_eq!(agy.green_streak, 2);
+        assert_eq!(agy.best_green_streak, 3);
+        assert_eq!(agy.gate_pass_rate_pct(), Some(70.0));
+        assert_eq!(QuarkStats::default().gate_pass_rate_pct(), None);
+
+        let streaks = view.green_streaks_by_quark();
+        assert_eq!(streaks.get("agy").copied(), Some(2));
+    }
+
+    #[test]
+    fn project_and_stats_populate_kudos_and_achievements_from_lattice_ssot() {
+        use hadron_lattice::{Actor, Event, Flavor, GateVerdict, Kind, QuarkId, Seat, Team, WorkerReceipt};
+        use crate::model::{project_with_team, QuarkAchievement};
+
+        let mut team = Team::default();
+        team.quarks.push(Seat::cli(QuarkId::new("cli-agy"), "agy", "gemini", Flavor::Worker));
+        team.quarks.push(Seat::cli(QuarkId::new("acp-agy"), "agy", "gemini", Flavor::Worker));
+
+        let mut events = Vec::new();
+        let mut landed_ids = Vec::new();
+        for i in 0..5 {
+            let mut ev = Event::new(
+                Actor::Quark(QuarkId::new("cli-agy")),
+                None,
+                Kind::Message { body: format!("land {i}") },
+            );
+            ev = ev.with_receipt(WorkerReceipt::from_parts(
+                "quark/cli-agy/01X",
+                Some("deadbeef"),
+                &["src/lib.rs".to_string()],
+                GateVerdict::Passed,
+                Some(1.0),
+            ));
+            landed_ids.push(ev.id);
+            events.push(ev);
+        }
+        let react = |from: Actor, target, emoji: &str| {
+            Event::new(from, None, Kind::Reaction { target, emoji: emoji.to_string() })
+        };
+        // 3 non-self kudos on cli-agy + 1 self reaction (excluded) + 1 toggled off (excluded).
+        events.push(react(Actor::Human, landed_ids[0], "🔥"));
+        events.push(react(Actor::Human, landed_ids[1], "✨"));
+        events.push(react(Actor::Quark(QuarkId::new("acp-agy")), landed_ids[2], "🎯"));
+        events.push(react(Actor::Quark(QuarkId::new("cli-agy")), landed_ids[0], "❤️"));
+        events.push(react(Actor::Human, landed_ids[3], "👏"));
+        events.push(react(Actor::Human, landed_ids[3], "👏"));
+
+        let view = project_with_team(&events, &team, &team);
+        assert_eq!(view.kudos_received("cli-agy"), 3);
+        assert_eq!(view.kudos_received("acp-agy"), 0);
+
+        let stats = view.stats_for(&[], StatsWindow::Session, Utc::now());
+        let cli = &stats.per_quark.iter().find(|(id, _)| id == "cli-agy").unwrap().1;
+        assert_eq!(cli.kudos_received, 3);
+        assert_eq!(
+            cli.achievements,
+            vec![
+                QuarkAchievement::FirstLand,
+                QuarkAchievement::HotStreak,
+                QuarkAchievement::IronGate,
+                QuarkAchievement::CrowdFavorite,
+            ]
+        );
+        let acp = &stats.per_quark.iter().find(|(id, _)| id == "acp-agy").unwrap().1;
+        assert_eq!(acp.kudos_received, 0);
+        assert!(acp.achievements.is_empty());
     }
 }

@@ -2867,8 +2867,10 @@ impl super::Chamber {
             crate::config::ChatDensity::Comfortable => (px(10.0), px(4.0), 28.0, px(12.0)),
             crate::config::ChatDensity::Compact => (px(5.0), px(1.0), 20.0, px(6.0)),
         };
+        let row_group = chat_message_row_group_name(ix);
         h_flex()
-            .id(SharedString::from(format!("chat-msg-row-{ix}")))
+            .group(row_group.clone())
+            .id(row_group)
             .w_full()
             .items_start()
             .gap(row_gap)
@@ -3219,8 +3221,150 @@ impl super::Chamber {
                     )
                     .when_some(red_gate_quark(m), |this, quark| {
                         this.child(self.gate_triage_card(ix, &quark, &m.body, chamber_entity.clone()))
+                    })
+                    .when_some(self.view.message_event_id(ix), |this, target_event_id| {
+                        this.child(self.render_reaction_bar(
+                            ix,
+                            target_event_id,
+                            chamber_entity.clone(),
+                        ))
                     }),
             )
+    }
+
+    /// Compact clickable reaction pills + hover-gated quick-react strip beneath a chat
+    /// message. Active pills stay visible at all times while quick-react buttons reveal
+    /// only on parent row hover via GPUI `.group(...)` + `.invisible().group_hover(...)`
+    /// (zero disk I/O, zero global statics, zero layout shift).
+    fn render_reaction_bar(
+        &self,
+        ix: usize,
+        target_event_id: hadron_lattice::Ulid,
+        chamber_entity: Entity<Self>,
+    ) -> impl IntoElement {
+        let chips = self.view.reactions_for_message(ix);
+        let quick_emojis = quick_react_candidates(chips);
+        let visibility = reaction_bar_visibility(chips);
+        let row_group = chat_message_row_group_name(ix);
+
+        let mut bar = h_flex()
+            .id(SharedString::from(format!("chat-reactions-{ix}")))
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .mt_0p5();
+
+        for (chip_ix, chip) in chips.iter().enumerate() {
+            let emoji_label = chip.emoji.clone();
+            let emoji_click = chip.emoji.clone();
+            let count_label = chip.count.to_string();
+            let human_reacted = chip.human_reacted;
+            let tip = SharedString::from(crate::model::format_reaction_tooltip(chip, |actor_id| {
+                self.resolve_identity(actor_id).name
+            }));
+            let ent = chamber_entity.clone();
+
+            let (bg, border, hover_bg, count_color): (gpui::Hsla, gpui::Hsla, gpui::Hsla, gpui::Hsla) =
+                if human_reacted {
+                    (
+                        theme::accent_soft().into(),
+                        theme::accent().opacity(0.45).into(),
+                        theme::accent().opacity(0.22).into(),
+                        theme::accent().into(),
+                    )
+                } else {
+                    (
+                        theme::bg_surface().into(),
+                        theme::glass_highlight(),
+                        theme::bg_surface_raised().into(),
+                        theme::text_secondary().into(),
+                    )
+                };
+
+            bar = bar.child(
+                h_flex()
+                    .id(SharedString::from(format!("chat-react-pill-{ix}-{chip_ix}")))
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_full()
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _window, cx| {
+                        let e = emoji_click.clone();
+                        ent.update(cx, |this, cx| {
+                            this.toggle_reaction(target_event_id, &e, cx);
+                        });
+                    })
+                    .child(div().text_xs().child(emoji_label))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if human_reacted {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::MEDIUM
+                            })
+                            .text_color(count_color)
+                            .child(count_label),
+                    ),
+            );
+        }
+
+        if visibility.mount_quick_react_strip {
+            let mut quick_strip = h_flex()
+                .id(SharedString::from(format!("chat-quick-react-strip-{ix}")))
+                .min_w_0()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .invisible()
+                .group_hover(row_group, |s| s.visible());
+
+            for (q_ix, &emoji) in quick_emojis.iter().enumerate() {
+                let ent = chamber_entity.clone();
+                let tip = SharedString::from(format!("React with {emoji}"));
+                quick_strip = quick_strip.child(
+                    h_flex()
+                        .id(SharedString::from(format!("chat-quick-react-{ix}-{q_ix}")))
+                        .flex_shrink_0()
+                        .items_center()
+                        .px_1()
+                        .py_0p5()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(gpui::transparent_black())
+                        .opacity(0.65)
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.opacity(1.0)
+                                .bg(theme::bg_surface_raised())
+                                .border_color(theme::glass_highlight())
+                        })
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _window, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.toggle_reaction(target_event_id, emoji, cx);
+                            });
+                        })
+                        .child(div().text_xs().child(emoji)),
+                );
+            }
+
+            bar = bar.child(quick_strip);
+        }
+
+        bar
     }
 
     /// Action bar under a red merge-gate notice. Every handler goes through an
@@ -3446,6 +3590,134 @@ fn promote_lesson_fields(text: &str, fallback_ts: i64) -> (String, String) {
             desc
         },
     )
+}
+
+/// Deterministic GPUI hover group name for a chat message row, shared between the
+/// outer message row `.group(...)` and the hover-gated quick-react strip inside
+/// [`Chamber::render_reaction_bar`].
+pub(super) fn chat_message_row_group_name(ix: usize) -> SharedString {
+    SharedString::from(format!("chat-msg-row-{ix}"))
+}
+
+/// Pure visibility policy for the hover-gated quick-react strip beneath a message:
+/// active reaction pills stay visible at all times, while quick-react buttons only
+/// mount when unused default emojis remain and reveal only while the row is hovered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReactionBarVisibility {
+    pub show_active_chips: bool,
+    pub mount_quick_react_strip: bool,
+    pub quick_react_visible_on_idle: bool,
+    pub quick_react_visible_on_row_hover: bool,
+}
+
+pub(super) fn reaction_bar_visibility(
+    active: &[crate::model::ReactionChip],
+) -> ReactionBarVisibility {
+    let has_quick = !quick_react_candidates(active).is_empty();
+    ReactionBarVisibility {
+        show_active_chips: !active.is_empty(),
+        mount_quick_react_strip: has_quick,
+        quick_react_visible_on_idle: false,
+        quick_react_visible_on_row_hover: has_quick,
+    }
+}
+
+/// Quick-react palette candidates for a message: [`hadron_lattice::DEFAULT_REACTION_EMOJIS`]
+/// excluding emojis that already have an active [`crate::model::ReactionChip`] on the row
+/// (clicking the active chip already toggles it).
+pub(super) fn quick_react_candidates(
+    active: &[crate::model::ReactionChip],
+) -> Vec<&'static str> {
+    hadron_lattice::DEFAULT_REACTION_EMOJIS
+        .iter()
+        .copied()
+        .filter(|&emoji| !active.iter().any(|chip| chip.emoji == emoji))
+        .collect()
+}
+
+#[cfg(test)]
+mod reaction_bar_tests {
+    use super::{
+        chat_message_row_group_name, quick_react_candidates, reaction_bar_visibility,
+        ReactionBarVisibility,
+    };
+    use crate::model::ReactionChip;
+
+    #[test]
+    fn quick_react_candidates_omits_already_active_emojis() {
+        let all = quick_react_candidates(&[]);
+        assert_eq!(all, hadron_lattice::DEFAULT_REACTION_EMOJIS);
+
+        let active = vec![
+            ReactionChip {
+                emoji: "🔥".into(),
+                count: 2,
+                actors: vec!["human".into(), "agy".into()],
+                human_reacted: true,
+            },
+            ReactionChip {
+                emoji: "❤️".into(),
+                count: 1,
+                actors: vec!["opus".into()],
+                human_reacted: false,
+            },
+        ];
+        let remaining = quick_react_candidates(&active);
+        assert_eq!(remaining, vec!["✨", "🎯", "🙌"]);
+    }
+
+    #[test]
+    fn reaction_bar_visibility_hides_quick_react_until_row_hover_and_keeps_active_chips() {
+        assert_eq!(chat_message_row_group_name(7).as_ref(), "chat-msg-row-7");
+
+        // No active chips: idle hides quick-react, row hover reveals quick-react.
+        assert_eq!(
+            reaction_bar_visibility(&[]),
+            ReactionBarVisibility {
+                show_active_chips: false,
+                mount_quick_react_strip: true,
+                quick_react_visible_on_idle: false,
+                quick_react_visible_on_row_hover: true,
+            }
+        );
+
+        // Some active chips: active chips always shown, remaining quick-react hover-gated.
+        let partial = vec![ReactionChip {
+            emoji: "🔥".into(),
+            count: 1,
+            actors: vec!["human".into()],
+            human_reacted: true,
+        }];
+        assert_eq!(
+            reaction_bar_visibility(&partial),
+            ReactionBarVisibility {
+                show_active_chips: true,
+                mount_quick_react_strip: true,
+                quick_react_visible_on_idle: false,
+                quick_react_visible_on_row_hover: true,
+            }
+        );
+
+        // All default emojis active: no quick-react strip needs to be mounted.
+        let all_active: Vec<ReactionChip> = hadron_lattice::DEFAULT_REACTION_EMOJIS
+            .iter()
+            .map(|&e| ReactionChip {
+                emoji: e.into(),
+                count: 1,
+                actors: vec!["human".into()],
+                human_reacted: true,
+            })
+            .collect();
+        assert_eq!(
+            reaction_bar_visibility(&all_active),
+            ReactionBarVisibility {
+                show_active_chips: true,
+                mount_quick_react_strip: false,
+                quick_react_visible_on_idle: false,
+                quick_react_visible_on_row_hover: false,
+            }
+        );
+    }
 }
 
 #[cfg(test)]

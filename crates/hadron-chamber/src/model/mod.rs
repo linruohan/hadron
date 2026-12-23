@@ -9,6 +9,7 @@ use hadron_gatekeeper::{global_mode, has_override, resolve_mode, Mode};
 use hadron_lattice::{Actor, Event, Kind, QuarkId, QuarkState, Team};
 
 mod stats;
+pub mod reactions;
 pub mod tasks;
 pub mod timeline;
 pub mod breadcrumb;
@@ -16,6 +17,10 @@ pub mod repl;
 #[cfg(test)]
 mod tests;
 
+pub use reactions::{
+    compute_quark_achievements, fold_reactions, format_reaction_tooltip,
+    kudos_received_by_quark, QuarkAchievement, ReactionChip,
+};
 pub use repl::{evaluate_repl_input, ReplResult};
 pub use stats::{downsample_context_points, downsample_spend_points, downsample_turn_spend};
 pub use tasks::{SwarmTask, TaskState};
@@ -1037,6 +1042,16 @@ pub struct QuarkStats {
     pub total_edits: u64,
     pub total_commands: u64,
     pub total_snapshots: u64,
+    pub landed_commits: u64,
+    pub gate_attempts: u64,
+    pub gate_passes: u64,
+    pub green_streak: u64,
+    pub best_green_streak: u64,
+    /// Active non-self kudos reactions received on this quark's messages.
+    pub kudos_received: usize,
+    /// Earned milestone badges derived from receipts and kudos via SSOT
+    /// [`hadron_lattice::reactions::compute_quark_achievements`].
+    pub achievements: Vec<QuarkAchievement>,
     pub cost_usd: Option<f64>,
     pub context: Option<hadron_lattice::ContextUsage>,
     pub quota: Vec<hadron_lattice::QuotaBucket>,
@@ -1162,6 +1177,36 @@ pub struct ChamberView {
     pub pending_permission: Option<hadron_gatekeeper::PendingPermission>,
     /// The swarm's live task feed — see [`tasks::swarm_tasks`]. Newest-first.
     pub tasks: Vec<SwarmTask>,
+    /// Event ULIDs aligned 1:1 with [`Self::messages`] (`message_event_ids[ix]` is the
+    /// field event ULID for `messages[ix]`). Kept alongside `messages` to avoid churning
+    /// `MessageRow` struct literals across unrelated modules.
+    pub message_event_ids: Vec<hadron_lattice::Ulid>,
+    /// Active reaction chips folded from append-only [`Kind::Reaction`] events, keyed by
+    /// target event ULID.
+    pub reactions: HashMap<hadron_lattice::Ulid, Vec<ReactionChip>>,
+    /// Active non-self kudos reactions received per quark ID, computed from SSOT
+    /// [`hadron_lattice::reactions::kudos_received_by_quark`].
+    pub kudos_by_quark: HashMap<String, usize>,
+}
+
+impl ChamberView {
+    /// Field event ULID corresponding to `self.messages[ix]`, if aligned.
+    pub fn message_event_id(&self, ix: usize) -> Option<hadron_lattice::Ulid> {
+        self.message_event_ids.get(ix).copied()
+    }
+
+    /// Active reaction chips targeting `self.messages[ix]`.
+    pub fn reactions_for_message(&self, ix: usize) -> &[ReactionChip] {
+        self.message_event_id(ix)
+            .and_then(|id| self.reactions.get(&id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Active non-self kudos reactions received by `quark_id` on the live field.
+    pub fn kudos_received(&self, quark_id: &str) -> usize {
+        self.kudos_by_quark.get(quark_id).copied().unwrap_or(0)
+    }
 }
 
 fn actor_str(a: &Actor) -> String {
@@ -1247,6 +1292,10 @@ fn render_row(e: &Event, turn_usages: &HashMap<String, hadron_lattice::Usage>) -
             (format!("force-restart requested{target}"), "reboot")
         }
         Kind::SessionName { name } => (format!("session renamed to \"{name}\""), "session_name"),
+        Kind::Reaction { target, emoji } => {
+            let short: String = target.to_string().chars().take(8).collect();
+            (format!("reacted {emoji} to {short}"), "reaction")
+        }
         Kind::Unknown { kind, .. } => (format!("unrecognized event: {kind}"), "unrecognized"),
     };
     // Always lift a legacy footer out of a message body; a structured receipt wins.
@@ -1413,6 +1462,7 @@ pub fn load_archived_messages(sessions_dir: &std::path::Path) -> Vec<MessageRow>
 /// roster row.
 pub fn project_with_team(events: &[Event], team: &Team, global: &Team) -> ChamberView {
     let mut messages = Vec::with_capacity(events.len());
+    let mut message_event_ids = Vec::with_capacity(events.len());
     let mut order: Vec<String> = Vec::new();
     let mut tokens: HashMap<String, u32> = HashMap::new();
     let mut unknown_turns: HashMap<String, u32> = HashMap::new();
@@ -1452,6 +1502,7 @@ pub fn project_with_team(events: &[Event], team: &Team, global: &Team) -> Chambe
             }
         }
         messages.push(render_row(e, &turn_usages));
+        message_event_ids.push(e.id);
     }
 
     // Adopted quarks that have not spoken yet still belong on the roster (seeded from
@@ -1553,6 +1604,9 @@ pub fn project_with_team(events: &[Event], team: &Team, global: &Team) -> Chambe
         global_mode: global_mode(events),
         pending_permission: hadron_gatekeeper::any_pending_permission(events),
         tasks: tasks::swarm_tasks(events),
+        message_event_ids,
+        reactions: reactions::fold_reactions(events),
+        kudos_by_quark: reactions::kudos_received_by_quark(events),
     }
 }
 

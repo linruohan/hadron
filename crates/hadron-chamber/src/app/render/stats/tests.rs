@@ -2090,3 +2090,118 @@ fn session_cost_budget_meter_view_covers_all_states_and_theme_polarity() {
     assert_ne!(budget_meter_tone_color(BudgetMeterTone::Warning), dark_warn);
     assert_ne!(budget_meter_tone_color(BudgetMeterTone::Exceeded), dark_err);
 }
+
+#[test]
+fn quark_pride_helpers_format_pass_rate_streak_and_receipt_activity() {
+    use super::{format_quark_gate_pass_rate, format_quark_green_streak, is_stats_quark_active};
+    use crate::model::QuarkStats;
+
+    assert_eq!(format_quark_gate_pass_rate(None, 0, 0), "n/a (0/0)");
+    assert_eq!(format_quark_gate_pass_rate(Some(75.0), 3, 4), "75% (3/4)");
+    assert_eq!(format_quark_green_streak(0), "0");
+    assert_eq!(format_quark_green_streak(1), "1");
+    assert_eq!(format_quark_green_streak(2), "🔥 2");
+    assert_eq!(format_quark_green_streak(9), "🔥 9");
+
+    let empty = QuarkStats::default();
+    assert!(!is_stats_quark_active(&empty, false, false));
+
+    let receipt_only = QuarkStats {
+        gate_attempts: 1,
+        ..Default::default()
+    };
+    assert!(is_stats_quark_active(&receipt_only, false, false));
+
+    let landed_only = QuarkStats {
+        landed_commits: 1,
+        ..Default::default()
+    };
+    assert!(is_stats_quark_active(&landed_only, false, false));
+
+    let kudos_only = QuarkStats {
+        kudos_received: 2,
+        ..Default::default()
+    };
+    assert!(is_stats_quark_active(&kudos_only, false, false));
+}
+
+#[test]
+fn swarm_leaderboard_ranks_by_landed_kudos_streak_turns_and_formats_badges() {
+    use super::{
+        build_swarm_leaderboard, format_achievement_badge, format_kudos_badge,
+        format_kudos_tooltip, format_kudos_value,
+    };
+    use crate::model::{QuarkAchievement, QuarkStats};
+
+    assert_eq!(format_kudos_value(0), "0");
+    assert_eq!(format_kudos_value(3), "✨ 3");
+    assert_eq!(format_kudos_badge(0), None);
+    assert_eq!(format_kudos_badge(1).as_deref(), Some("✨ 1"));
+    assert_eq!(format_kudos_tooltip(1), "1 kudos reaction received");
+    assert_eq!(format_kudos_tooltip(4), "4 kudos reactions received");
+    assert_eq!(
+        format_achievement_badge(QuarkAchievement::FirstLand),
+        "🚀 First Land"
+    );
+    assert_eq!(
+        format_achievement_badge(QuarkAchievement::HotStreak),
+        "🔥 Hot Streak"
+    );
+    assert_eq!(
+        format_achievement_badge(QuarkAchievement::IronGate),
+        "🛡️ Iron Gate"
+    );
+    assert_eq!(
+        format_achievement_badge(QuarkAchievement::CrowdFavorite),
+        "✨ Crowd Favorite"
+    );
+
+    let per_quark = vec![
+        ("idle".into(), "Idle".into(), QuarkStats::default()),
+        (
+            "b".into(),
+            "Bravo".into(),
+            QuarkStats {
+                landed_commits: 2,
+                kudos_received: 5,
+                best_green_streak: 2,
+                turns: 4,
+                ..Default::default()
+            },
+        ),
+        (
+            "a".into(),
+            "Alpha".into(),
+            QuarkStats {
+                landed_commits: 3,
+                gate_attempts: 3,
+                gate_passes: 3,
+                green_streak: 3,
+                best_green_streak: 3,
+                kudos_received: 1,
+                turns: 5,
+                achievements: vec![QuarkAchievement::FirstLand, QuarkAchievement::HotStreak],
+                ..Default::default()
+            },
+        ),
+        (
+            "c".into(),
+            "Charlie".into(),
+            QuarkStats {
+                landed_commits: 2,
+                kudos_received: 2,
+                best_green_streak: 2,
+                turns: 9,
+                ..Default::default()
+            },
+        ),
+    ];
+
+    let board = build_swarm_leaderboard(&per_quark);
+    let ids: Vec<&str> = board.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, vec!["a", "b", "c"]);
+    assert_eq!(board[0].rank, 1);
+    assert_eq!(board[0].gate_pass_rate_pct, Some(100.0));
+    assert_eq!(board[1].rank, 2);
+    assert_eq!(board[2].rank, 3);
+}
