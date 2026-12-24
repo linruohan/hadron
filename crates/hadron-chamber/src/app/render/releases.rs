@@ -23,6 +23,36 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.24",
+        date: Some("2026-12-24"),
+        added: &[
+            "Promoted Merge-Gate Guards & Stale-Binary Warnings (hadron-gatekeeper, hadron-gluon): Promoted Tokio Notify::notify_waiters and Raw Lockfile create_new guards into InvariantLinter with byte-aligned MaskWithSpaces segment scanning; added non-blocking stderr stale-binary version warnings to audit-diff and eval via SSOT 64 KiB bounded Cargo.toml reads and ancestor .hadron root resolution",
+        ],
+        changed: &[
+            "Semver Dependency Updates & Image Hash SSOT (Cargo.lock, hadron-chamber): Updated 11 semver-compatible dependencies (rmcp 3.17.0, thiserror 2.0.24, uuid 1.30.0, zune-jpeg 0.5.19, zune-core 0.5.6, zune-inflate 0.2.56, pxfm 0.2.3, siphasher 1.0.6) while preserving exact GPUI pins, and unified markdown-img-fallback onto SSOT image_card_element_hash",
+        ],
+        fixed: &[
+            "Cross-Platform File, Screenshot & @assets Link Opening (hadron-chamber): Fixed Windows, WSL UNC, Linux, and macOS file/screenshot/@assets opening via RFC 8089 file URLs, ShellExecuteW, separate-argv WSL explorer.exe /select, workspace-normalized badge links, case-insensitive FILE:// matching, NUL-byte rejection, and early drops on rejected remote UNC file:// URLs",
+            "Duplicate Image & Badge Pill Element IDs (hadron-chamber): Threaded Markdown source_range into ImageCard, markdown-img-fallback, and BadgePlugin pills so repeated image URLs and multiple badge rows in one message always receive distinct GPUI ElementIds",
+            "Workspace-Wide Bounded File Reads (hadron-gluon, hadron-forge, hadron-forge-mcp, hadron-chamber): Migrated nucleus_store, dream_daemon (features/index/invariants), merge forge_block_conflicts, hadron-forge nucleus search, MCP screenshot base64 encoding, Cargo.toml version checks, and Chamber config/headless/Cargo.lock reads onto SSOT read_bounded_utf8/read_bounded_bytes",
+        ],
+    },
+    Release {
+        version: "0.34.23",
+        date: Some("2026-12-23"),
+        added: &[
+            "Chat Image Paste, Drag-and-Drop, Attach & Multi-Format ACP Screenshots (hadron-chamber, hadron-gluon): Added off-thread clipboard image paste (with pure-Rust 24/32-bit BMP->PNG transcoding), external image/file drag-and-drop, Attach picker, removable thumbnail chips, jailed inline Markdown images, async 64 KiB ImageCard metadata probing, and worktree-safe .png/.jpg/.webp/.gif ACP extraction",
+            "Universal Markdown Highlighting & Code-Block Badges (hadron-chamber): Registered 100+ tree-sitter language aliases and case variants, added LexicalCodeBlockPlugin fallback highlighting for 20+ non-tree-sitter languages (Dockerfile, PowerShell, HCL/Terraform, Nix, INI, Dart, Haskell, Solidity, etc.), and restored language + line-count badges alongside Copy",
+            "Elevated Callout Cards & GFM Alerts (hadron-chamber): Added StyleBlockPlugin rendering semantic fences (note, info, tip, warning, danger, success, important), style-*/callout-* semantic & color cards with optional custom titles, and > [!NOTE]/[WARNING]/[CAUTION] GFM alerts as distinct rounded tinted cards in dark and Daylight themes",
+            "Quote/Reply & Workspace Mention Actions (hadron-chamber, docs/): Added Quote / Reply in chat hover bars and context menus, unified Mention in Chat across File Tree, File Preview, and Workspace Search headers, and documented media/callout shortcuts in /help and docs/commands.md",
+        ],
+        changed: &[],
+        fixed: &[
+            "Default Info Severity for All Gluon Notices (hadron-chamber, hadron-gluon): Defaulted unlabelled Actor::Gluon messages to Severity::Info in Chamber projection and stamped Severity::Info on gating, /learn nudge, empty-handoff, and post-clear emitters",
+            "Nested Callout Image Jail, Badge Click Jail & Fence Parsing (hadron-chamber): Attached shared jailed_markdown_image_source and render_code_block_actions inside StyleBlockPlugin, replaced unjailed BadgePlugin click fallbacks with lexical resolve_safe_badge_link_target off-thread, unified lexical raster path validation, and hardened backtick tracking inside callouts",
+        ],
+    },
+    Release {
         version: "0.34.22",
         date: Some("2026-12-22"),
         added: &[

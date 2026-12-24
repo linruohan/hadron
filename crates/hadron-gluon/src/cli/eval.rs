@@ -263,6 +263,21 @@ fn repo_dir_for_field_path(field_path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+fn workspace_root_for_version_check(repo_dir: &Path) -> &Path {
+    for ancestor in repo_dir.ancestors() {
+        if ancestor.file_name().is_some_and(|n| n == ".hadron") {
+            if let Some(parent) = ancestor.parent() {
+                return if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+            }
+        }
+    }
+    repo_dir
+}
+
 /// Evaluates trajectory metrics for `field.jsonl` (`eval` subcommand).
 ///
 /// Expects `args` to start with the subcommand name (e.g. `["eval", "--recent", "5"]`,
@@ -286,7 +301,9 @@ pub fn run_eval_cli<I: IntoIterator<Item = String>>(args: I) -> anyhow::Result<i
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         resolve_default_eval_field_path(&cwd)
     });
-    let binary_drift = crate::eval::detect_binary_drift(repo_dir_for_field_path(&field_path));
+    let eval_repo_dir = repo_dir_for_field_path(&field_path);
+    super::warn_if_hadron_binary_stale(workspace_root_for_version_check(eval_repo_dir));
+    let binary_drift = crate::eval::detect_binary_drift(eval_repo_dir);
     if let Some(n) = parsed.trend {
         let mut trend =
             crate::eval::evaluate_field_trend(&field_path, parsed.team_path.as_deref(), n)?;
@@ -590,6 +607,30 @@ mod tests {
         assert_eq!(
             crate::eval::detect_binary_drift(repo_dir_for_field_path(&other_field)),
             None
+        );
+    }
+
+    #[test]
+    fn workspace_root_for_version_check_walks_ancestors_for_archived_fields() {
+        assert_eq!(
+            workspace_root_for_version_check(Path::new("/repo/.hadron")),
+            Path::new("/repo")
+        );
+        assert_eq!(
+            workspace_root_for_version_check(Path::new("/repo/.hadron/sessions/20261224_100000")),
+            Path::new("/repo")
+        );
+        assert_eq!(
+            workspace_root_for_version_check(Path::new(".hadron/sessions/20261224_100000")),
+            Path::new(".")
+        );
+        assert_eq!(
+            workspace_root_for_version_check(Path::new("/repo/.hadron/trees/wt/.hadron")),
+            Path::new("/repo/.hadron/trees/wt")
+        );
+        assert_eq!(
+            workspace_root_for_version_check(Path::new("/unrelated/repo")),
+            Path::new("/unrelated/repo")
         );
     }
 

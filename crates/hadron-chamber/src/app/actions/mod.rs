@@ -35,6 +35,19 @@ pub(super) use team::{
 #[cfg(test)]
 use team::{TeamSaveCoordinator, TeamSaveLane};
 
+/// Build a chat `Kind::Message` event, defaulting `Actor::Gluon` notices to
+/// `Severity::Info` so Chamber-generated system replies always render with the
+/// semantic info card background.
+pub(super) fn build_chat_message_event(from: Actor, body: String) -> Event {
+    let is_gluon = from == Actor::Gluon;
+    let event = Event::new(from, None, Kind::Message { body });
+    if is_gluon {
+        event.with_severity(hadron_lattice::Severity::Info)
+    } else {
+        event
+    }
+}
+
 /// Execute an async gluon future on a shared chamber Tokio runtime from a background
 /// thread, avoiding per-command runtime construction/teardown.
 pub(super) fn block_on_shared_tokio<F, T>(fut: F) -> std::io::Result<T>
@@ -968,7 +981,7 @@ impl Chamber {
     /// (via [`Self::sync_view`]) is also the one place that keeps
     /// `chat_message_ixs`/`chat_list_state` in step with it.
     pub(super) fn post_chat_message(&mut self, from: Actor, body: String, cx: &mut Context<Self>) {
-        self.post_chat_event(Event::new(from, None, Kind::Message { body }), cx);
+        self.post_chat_event(build_chat_message_event(from, body), cx);
     }
 
     /// A human message posted by a skill slash command, carrying the skill id as data
@@ -1789,16 +1802,7 @@ impl Chamber {
             ContextMenuAction::OpenInFolder(path) => {
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
                 let full_path = resolve_open_in_folder_target(&repo_root, &path);
-                cx.background_executor()
-                    .spawn(async move {
-                        let target = if full_path.is_file() {
-                            full_path.parent().unwrap_or(&full_path).to_path_buf()
-                        } else {
-                            full_path
-                        };
-                        crate::sys::open_path_or_url(&target.display().to_string());
-                    })
-                    .detach();
+                crate::sys::reveal_in_file_manager(&full_path);
             }
             ContextMenuAction::CopyRelativePath(path) => {
                 let rel = path.trim_matches('/').to_string();
@@ -2382,21 +2386,16 @@ impl Chamber {
             }
             ContextMenuAction::InsertFileMention(path) => {
                 let clean = path.trim_matches('/');
-                let cur = self.input.read(cx).value().to_string();
-                let sep = if cur.is_empty() || cur.ends_with(char::is_whitespace) {
-                    ""
-                } else {
-                    " "
-                };
-                let next = format!("{cur}{sep}@{clean} ");
-                if self.chat_tab != ChatTab::Chat {
-                    self.chat_tab = ChatTab::Chat;
+                if !clean.is_empty() {
+                    if self.chat_tab != ChatTab::Chat {
+                        self.chat_tab = ChatTab::Chat;
+                    }
+                    self.insert_file_mentions_into_composer(
+                        &[format!("@{clean}")],
+                        window,
+                        cx,
+                    );
                 }
-                self.input.update(cx, |s, cx| {
-                    s.set_value(next, window, cx);
-                    s.focus(window, cx);
-                });
-                cx.notify();
             }
             other => self.handle_context_menu_action(other, cx),
         }
@@ -2417,7 +2416,7 @@ impl Chamber {
         cx: &mut Context<Self>,
     ) {
         let resolved = crate::sys::resolve_file_url_for_workspace(
-            &format!("file://{}", path.display()),
+            &crate::sys::path_to_file_url(path),
             Some(&self.path),
         )
         .map(|(p, _)| p)

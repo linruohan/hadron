@@ -241,6 +241,14 @@ pub struct BadgeRowData {
     pub badges: Vec<BadgeItem>,
 }
 
+#[cfg(feature = "gui")]
+fn badge_pill_element_hash(source_range: Option<&std::ops::Range<usize>>, idx: usize) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    source_range.hash(&mut hasher);
+    idx.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// A MarkdownPlugin that intercepts rows of badges/shields and renders them as native styled GPUI pills.
 #[cfg(feature = "gui")]
 #[derive(Clone, Default)]
@@ -328,15 +336,18 @@ impl MarkdownPlugin for BadgePlugin {
             .my_2()
             .items_center();
 
+        let source_range = node.source_range();
         for (idx, badge) in data.badges.iter().enumerate() {
             let (bg_color, text_color) = badge_color(&badge.color_name);
             let link_url = badge.link_url.clone();
             let tooltip_text = link_url
                 .clone()
                 .unwrap_or_else(|| format!("{}: {}", badge.label, badge.status));
+            let pill_hash = badge_pill_element_hash(source_range.as_ref(), idx);
 
             let pill = div()
-                .id(ElementId::NamedInteger("badge-pill".into(), idx as u64))
+                .id(ElementId::NamedInteger("badge-pill".into(), pill_hash))
+                .debug_selector(move || format!("badge-pill-{pill_hash}"))
                 .flex()
                 .items_center()
                 .rounded(px(4.0))
@@ -354,16 +365,15 @@ impl MarkdownPlugin for BadgePlugin {
                     this.on_click(move |_, window, cx| {
                         gpui_base::TextSelection::end(window, cx);
                         cx.stop_propagation();
-                        if url.starts_with("http://") || url.starts_with("https://") {
-                            crate::sys::open_path_or_url(&url);
-                        } else {
-                            let repo_root = std::env::current_dir().unwrap_or_default();
-                            let candidate = repo_root.join(url.trim_start_matches("./"));
-                            if candidate.exists() {
-                                crate::sys::open_path_or_url(&candidate.display().to_string());
-                            } else {
-                                crate::sys::open_path_or_url(&url);
-                            }
+                        if let Some(target) = resolve_safe_badge_link_target(
+                            &url,
+                            crate::app::active_workspace_repo_root().as_deref(),
+                        ) {
+                            cx.background_executor()
+                                .spawn(async move {
+                                    crate::sys::open_path_or_url(&target);
+                                })
+                                .detach();
                         }
                     })
                 })
@@ -452,124 +462,233 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Probes image format dimensions and byte size.
-pub fn probe_image_meta(path: &std::path::Path) -> (Option<(u32, u32)>, Option<u64>) {
-    let file_size = std::fs::metadata(path).map(|m| m.len()).ok();
-    let Ok(data) = std::fs::read(path) else {
-        return (None, file_size);
-    };
+/// Maximum prefix bytes read from disk when probing raster image headers (`PNG`/`GIF`/`WebP`/`JPEG`).
+const MAX_IMAGE_HEADER_PROBE_BYTES: usize = 64 * 1024;
+/// Upper bound on cached off-thread `ImageCard` metadata entries to bound process memory.
+const MAX_IMAGE_META_CACHE_ENTRIES: usize = 512;
 
-    let dims = probe_image_dimensions_from_bytes(&data);
+/// Cached raster image metadata probed strictly off the GPUI render thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImageMeta {
+    pub dimensions: Option<(u32, u32)>,
+    pub byte_len: Option<u64>,
+}
+
+/// Non-blocking cache lookup state for `ImageCard::render`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageMetaLookup {
+    /// Metadata is already cached in memory.
+    Ready(ImageMeta),
+    /// A background probe is already in flight for this path.
+    Loading,
+    /// Cache miss — caller should spawn a single off-thread probe and call [`store_image_meta`].
+    NeedProbe,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ImageMetaCacheEntry {
+    Loading,
+    Ready(ImageMeta),
+}
+
+fn image_meta_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, ImageMetaCacheEntry>>
+{
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, ImageMetaCacheEntry>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Non-blocking O(1) lookup for `ImageCard::render` (zero filesystem I/O).
+///
+/// On first miss, marks `path` as `Loading` and returns [`ImageMetaLookup::NeedProbe`] so only
+/// a single background task probes each image path.
+pub fn lookup_or_mark_image_meta_loading(path: &std::path::Path) -> ImageMetaLookup {
+    let mut guard = image_meta_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match guard.get(path) {
+        Some(ImageMetaCacheEntry::Ready(meta)) => ImageMetaLookup::Ready(*meta),
+        Some(ImageMetaCacheEntry::Loading) => ImageMetaLookup::Loading,
+        None => {
+            if guard.len() >= MAX_IMAGE_META_CACHE_ENTRIES {
+                guard.clear();
+            }
+            guard.insert(path.to_path_buf(), ImageMetaCacheEntry::Loading);
+            ImageMetaLookup::NeedProbe
+        }
+    }
+}
+
+/// Store the completed off-thread image metadata probe result into the in-memory cache.
+pub fn store_image_meta(path: std::path::PathBuf, meta: ImageMeta) {
+    let mut guard = image_meta_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_IMAGE_META_CACHE_ENTRIES && !guard.contains_key(&path) {
+        guard.clear();
+    }
+    guard.insert(path, ImageMetaCacheEntry::Ready(meta));
+}
+
+/// Probes image format dimensions and byte size using a bounded 64 KiB header read (never
+/// loading full multi-megabyte files into memory). Intended strictly for off-thread callers.
+pub fn probe_image_meta(path: &std::path::Path) -> (Option<(u32, u32)>, Option<u64>) {
+    use std::io::Read as _;
+
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return (None, None);
+    };
+    let file_size = file.metadata().map(|m| m.len()).ok();
+    let mut buf = vec![0u8; MAX_IMAGE_HEADER_PROBE_BYTES];
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let dims = probe_image_dimensions_from_bytes(&buf[..filled]);
     (dims, file_size)
 }
 
 /// Probes image dimensions from raw file bytes for PNG, JPEG, GIF, and WebP formats.
+///
+/// Delegates to SSOT [`crate::workspace_io::probe_raster_dimensions`].
 pub fn probe_image_dimensions_from_bytes(data: &[u8]) -> Option<(u32, u32)> {
-    // 1. PNG: \x89PNG\r\n\x1a\n
-    if data.len() >= 24 && &data[0..8] == b"\x89PNG\r\n\x1a\n" {
-        let w = u32::from_be_bytes(data[16..20].try_into().ok()?);
-        let h = u32::from_be_bytes(data[20..24].try_into().ok()?);
-        return Some((w, h));
-    }
-
-    // 2. GIF: GIF87a or GIF89a
-    if data.len() >= 10 && (&data[0..6] == b"GIF87a" || &data[0..6] == b"GIF89a") {
-        let w = u16::from_le_bytes(data[6..8].try_into().ok()?) as u32;
-        let h = u16::from_le_bytes(data[8..10].try_into().ok()?) as u32;
-        return Some((w, h));
-    }
-
-    // 3. JPEG: 0xFF, 0xD8
-    if data.len() >= 4 && data[0] == 0xFF && data[1] == 0xD8 {
-        let mut i = 2;
-        while i + 9 <= data.len() {
-            if data[i] != 0xFF {
-                i += 1;
-                continue;
-            }
-            let marker = data[i + 1];
-            if (0xC0..=0xC3).contains(&marker)
-                || (0xC5..=0xCB).contains(&marker)
-                || (0xCD..=0xCF).contains(&marker)
-            {
-                let h = u16::from_be_bytes([data[i + 5], data[i + 6]]) as u32;
-                let w = u16::from_be_bytes([data[i + 7], data[i + 8]]) as u32;
-                if w > 0 && h > 0 {
-                    return Some((w, h));
-                }
-            }
-            if marker == 0xD9 || marker == 0xDA {
-                break;
-            }
-            if i + 3 < data.len() {
-                let len = u16::from_be_bytes([data[i + 2], data[i + 3]]) as usize;
-                if len >= 2 {
-                    i += 2 + len;
-                } else {
-                    i += 2;
-                }
-            } else {
-                break;
-            }
-        }
-    }
-
-    // 4. WebP: RIFF .... WEBP
-    if data.len() >= 30 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
-        if &data[12..16] == b"VP8 " && data.len() >= 30 {
-            let w = (u16::from_le_bytes([data[26], data[27]]) & 0x3FFF) as u32;
-            let h = (u16::from_le_bytes([data[28], data[29]]) & 0x3FFF) as u32;
-            return Some((w, h));
-        } else if &data[12..16] == b"VP8L" && data.len() >= 25 {
-            let b0 = data[21] as u32;
-            let b1 = data[22] as u32;
-            let b2 = data[23] as u32;
-            let b3 = data[24] as u32;
-            let w = 1 + (((b1 & 0x3F) << 8) | b0);
-            let h = 1 + (((b3 & 0xF) << 10) | (b2 << 2) | ((b1 & 0xC0) >> 6));
-            return Some((w, h));
-        } else if &data[12..16] == b"VP8X" && data.len() >= 30 {
-            let w = 1 + (data[24] as u32 | ((data[25] as u32) << 8) | ((data[26] as u32) << 16));
-            let h = 1 + (data[27] as u32 | ((data[28] as u32) << 8) | ((data[29] as u32) << 16));
-            return Some((w, h));
-        }
-    }
-
-    None
+    crate::workspace_io::probe_raster_dimensions(data)
 }
 
-/// Resolves an image path to an absolute path on disk if it exists.
-pub fn resolve_image_path(url_str: &str, repo_root: &std::path::Path) -> Option<std::path::PathBuf> {
-    let cleaned = if let Some(stripped) = url_str.strip_prefix("file://") {
-        stripped
+/// Pure lexical validator for a workspace-relative path (zero filesystem I/O — safe on GPUI render thread).
+///
+/// Rejects empty strings, NUL bytes, backslashes, URL schemes (`http://`, `file:`, `data:`,
+/// `blob:`, `javascript:`), percent-encoded dots/slashes (`%2e`, `%2f`, `%5c`), Windows drive
+/// prefixes (`C:...`), leading `/`, and any non-`Component::Normal` path segments (`..`, root).
+pub(crate) fn parse_jailed_relative_workspace_path(raw_uri: &str) -> Option<std::path::PathBuf> {
+    let trimmed = raw_uri.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('\\') {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("://")
+        || lower.starts_with("data:")
+        || lower.starts_with("blob:")
+        || lower.starts_with("file:")
+        || lower.starts_with("javascript:")
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+    {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return None;
+    }
+    if trimmed.starts_with('/') {
+        return None;
+    }
+
+    let rel = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    if rel.is_empty() {
+        return None;
+    }
+    let rel_path = std::path::Path::new(rel);
+    if rel_path.is_absolute()
+        || !rel_path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(rel_path.to_path_buf())
+}
+
+/// Pure lexical validator for a workspace-relative safe raster image path (`png`, `jpg`, `jpeg`, `webp`, `gif`).
+///
+/// Single source of truth shared by both standalone `ImagePlugin` workspace paths and inline
+/// `TextView::markdown` screenshot-jailed `.image_source(...)` URIs.
+pub(crate) fn parse_jailed_relative_raster_path(raw_uri: &str) -> Option<std::path::PathBuf> {
+    let rel_path = parse_jailed_relative_workspace_path(raw_uri)?;
+    let ext = rel_path
+        .extension()
+        .and_then(|e| e.to_str())?
+        .to_ascii_lowercase();
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
+        return None;
+    }
+    Some(rel_path)
+}
+
+/// Join a jailed relative workspace path onto `repo_root` with consistent platform separators
+/// (avoiding mixed `\` and `/` segments on Windows / WSL UNC roots).
+fn join_normalized_workspace_path(
+    repo_root: &std::path::Path,
+    rel: &std::path::Path,
+) -> std::path::PathBuf {
+    let root_str = repo_root.to_string_lossy();
+    let is_windows_style = cfg!(windows)
+        || root_str.starts_with(r"\\")
+        || (root_str.len() >= 2
+            && root_str.as_bytes()[0].is_ascii_alphabetic()
+            && root_str.as_bytes()[1] == b':');
+    if is_windows_style {
+        let mut combined = crate::sys::normalize_windows_open_target(&root_str);
+        for comp in rel.components() {
+            if let std::path::Component::Normal(seg) = comp {
+                if !combined.ends_with('\\') {
+                    combined.push('\\');
+                }
+                combined.push_str(&seg.to_string_lossy());
+            }
+        }
+        std::path::PathBuf::from(combined)
     } else {
-        url_str
-    };
-
-    let path = std::path::Path::new(cleaned);
-    if path.is_absolute() && path.is_file() {
-        return Some(path.to_path_buf());
+        repo_root.join(rel)
     }
+}
 
-    let candidate = repo_root.join(cleaned.trim_start_matches("./"));
-    if candidate.is_file() {
-        return Some(candidate);
+/// Pure lexical workspace image jail (zero filesystem I/O — safe on GPUI render thread).
+///
+/// Accepts ONLY relative paths inside `repo_root` with a recognized safe raster image extension
+/// (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`), rejecting remote URLs, `file:`/`data:`/`blob:` URIs,
+/// percent-encoded traversal, backslashes, drive letters, absolute paths, and `..` segments.
+pub fn resolve_jailed_workspace_image_path(
+    url_str: &str,
+    repo_root: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let rel = parse_jailed_relative_raster_path(url_str)?;
+    Some(join_normalized_workspace_path(repo_root, &rel))
+}
+
+/// Validates a clickable badge link URL: permits `http://` / `https://` web URLs (without
+/// control characters) or strictly jailed relative workspace paths under `repo_root`.
+/// Rejects `file:`, `javascript:`, `data:`, absolute paths, `..` traversal, and any
+/// non-`http(s)` target when no `repo_root` is active.
+pub fn resolve_safe_badge_link_target(
+    url: &str,
+    repo_root: Option<&std::path::Path>,
+) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return None;
     }
-
-    if let Ok(canon) = candidate.canonicalize() {
-        if canon.is_file() {
-            return Some(canon);
-        }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Some(trimmed.to_string());
     }
+    let root = repo_root?;
+    let rel = parse_jailed_relative_workspace_path(trimmed)?;
+    Some(join_normalized_workspace_path(root, &rel).display().to_string())
+}
 
-    if let Ok(cwd) = std::env::current_dir() {
-        let cwd_candidate = cwd.join(cleaned.trim_start_matches("./"));
-        if cwd_candidate.is_file() {
-            return Some(cwd_candidate);
-        }
-    }
-
-    None
+/// Resolves a workspace-relative raster image path under `repo_root` without falling back
+/// to `std::env::current_dir()` or allowing unjailed absolute/traversal paths.
+pub fn resolve_image_path(url_str: &str, repo_root: &std::path::Path) -> Option<std::path::PathBuf> {
+    resolve_jailed_workspace_image_path(url_str, repo_root)
 }
 
 /// A MarkdownPlugin that renders image blocks and HTML `<img>` elements with native GPUI image rasterization.
@@ -641,16 +760,20 @@ impl MarkdownPlugin for ImagePlugin {
             return div().into_any_element();
         };
 
-        let repo_root = std::env::current_dir().unwrap_or_default();
-        let resolved = resolve_image_path(&data.url, &repo_root);
+        let resolved = crate::app::active_workspace_repo_root()
+            .and_then(|repo_root| resolve_jailed_workspace_image_path(&data.url, &repo_root));
 
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        data.url.hash(&mut hasher);
-        let hash = hasher.finish();
-
+        let source_range = node.source_range();
         if let Some(abs_path) = resolved {
-            super::render::ImageCard::new(data.clone(), abs_path).into_any_element()
+            super::render::ImageCard::new(data.clone(), abs_path)
+                .with_source_range(source_range)
+                .into_any_element()
         } else {
+            let hash = super::render::image_card_element_hash(
+                &data.url,
+                std::path::Path::new(""),
+                source_range.as_ref(),
+            );
             gpui_component::v_flex()
                 .id(ElementId::NamedInteger("markdown-img-fallback".into(), hash))
                 .my_2()
@@ -686,7 +809,8 @@ impl MarkdownPlugin for ImagePlugin {
 }
 
 /// Returns the standard MarkdownExtensions registry configured with inline chat token colors,
-/// Mermaid diagrams, Badge pills, and Image rendering.
+/// elevated callout cards (`StyleBlockPlugin`), Mermaid diagrams, lexical fallback highlighting
+/// (`LexicalCodeBlockPlugin`), Badge pills, and jailed Image rendering.
 ///
 /// Cached in a `OnceLock` so callers keep the same internal `revision()` across frames,
 /// allowing `gpui_base::TextViewState::set_markdown_extensions` to short-circuit cleanly.
@@ -697,10 +821,235 @@ pub fn chamber_markdown_extensions() -> MarkdownExtensions {
         .get_or_init(|| {
             MarkdownExtensions::default()
                 .plugin(crate::app::chat_tokens::ChatTokenPlugin::default())
+                .plugin(crate::app::style_blocks::StyleBlockPlugin)
                 .plugin(MermaidPlugin)
+                .plugin(crate::syntax::LexicalCodeBlockPlugin)
                 .plugin(BadgePlugin)
                 .plugin(ImagePlugin)
         })
         .clone()
+}
+
+/// Non-recursive MarkdownExtensions registry used inside [`crate::app::style_blocks::StyleBlockPlugin`]
+/// bodies (identical to [`chamber_markdown_extensions`] minus `StyleBlockPlugin`).
+#[cfg(feature = "gui")]
+pub fn chamber_markdown_extensions_inner() -> MarkdownExtensions {
+    static INNER_EXTENSIONS: std::sync::OnceLock<MarkdownExtensions> = std::sync::OnceLock::new();
+    INNER_EXTENSIONS
+        .get_or_init(|| {
+            MarkdownExtensions::default()
+                .plugin(crate::app::chat_tokens::ChatTokenPlugin::default())
+                .plugin(MermaidPlugin)
+                .plugin(crate::syntax::LexicalCodeBlockPlugin)
+                .plugin(BadgePlugin)
+                .plugin(ImagePlugin)
+        })
+        .clone()
+}
+
+#[cfg(test)]
+mod jail_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_jailed_workspace_image_path_enforces_workspace_and_raster_jail() {
+        let root = std::path::Path::new("/workspace");
+
+        assert_eq!(
+            resolve_jailed_workspace_image_path(".hadron/screenshots/paste-01.png", root),
+            Some(root.join(".hadron/screenshots/paste-01.png"))
+        );
+        assert_eq!(
+            resolve_jailed_workspace_image_path("./assets/demo_3.png", root),
+            Some(root.join("assets/demo_3.png"))
+        );
+
+        let wsl_root = std::path::Path::new(r"\\wsl.localhost\Ubuntu\home\Jake\dev\hadron");
+        assert_eq!(
+            resolve_jailed_workspace_image_path(".hadron/screenshots/paste-01.png", wsl_root),
+            Some(std::path::PathBuf::from(
+                r"\\wsl.localhost\Ubuntu\home\Jake\dev\hadron\.hadron\screenshots\paste-01.png"
+            ))
+        );
+
+        for rejected in [
+            "",
+            "../outside.png",
+            "assets/../../etc/passwd.png",
+            "/etc/passwd.png",
+            "file:///workspace/assets/demo_3.png",
+            "file:assets/demo_3.png",
+            "blob:https://example.com/id",
+            "https://evil.example/tracker.png",
+            "http://127.0.0.1:8080/x.png",
+            "data:image/png;base64,AAAA",
+            "assets/%2e%2e/escape.png",
+            "assets/a%2fb.png",
+            "assets/a%5cb.png",
+            "assets/a\\b.png",
+            "assets/a\0.png",
+            "C:/Windows/shot.png",
+            "assets/diagram.svg",
+            "assets/icon.ico",
+            "assets/raw.bmp",
+            "Cargo.toml",
+        ] {
+            assert_eq!(
+                resolve_jailed_workspace_image_path(rejected, root),
+                None,
+                "expected {rejected:?} to be rejected by workspace image jail"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_safe_badge_link_target_jails_non_http_links() {
+        let root = std::path::Path::new("/workspace");
+
+        assert_eq!(
+            resolve_safe_badge_link_target("https://github.com/org/repo", Some(root)),
+            Some("https://github.com/org/repo".to_string())
+        );
+        assert_eq!(
+            resolve_safe_badge_link_target("http://example.com/status", None),
+            Some("http://example.com/status".to_string())
+        );
+        assert_eq!(
+            resolve_safe_badge_link_target("LICENSE", Some(root)),
+            Some(root.join("LICENSE").display().to_string())
+        );
+        assert_eq!(
+            resolve_safe_badge_link_target("./docs/architecture.md", Some(root)),
+            Some(root.join("docs/architecture.md").display().to_string())
+        );
+        let wsl_root = std::path::Path::new(r"\\wsl.localhost\Ubuntu\home\Jake\dev\hadron");
+        assert_eq!(
+            resolve_safe_badge_link_target("./docs/architecture.md", Some(wsl_root)),
+            Some(r"\\wsl.localhost\Ubuntu\home\Jake\dev\hadron\docs\architecture.md".to_string())
+        );
+
+        for rejected in [
+            "",
+            "   ",
+            "file:///etc/passwd",
+            "file:LICENSE",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "../outside.txt",
+            "/etc/passwd",
+            "C:\\Windows\\System32\\cmd.exe",
+            "docs/%2e%2e/secret.txt",
+            "https://example.com/\nfoo",
+        ] {
+            assert_eq!(
+                resolve_safe_badge_link_target(rejected, Some(root)),
+                None,
+                "expected badge link {rejected:?} to be rejected"
+            );
+        }
+
+        // Relative links must be rejected when no workspace root is active.
+        assert_eq!(resolve_safe_badge_link_target("LICENSE", None), None);
+    }
+
+    #[test]
+    fn image_meta_cache_transitions_without_render_thread_disk_io() {
+        let unique = std::path::PathBuf::from(format!(
+            "/nonexistent-cache-test-{}.png",
+            hadron_lattice::Ulid::new()
+        ));
+        assert_eq!(
+            lookup_or_mark_image_meta_loading(&unique),
+            ImageMetaLookup::NeedProbe
+        );
+        // Second call while in flight must deduplicate rather than re-spawning probes.
+        assert_eq!(
+            lookup_or_mark_image_meta_loading(&unique),
+            ImageMetaLookup::Loading
+        );
+        let expected = ImageMeta {
+            dimensions: Some((1280, 720)),
+            byte_len: Some(4096),
+        };
+        store_image_meta(unique.clone(), expected);
+        assert_eq!(
+            lookup_or_mark_image_meta_loading(&unique),
+            ImageMetaLookup::Ready(expected)
+        );
+    }
+
+    #[cfg(feature = "gui")]
+    #[gpui::test]
+    fn duplicate_badge_rows_in_one_message_receive_distinct_element_ids(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{div, px, AppContext as _, IntoElement, Render, Styled as _, Window};
+        use gpui_component::Root;
+
+        struct BadgeTestView {
+            state: gpui::Entity<gpui_component::text::TextViewState>,
+        }
+
+        impl Render for BadgeTestView {
+            fn render(&mut self, _window: &mut Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
+                div()
+                    .w(px(720.0))
+                    .h(px(640.0))
+                    .p(px(16.0))
+                    .child(
+                        gpui_component::text::TextView::new(&self.state)
+                            .selectable(true)
+                            .markdown_extensions(crate::mermaid::plugin::chamber_markdown_extensions()),
+                    )
+            }
+        }
+
+        let _guard = crate::theme::lock_obsidian_theme();
+        cx.update(gpui_component::init);
+
+        let badge = "![build](https://img.shields.io/static/v1?label=build&message=pass&color=green)";
+        let markdown = format!("{badge}\n\n{badge}");
+        let range1 = 0..badge.len();
+        let range2 = (badge.len() + 2)..markdown.len();
+        let hash1 = super::badge_pill_element_hash(Some(&range1), 0);
+        let hash2 = super::badge_pill_element_hash(Some(&range2), 0);
+        assert_ne!(hash1, hash2, "separate badge rows must produce distinct pill IDs");
+
+        let (_root, vcx) = cx.add_window_view(|window, app| {
+            let state = app.new(|cx| {
+                gpui_component::text::TextViewState::markdown(&markdown, cx).hit_testable(true)
+            });
+            let view = app.new(|_| BadgeTestView { state });
+            Root::new(view, window, app)
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, app| {
+            let _ = window.draw(app);
+        });
+        vcx.run_until_parked();
+
+        let sel1: &'static str = Box::leak(format!("badge-pill-{hash1}").into_boxed_str());
+        let sel2: &'static str = Box::leak(format!("badge-pill-{hash2}").into_boxed_str());
+        let b1 = vcx.debug_bounds(sel1).expect("first badge pill bounds");
+        let b2 = vcx.debug_bounds(sel2).expect("second badge pill bounds");
+        assert_ne!(
+            b1.origin, b2.origin,
+            "separate badge rows must render at distinct positions"
+        );
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn image_fallback_reuses_ssot_image_card_element_hash_distinctly() {
+        let empty = std::path::Path::new("");
+        let r1 = 0..24;
+        let r2 = 26..50;
+        let h1 = crate::mermaid::render::image_card_element_hash("missing.png", empty, Some(&r1));
+        let h2 = crate::mermaid::render::image_card_element_hash("missing.png", empty, Some(&r2));
+        assert_ne!(
+            h1, h2,
+            "duplicate fallback image URLs at different source ranges must get distinct hashes"
+        );
+    }
 }
 

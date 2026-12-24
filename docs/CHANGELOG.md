@@ -5,6 +5,48 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.24] - 2026-12-24
+
+### Added
+- **Promoted Merge-Gate Invariant Guards & Stale-Binary Version Warnings (`hadron-gatekeeper`, `hadron-gluon`)**:
+  - Promoted `Tokio Notify::notify_waiters Guard` and `Raw Lockfile create_new Guard` into `InvariantLinter` with UTF-8 byte-length-preserving `StringMode::MaskWithSpaces` so semicolons inside string, char, and raw literals align statement segments cleanly while exempting SSOT `hadron-lattice/src/locks.rs`.
+  - Added non-blocking stderr stale-binary version warnings to `hadron-gluon audit-diff` and `eval` via SSOT `eval::read_workspace_version_bounded` (`64 KiB` cap via `read_bounded_utf8`) and ancestor `.hadron` root resolution (supporting archived `.hadron/sessions/<id>/field.jsonl`) without altering stdout JSON/SARIF/markdown schemas or exit codes.
+
+### Changed
+- **Dependency Updates & Shared Element-Hash SSOT (`Cargo.lock`, `hadron-chamber`)**:
+  - Updated 11 semver-compatible dependencies (`rmcp`/`rmcp-macros 3.17.0`, `thiserror`/`thiserror-impl 2.0.24`, `uuid 1.30.0`, `zune-jpeg 0.5.19`, `zune-core 0.5.6`, `zune-inflate 0.2.56`, `pxfm 0.2.3`, `siphasher 1.0.6`) while keeping exact-pinned GPUI and tree-sitter crates unchanged.
+  - Unified `ImagePlugin::render` (`markdown-img-fallback`) onto SSOT `image_card_element_hash` alongside `ImageCard::render`.
+
+### Fixed
+- **Cross-Platform File, Screenshot & `@assets` Link Opening (`hadron-chamber`)**:
+  - Fixed chat file links, screenshot cards, and `@assets` mentions across Windows, WSL UNC (`\\wsl.localhost\...`), Linux, and macOS via RFC 8089 `path_to_file_url` formatting, Win32 `ShellExecuteW` and `explorer.exe /select,` (`wsl_explorer_args` separate argv entries so spaces never split `/select,`), workspace-relative `join_normalized_workspace_path` for `BadgePlugin` links, and test-scoped isolation for `reveal_in_file_manager`.
+  - Hardened `file://` URL handling with UTF-8-safe case-insensitive `sys::is_file_url` (aligning `FILE://` token matching in `chat_tokens.rs`), `%00` NUL-byte rejection before `ShellExecuteW`, and early return on rejected non-WSL remote UNC `file://` URLs across `handle_chat_link_click`, `open_path_or_url`, and `reveal_in_file_manager`.
+- **Duplicate Markdown Image & Badge Pill Element ID Collisions (`hadron-chamber`)**:
+  - Threaded Markdown `source_range` into `ImageCard::with_source_range`, `markdown-img-fallback`, and `BadgePlugin` (`badge_pill_element_hash`) so repeated image URLs and multiple badge rows in a single chat message always receive unique GPUI `ElementId`s.
+- **Workspace-Wide Bounded File Reads (`hadron-gluon`, `hadron-forge`, `hadron-forge-mcp`, `hadron-chamber`)**:
+  - Migrated remaining unbounded file reads onto SSOT `hadron_lattice::json_store::{read_bounded_utf8, read_bounded_bytes}`: `nucleus_store.rs` (`8 MiB`, initializing `index.md` header strictly on `NotFound`), `dream_daemon.rs` (`8 MiB` for `features.md`, `index.md`, and `invariants/*.md` with oversize warnings), `engine/merge.rs` `forge_block_conflicts` (`16 MiB`), `hadron-forge/src/nucleus.rs` (`8 MiB` oversize error + sweep warning), `hadron-forge-mcp/src/tools/screenshot.rs` (`8 MiB` cap before base64 encoding), `eval::read_workspace_version_bounded` (`64 KiB`), and Chamber `config.rs` (`8 MiB`), `headless_runner.rs` (`8 MiB`), and `vcs/github.rs` `Cargo.lock` (`16 MiB` fail-closed).
+
+## [0.34.23] - 2026-12-23
+
+### Added
+- **Chat Image Paste, Drag-and-Drop, Attach Picker & Worktree-Safe Multi-Format ACP Screenshots (`hadron-chamber`, `hadron-gluon`)**:
+  - Intercepted clipboard images (`ClipboardEntry::Image`, including Windows Snipping Tool 24/32-bit `CF_DIB` BMP→PNG pure-Rust transcoding) and external file drops (`ExternalPaths`) off-thread via `workspace_io::{stage_clipboard_image_bytes, classify_and_stage_dropped_paths, stage_picked_image_paths}` with magic-byte validation, `8 MiB` read bounds, canonical screenshot jailing into `.hadron/screenshots/`, atomic writes (`write_bytes_atomic`), and explicit cleanup error propagation.
+  - Added removable composer thumbnail chips, an `Attach` image picker button, drag-over feedback, image-only or text+image submission (`![screenshot](.hadron/screenshots/...)`), jailed lexical `.image_source(...)` rendering (`jailed_markdown_image_source`), and off-thread 64 KiB header probing with a bounded in-memory cache (`512` entries) in `ImageCard::render` (eliminating render-thread disk I/O).
+  - Updated `hadron-gluon`'s `extract_screenshot_images` so isolated worktree workers resolve `.hadron/screenshots/...` under `<repo_root>` alongside `turn.cwd`, supporting `.png`, `.jpg`, `.jpeg`, `.webp`, and `.gif` with matching MIME types while preserving canonical symlink-safe jailing and `8 MiB` / `8`-image limits.
+- **Universal Markdown Code Highlighting & Code-Block Badges (`hadron-chamber`)**:
+  - Added SSOT `canonical_code_language` and startup `register_language_aliases()` registering 100+ missing aliases and case variants onto `gpui-component`'s 36 tree-sitter grammars, normalizing fence tags cleanly.
+  - Expanded lexical tokenization/inference for non-tree-sitter languages (`dockerfile`, `powershell`, `hcl`/`terraform`, `nix`, `ini`/`env`, `batch`, `dart`, `haskell`, `perl`, `latex`, `groovy`, `solidity`, `nginx`, `r`, `ocaml`, `clojure`, `fsharp`, `erlang`, `objc`, `http`) via `LexicalCodeBlockPlugin`, and added normalized language + multi-line count badges alongside Copy via SSOT `chat::render_code_block_actions`.
+- **Distinct Elevated Callout Cards & GFM Alerts (`hadron-chamber`)**:
+  - Added `StyleBlockPlugin` (`app/style_blocks.rs`) rendering concise semantic fences (`note`, `info`, `tip`, `warning`/`warn`, `danger`/`error`/`caution`, `success`, `important`), `style-*`/`callout-*` semantic and color fences (`style-red`, `style-amber`, `style-green`, `style-blue`, `style-purple`, `style-cyan`, `style-pink`, `style-gray`, `style-accent`, plus optional custom titles), and GitHub-style `> [!NOTE]`/`[!TIP]`/`[!IMPORTANT]`/`[!WARNING]`/`[!CAUTION]`/`[!DANGER]` alerts as elevated rounded codeblock-style cards with tinted 4-sided borders, header strips, dark/Daylight polarity palettes, and jailed non-recursive inner Markdown rendering.
+- **Quote/Reply, Workspace "Mention in Chat" Actions & `/help` Media Docs (`hadron-chamber`, `docs/`)**:
+  - Added **Quote / Reply** (`> **@Author**: <excerpt>`) to chat message hover bars and context menus, unified `"Mention in Chat"` (`insert_file_mentions_into_composer`) across File Tree rows, File Preview headers, and Workspace Search file headers, and documented callout cards and media shortcuts in `/help` and `docs/commands.md`.
+
+### Fixed
+- **Default `Severity::Info` Styling for All Gluon Notices (`hadron-chamber`, `hadron-gluon`)**:
+  - Defaulted unlabelled `Actor::Gluon` `Kind::Message` events to `Severity::Info` in Chamber's `render_row` projection and stamped `Severity::Info` across previously unlabelled Gluon emitters (pre-turn gating notices, post-debugging `/learn` nudges, empty-output worker handoffs, Chamber Gluon notices, and post-clear preserved-plan notices).
+- **Nested Markdown Image, Badge Link & Callout Fence Hardening (`hadron-chamber`)**:
+  - Attached SSOT `jailed_markdown_image_source` and `render_code_block_actions` to inner `TextView::markdown` inside `StyleBlockPlugin` (blocking unjailed `data:image/svg+xml` / remote URLs inside callouts), replaced unjailed `BadgePlugin` click fallbacks with lexical `resolve_safe_badge_link_target` offloaded to `background_executor`, unified lexical path/raster validation across `ImagePlugin` and inline `TextView`, and fixed CommonMark-matched inline/blockquoted backtick handling in `mentions.rs`.
+
 ## [0.34.22] - 2026-12-22
 
 ### Added

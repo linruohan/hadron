@@ -378,6 +378,7 @@ pub(super) fn parse_plan_overview(content: &str) -> Option<String> {
 /// into clean, readable styled headers (`> **Note:**`, `> **Important:**`, etc.).
 ///
 /// Fenced code blocks are preserved unmodified.
+#[cfg(test)]
 pub(super) fn format_markdown_callouts(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 32);
     let mut in_code_block = false;
@@ -466,6 +467,45 @@ pub(super) fn resolve_mention_names_with_human(
     resolve_mention_names_with_files(body, roster, repo_root, human_name, &[])
 }
 
+/// Returns `true` if `rest` contains a matching closing backtick run of exact length `count`
+/// before the next blank line (`\n\n`), line-start code/callout fence, or end of input,
+/// per CommonMark inline code-span rules.
+fn has_matching_closing_backticks(rest: &str, count: usize) -> bool {
+    let mut chars = rest.chars().peekable();
+    let mut prev_newline = false;
+    let mut at_line_start = false;
+    while let Some(c) = chars.next() {
+        if c == '\n' {
+            if prev_newline {
+                return false;
+            }
+            prev_newline = true;
+            at_line_start = true;
+            continue;
+        }
+        prev_newline = false;
+        if c == '`' {
+            let mut run = 1;
+            while chars.peek() == Some(&'`') {
+                chars.next();
+                run += 1;
+            }
+            if at_line_start && run >= 3 {
+                return false;
+            }
+            if run == count {
+                return true;
+            }
+            at_line_start = false;
+            continue;
+        }
+        if at_line_start && !c.is_whitespace() && c != '>' {
+            at_line_start = false;
+        }
+    }
+    false
+}
+
 pub(super) fn resolve_mention_names_with_files(
     body: &str,
     roster: &[crate::model::RosterRow],
@@ -473,35 +513,102 @@ pub(super) fn resolve_mention_names_with_files(
     human_name: Option<&str>,
     file_tree_paths: &[(String, bool)],
 ) -> String {
-    let preprocessed_callouts = format_markdown_callouts(body);
-    let preprocessed = crate::mermaid::plugin::format_html_wrappers(&preprocessed_callouts);
+    // Preserve GFM `[!NOTE]` / `[!WARNING]` / etc. alert blockquotes verbatim so
+    // `StyleBlockPlugin` intercepts and renders them as elevated colored cards natively.
+    let preprocessed = crate::mermaid::plugin::format_html_wrappers(body);
     let body = preprocessed.as_str();
     let mut out = String::with_capacity(body.len() + 64);
     let mut chars = body.char_indices().peekable();
-    let mut in_code_block = false;
-    let mut in_inline_code = false;
+    // `in_code_fence`: inside a normal code block (mentions/commands suppressed).
+    // `in_callout_fence`: inside a callout block (opening info line kept verbatim, inner body resolves mentions/commands/files).
+    // `in_inline_code`: exact backtick-run length of an active CommonMark inline code span.
+    let mut in_code_fence: Option<usize> = None;
+    let mut in_callout_fence: Option<usize> = None;
+    let mut in_inline_code: Option<usize> = None;
+    let mut at_line_start = true;
     let mut prev_char: Option<char> = None;
 
     while let Some((idx, c)) = chars.next() {
+        if c == '\n' {
+            out.push('\n');
+            at_line_start = true;
+            prev_char = Some('\n');
+            continue;
+        }
+
         if c == '`' {
             let mut backtick_count = 1;
             while let Some(&(_, '`')) = chars.peek() {
                 chars.next();
                 backtick_count += 1;
             }
-            if backtick_count >= 3 {
-                in_code_block = !in_code_block;
-            } else if !in_code_block {
-                in_inline_code = !in_inline_code;
-            }
             for _ in 0..backtick_count {
                 out.push('`');
             }
+            if backtick_count >= 3 && at_line_start && in_inline_code.is_none() {
+                let after_ticks_idx = idx + backtick_count;
+                let rest_of_line = body[after_ticks_idx..]
+                    .split('\n')
+                    .next()
+                    .unwrap_or("");
+                let rest_trimmed = rest_of_line.trim();
+                if let Some(open_len) = in_code_fence {
+                    if backtick_count >= open_len && rest_trimmed.is_empty() {
+                        in_code_fence = None;
+                    }
+                } else if let Some(open_len) = in_callout_fence {
+                    if backtick_count >= open_len && rest_trimmed.is_empty() {
+                        in_callout_fence = None;
+                    } else {
+                        // Nested code fence inside a callout fence (e.g. ```rust inside ````warning).
+                        in_code_fence = Some(backtick_count);
+                    }
+                } else {
+                    let first_tok = rest_trimmed
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("");
+                    if crate::syntax::parse_callout_fence_lang(first_tok).is_some() {
+                        in_callout_fence = Some(backtick_count);
+                        // Copy the opening callout fence info line verbatim (preserves custom title).
+                        out.push_str(rest_of_line);
+                        let line_end_idx = after_ticks_idx + rest_of_line.len();
+                        while let Some(&(curr_idx, _)) = chars.peek() {
+                            if curr_idx < line_end_idx {
+                                chars.next();
+                            } else {
+                                break;
+                            }
+                        }
+                        at_line_start = false;
+                        prev_char = rest_of_line.chars().next_back().or(Some('`'));
+                        continue;
+                    } else {
+                        in_code_fence = Some(backtick_count);
+                    }
+                }
+            } else if in_code_fence.is_none() {
+                if in_inline_code == Some(backtick_count) {
+                    in_inline_code = None;
+                } else if in_inline_code.is_none()
+                    && has_matching_closing_backticks(&body[idx + backtick_count..], backtick_count)
+                {
+                    in_inline_code = Some(backtick_count);
+                }
+            }
+            at_line_start = false;
             prev_char = Some('`');
             continue;
         }
 
-        if c == '[' && !in_code_block && !in_inline_code {
+        if at_line_start && !c.is_whitespace() && c != '>' {
+            at_line_start = false;
+        }
+
+        let in_code_block = in_code_fence.is_some();
+        let in_inline = in_inline_code.is_some();
+
+        if c == '[' && !in_code_block && !in_inline {
             let rest = &body[idx..];
             if let Some(bracket_paren_idx) = rest.find("](") {
                 let label = &rest[1..bracket_paren_idx];
@@ -528,7 +635,7 @@ pub(super) fn resolve_mention_names_with_files(
 
         let is_command_start = c == '/'
             && !in_code_block
-            && !in_inline_code
+            && !in_inline
             && prev_char.map_or(true, |ch| ch.is_whitespace() || matches!(ch, '(' | '[' | '"' | '\''));
         if let Some(len) = is_command_start.then(|| command_token_len(&body[idx + 1..])).flatten() {
             let cmd = &body[idx + 1..idx + 1 + len];
@@ -550,7 +657,7 @@ pub(super) fn resolve_mention_names_with_files(
 
         let is_mention_start = c == '@'
             && !in_code_block
-            && !in_inline_code
+            && !in_inline
             && !prev_char.is_some_and(|ch| ch.is_alphanumeric());
 
         if is_mention_start {
@@ -771,9 +878,10 @@ pub(super) fn resolve_mention_names_with_files(
                 let (path_str, line_frag, line_display) = parse_line_fragment(token);
                 let is_dir = path_str.ends_with('/') || path_str.ends_with('\\');
                 let bare_path = path_str.trim_end_matches(['/', '\\']);
-                let file_name = std::path::Path::new(bare_path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
+                let file_name = bare_path
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .filter(|s| !s.is_empty())
                     .unwrap_or(bare_path);
                 let display_name = if is_dir {
                     format!("{file_name}/{line_display}")
@@ -781,7 +889,12 @@ pub(super) fn resolve_mention_names_with_files(
                     format!("{file_name}{line_display}")
                 };
 
-                let abs_path = if path_str.starts_with('/') {
+                let is_abs = path_str.starts_with('/')
+                    || path_str.starts_with(r"\\")
+                    || (path_str.len() >= 2
+                        && path_str.as_bytes()[0].is_ascii_alphabetic()
+                        && path_str.as_bytes()[1] == b':');
+                let abs_path = if is_abs {
                     std::path::PathBuf::from(path_str)
                 } else if let Some(root) = repo_root {
                     root.join(path_str)
@@ -789,8 +902,8 @@ pub(super) fn resolve_mention_names_with_files(
                     std::path::Path::new("/").join(path_str)
                 };
 
-                let encoded_path = encode_file_url_path(&abs_path.display().to_string());
-                let url = format!("file://{encoded_path}{line_frag}");
+                let base_url = crate::sys::path_to_file_url(&abs_path);
+                let url = format!("{base_url}{line_frag}");
                 let title = token.replace('"', "&quot;");
                 out.push_str(&format!("[{display_name}]({url} \"{title}\")"));
                 out.push_str(&trailing);
@@ -844,16 +957,7 @@ fn command_token_len(rest: &str) -> Option<usize> {
 }
 
 fn encode_file_url_path(path: &str) -> String {
-    let mut out = String::with_capacity(path.len() + 16);
-    for c in path.chars() {
-        match c {
-            ' ' => out.push_str("%20"),
-            '(' => out.push_str("%28"),
-            ')' => out.push_str("%29"),
-            _ => out.push(c),
-        }
-    }
-    out
+    crate::sys::encode_file_url_path(path)
 }
 
 fn parse_line_fragment(token: &str) -> (&str, String, String) {
@@ -990,6 +1094,71 @@ mod tests {
         // Test click target decoding via sys::file_url_target
         let (target_path, line) = crate::sys::file_url_target("file:///workspace/assets/screenshots/Screenshot%202026-11-04%20203117.png").unwrap();
         assert_eq!(target_path, std::path::PathBuf::from("/workspace/assets/screenshots/Screenshot 2026-11-04 203117.png"));
+        assert_eq!(line, None);
+    }
+
+    #[test]
+    fn wsl_unc_and_windows_roots_emit_zero_backslash_rfc8089_links_that_survive_commonmark() {
+        let wsl_root = std::path::Path::new(r"\\wsl.localhost\Ubuntu\home\Jake\dev\hadron");
+        let resolved_dir = resolve_mention_names("Open @assets/ please", &[], Some(wsl_root));
+        assert_eq!(
+            resolved_dir,
+            "Open [assets/](file:////wsl.localhost/Ubuntu/home/Jake/dev/hadron/assets/ \"assets/\") please"
+        );
+        assert!(
+            !resolved_dir.contains('\\'),
+            "WSL UNC markdown link must contain zero backslashes so CommonMark cannot eat them: {resolved_dir}"
+        );
+
+        let resolved_file = resolve_mention_names(
+            "See @assets/Screenshot (1) 2026.png:15",
+            &[],
+            Some(wsl_root),
+        );
+        assert_eq!(
+            resolved_file,
+            "See [Screenshot (1) 2026.png:15](file:////wsl.localhost/Ubuntu/home/Jake/dev/hadron/assets/Screenshot%20%281%29%202026.png#L15 \"assets/Screenshot (1) 2026.png:15\")"
+        );
+
+        let resolved_quoted = resolve_mention_names(
+            "See @\"assets/Screenshot (1) [final] 100%?.png:15\"",
+            &[],
+            Some(wsl_root),
+        );
+        assert_eq!(
+            resolved_quoted,
+            "See [Screenshot (1) [final] 100%?.png:15](file:////wsl.localhost/Ubuntu/home/Jake/dev/hadron/assets/Screenshot%20%281%29%20%5Bfinal%5D%20100%25%3F.png#L15 \"assets/Screenshot (1) [final] 100%?.png:15\")"
+        );
+
+        let win_root = std::path::Path::new(r"C:\Users\Jake\dev\hadron");
+        let resolved_win = resolve_mention_names("Check @assets/demo.png", &[], Some(win_root));
+        assert_eq!(
+            resolved_win,
+            "Check [demo.png](file:///C:/Users/Jake/dev/hadron/assets/demo.png \"assets/demo.png\")"
+        );
+
+        // Verify CommonMark AST round-trip via `markdown-rs` produces a URL that `file_url_target` decodes intact.
+        let ast = markdown::to_mdast(&resolved_dir, &markdown::ParseOptions::gfm())
+            .expect("valid markdown");
+        let mut found_url = None;
+        if let markdown::mdast::Node::Root(r) = ast {
+            for child in r.children {
+                if let markdown::mdast::Node::Paragraph(p) = child {
+                    for inline in p.children {
+                        if let markdown::mdast::Node::Link(l) = inline {
+                            found_url = Some(l.url);
+                        }
+                    }
+                }
+            }
+        }
+        let parsed_url = found_url.expect("CommonMark must parse @assets/ link");
+        let (decoded, line) = crate::sys::file_url_target(&parsed_url)
+            .expect("parsed CommonMark URL must decode via file_url_target");
+        assert_eq!(
+            decoded,
+            std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\Jake\dev\hadron\assets\")
+        );
         assert_eq!(line, None);
     }
 
@@ -1474,6 +1643,106 @@ Some table notes.
         assert_eq!(
             resolve_mention_names_with_files("Read @docs/My Notes please", &[], Some(root), None, &tree),
             "Read [My Notes](file:///nonexistent-workspace-for-test/docs/My%20Notes \"docs/My Notes\") please"
+        );
+    }
+
+    #[test]
+    fn callout_fences_resolve_inner_mentions_commands_and_files_while_keeping_code_fences_literal() {
+        let root = std::path::Path::new("/workspace");
+        let roster = vec![RosterRow {
+            id: "acp-claude-2".to_string(),
+            display_name: Some("Sonnet".to_string()),
+            ..opus_roster().pop().unwrap()
+        }];
+
+        let input = "\
+```warning Breaking Change
+Notify @acp-claude-2 to run /plan on @src/main.rs and keep `@acp-claude-2` literal.
+```
+
+```rust
+// @acp-claude-2 /plan @src/main.rs must stay untouched inside code fences
+```
+
+> [!WARNING] Heads up
+> Ask @acp-claude-2 about /release";
+
+        let resolved = resolve_mention_names(input, &roster, Some(root));
+        assert!(resolved.starts_with("```warning Breaking Change\n"));
+        assert!(resolved.contains(&format!("Notify {}", mention("Sonnet"))));
+        assert!(resolved.contains(&format!("run {}", cmd("plan"))));
+        assert!(resolved.contains("[main.rs](file:///workspace/src/main.rs \"src/main.rs\")"));
+        assert!(resolved.contains("keep `@acp-claude-2` literal."));
+        assert!(resolved.contains("// @acp-claude-2 /plan @src/main.rs must stay untouched"));
+        // GFM alert marker is preserved verbatim for StyleBlockPlugin instead of being rewritten to `**Warning:**`.
+        assert!(resolved.contains("> [!WARNING] Heads up"));
+        assert!(resolved.contains(&format!("> Ask {} about {}", mention("Sonnet"), cmd("release"))));
+    }
+
+    #[test]
+    fn callout_and_code_fences_handle_non_line_start_and_blockquoted_backticks() {
+        let roster = vec![RosterRow {
+            id: "acp-claude-2".to_string(),
+            display_name: Some("Sonnet".to_string()),
+            ..opus_roster().pop().unwrap()
+        }];
+
+        // 1. Unmatched non-line-start triple backticks inside a callout must not poison subsequent mentions.
+        let unmatched_in_callout = "\
+```note
+Use ``` for fences.
+Ping @acp-claude-2 here.
+```";
+        let resolved1 = resolve_mention_names(unmatched_in_callout, &roster, None);
+        assert!(
+            resolved1.contains(&format!("Ping {} here.", mention("Sonnet"))),
+            "unmatched mid-line ``` inside callout must not swallow mentions: {resolved1}"
+        );
+
+        // 2. Matched inline triple-backtick code span inside a callout suppresses only its interior.
+        let inline_span_in_callout = "\
+```note
+Literal ```@acp-claude-2``` then real @acp-claude-2.
+```";
+        let resolved2 = resolve_mention_names(inline_span_in_callout, &roster, None);
+        assert!(
+            resolved2.contains("Literal ```@acp-claude-2``` then real ")
+                && resolved2.contains(&mention("Sonnet")),
+            "inline ``` span inside callout must suppress only its interior: {resolved2}"
+        );
+
+        // 3. Blockquoted code fence inside a callout/GFM alert suppresses mentions inside and resumes after.
+        let blockquoted_fence = "\
+> [!NOTE]
+> ```rust
+> // @acp-claude-2 inside quoted code fence
+> ```
+> Ping @acp-claude-2 after.";
+        let resolved3 = resolve_mention_names(blockquoted_fence, &roster, None);
+        assert!(
+            resolved3.contains("// @acp-claude-2 inside quoted code fence"),
+            "quoted code fence inside alert must remain literal: {resolved3}"
+        );
+        assert!(
+            resolved3.contains(&format!("> Ping {} after.", mention("Sonnet"))),
+            "mentions after quoted code fence must resolve: {resolved3}"
+        );
+
+        // 4. Non-line-start triple backticks inside a normal code fence must not prematurely close it.
+        let mid_line_in_code = "\
+```rust
+let s = \"```\";
+// @acp-claude-2 still inside code fence
+```
+After @acp-claude-2.";
+        let resolved4 = resolve_mention_names(mid_line_in_code, &roster, None);
+        assert!(
+            resolved4.contains("// @acp-claude-2 still inside code fence"),
+            "mid-line ``` must not close normal code fence: {resolved4}"
+        );
+        assert!(
+            resolved4.contains(&format!("After {}.", mention("Sonnet"))),
+            "mentions after closing fence must resolve: {resolved4}"
         );
     }
 }

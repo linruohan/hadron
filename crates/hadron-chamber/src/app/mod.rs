@@ -190,6 +190,7 @@ pub(crate) mod toasts;
 use toasts::{ToastKind, ToastManager};
 
 pub(crate) mod chat_tokens;
+pub(crate) mod style_blocks;
 mod mentions;
 pub(crate) use mentions::StepStatus;
 use mentions::{parse_plan_overview, parse_plan_tasks, resolve_mention_names_with_files};
@@ -445,6 +446,10 @@ struct Chamber {
     pub(super) composer_preview_mode: bool,
     /// Scroll handle for the live Markdown composer preview pane (`#composer-preview-content`).
     pub(super) composer_preview_scroll: ScrollHandle,
+    /// Validated raster images staged above the composer for the next submission.
+    pub(super) staged_images: Vec<crate::workspace_io::StagedChatImage>,
+    /// Whether external files are currently hovered over the chat drop zone.
+    pub(super) chat_drag_active: bool,
     /// Root focus target, so Ctrl+Shift+P dispatches regardless of what's focused.
     focus_handle: FocusHandle,
     /// Which view the chat column's segmented tabs are showing.
@@ -1282,6 +1287,8 @@ impl Chamber {
         cx: &mut Context<Self>,
     ) -> Self {
         crate::theme::set_active_workspace(Some(path.clone()));
+        set_link_workspace_path(path.clone());
+        set_link_editor_choice(prefs.editor.clone());
         let files = Vec::new();
         // `@`-mention autocomplete offers gitignored entries too (`d4679265`): a
         // wholly-ignored directory reaches us collapsed to one row (`target/`,
@@ -2452,6 +2459,8 @@ impl Chamber {
             ghost_completion: None,
             composer_preview_mode: false,
             composer_preview_scroll: ScrollHandle::new(),
+            staged_images: Vec::new(),
+            chat_drag_active: false,
             focus_handle,
             chat_tab: ChatTab::Chat,
             info_tab: InfoTab::Home,
@@ -3623,11 +3632,22 @@ fn link_editor_choice() -> crate::sys::EditorChoice {
         .unwrap_or_default()
 }
 
+pub(crate) fn active_workspace_repo_root() -> Option<PathBuf> {
+    let field_path = crate::theme::active_workspace().or_else(|| {
+        LINK_WORKSPACE_PATH
+            .get()
+            .and_then(|m| m.lock().ok())
+            .and_then(|g| g.clone())
+    })?;
+    Some(crate::vcs::repo_root_of(&field_path).to_path_buf())
+}
+
 pub(crate) fn resolve_link_for_active_workspace(url: &str) -> Option<(PathBuf, Option<u32>)> {
     let workspace = LINK_WORKSPACE_PATH
         .get()
         .and_then(|m| m.lock().ok())
-        .and_then(|g| g.clone());
+        .and_then(|g| g.clone())
+        .or_else(crate::theme::active_workspace);
     crate::sys::resolve_file_url_for_workspace(url, workspace.as_deref())
 }
 
@@ -3635,13 +3655,13 @@ pub(crate) fn resolve_link_for_active_workspace(url: &str) -> Option<(PathBuf, O
 ///
 /// Routes `file://` URLs through [`crate::sys::resolve_file_url_for_workspace`] and opens
 /// them in the cached configured editor (synced from `Chamber::prefs.editor`, avoiding
-/// UI-thread `config::load()`), falling back to `open_path_or_url` for web links or if
-/// editor launch fails.
+/// UI-thread `config::load()`), falling back to `open_path_or_url` with the resolved path
+/// (or raw URL for web links) if editor launch fails.
 pub(crate) fn handle_chat_link_click(
     url: &gpui::SharedString,
     event: &gpui::ClickEvent,
     _window: &mut gpui::Window,
-    cx: &mut gpui::App,
+    _cx: &mut gpui::App,
 ) {
     // `hadron://` / `hadron-mention:` / `hadron-cmd:` links are synthetic token markers; never open them.
     if event.is_right_click()
@@ -3654,9 +3674,9 @@ pub(crate) fn handle_chat_link_click(
     if let Some((path, line)) = resolve_link_for_active_workspace(url.as_ref()) {
         let editor = link_editor_choice();
         if crate::sys::spawn_editor(&editor, &path, line).is_err() {
-            cx.open_url(url.as_ref());
+            crate::sys::open_path_or_url(&path.display().to_string());
         }
-    } else {
+    } else if !crate::sys::is_file_url(url.as_ref()) {
         crate::sys::open_path_or_url(url.as_ref());
     }
 }
@@ -3720,6 +3740,7 @@ pub fn run(field_path: Option<String>, chamber_lock_file: Option<std::fs::File>)
     let app = gpui_platform::application().with_assets(crate::symbols::ChamberAssets);
     app.run(move |cx: &mut App| {
         gpui_component::init(cx);
+        crate::syntax::register_language_aliases();
         crate::sys::init_windows_app_icon();
         crate::sys::set_windows_console_visible(prefs.show_console_window);
         set_link_workspace_path(field_path.clone());

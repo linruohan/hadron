@@ -600,38 +600,105 @@ fn render_pie_canvas(layout: PieLayout) -> impl IntoElement {
 pub struct ImageCard {
     pub data: super::plugin::ImageBlockData,
     pub abs_path: std::path::PathBuf,
+    pub source_range: Option<std::ops::Range<usize>>,
 }
 
 #[cfg(feature = "gui")]
 impl ImageCard {
     pub fn new(data: super::plugin::ImageBlockData, abs_path: std::path::PathBuf) -> Self {
-        Self { data, abs_path }
+        Self {
+            data,
+            abs_path,
+            source_range: None,
+        }
+    }
+
+    pub fn with_source_range(mut self, source_range: Option<std::ops::Range<usize>>) -> Self {
+        self.source_range = source_range;
+        self
+    }
+}
+
+#[cfg(feature = "gui")]
+pub(crate) fn image_card_element_hash(
+    url: &str,
+    abs_path: &std::path::Path,
+    source_range: Option<&std::ops::Range<usize>>,
+) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut hasher);
+    abs_path.hash(&mut hasher);
+    source_range.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[cfg(feature = "gui")]
+fn normalize_image_card_path(path: &std::path::Path) -> std::path::PathBuf {
+    let raw = path.to_string_lossy();
+    let is_windows_style = cfg!(windows)
+        || raw.starts_with(r"\\")
+        || (raw.len() >= 2
+            && raw.as_bytes()[0].is_ascii_alphabetic()
+            && raw.as_bytes()[1] == b':');
+    if is_windows_style {
+        std::path::PathBuf::from(crate::sys::normalize_windows_open_target(&raw))
+    } else {
+        path.to_path_buf()
     }
 }
 
 #[cfg(feature = "gui")]
 impl RenderOnce for ImageCard {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let abs_path = self.abs_path.clone();
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let abs_path = normalize_image_card_path(&self.abs_path);
         let file_name = abs_path
-            .file_name()
-            .and_then(|n| n.to_str())
+            .to_string_lossy()
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
             .unwrap_or("image")
             .to_string();
 
-        let (dims, size) = super::plugin::probe_image_meta(&abs_path);
+        // Strictly display-only on the GPUI render thread: O(1) in-memory cache lookup,
+        // spawning at most one off-thread bounded header probe per image path on cache miss.
+        let cached_meta = match super::plugin::lookup_or_mark_image_meta_loading(&abs_path) {
+            super::plugin::ImageMetaLookup::Ready(meta) => Some(meta),
+            super::plugin::ImageMetaLookup::Loading => None,
+            super::plugin::ImageMetaLookup::NeedProbe => {
+                let probe_path = abs_path.clone();
+                window
+                    .spawn(cx, async move |cx| {
+                        let probe_for_bg = probe_path.clone();
+                        let (dimensions, byte_len) = cx
+                            .background_executor()
+                            .spawn(async move { super::plugin::probe_image_meta(&probe_for_bg) })
+                            .await;
+                        super::plugin::store_image_meta(
+                            probe_path,
+                            super::plugin::ImageMeta {
+                                dimensions,
+                                byte_len,
+                            },
+                        );
+                        let _ = cx.update(|window, _| {
+                            window.refresh();
+                        });
+                    })
+                    .detach();
+                None
+            }
+        };
 
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.data.url.hash(&mut hasher);
-        abs_path.hash(&mut hasher);
-        let hash = hasher.finish();
+        let dims = cached_meta.and_then(|m| m.dimensions);
+        let size = cached_meta.and_then(|m| m.byte_len);
 
-        let (orig_w, orig_h) = dims.unwrap_or_else(|| {
-            (
-                self.data.width.unwrap_or(900.0) as u32,
-                self.data.height.unwrap_or(600.0) as u32,
-            )
-        });
+        let hash = image_card_element_hash(&self.data.url, &abs_path, self.source_range.as_ref());
+
+        let explicit_dims = match (self.data.width, self.data.height) {
+            (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some((w as u32, h as u32)),
+            _ => None,
+        };
+        let display_dims = dims.or(explicit_dims);
 
         let mut card = v_flex()
             .w_full()
@@ -646,11 +713,46 @@ impl RenderOnce for ImageCard {
 
         // 1. Header Toolbar
         let copy_path = abs_path.display().to_string();
-        let open_path = abs_path.clone();
+        let open_path_btn = copy_path.clone();
+        let open_path_body = copy_path.clone();
+        let reveal_path = abs_path.clone();
 
-        let mut dim_text = format!("{orig_w} × {orig_h} px");
-        if let Some(bytes) = size {
-            dim_text.push_str(&format!(" · {}", super::plugin::format_bytes(bytes)));
+        let dim_text = match (display_dims, size) {
+            (Some((w, h)), Some(bytes)) => {
+                Some(format!("{w} × {h} px · {}", super::plugin::format_bytes(bytes)))
+            }
+            (Some((w, h)), None) => Some(format!("{w} × {h} px")),
+            (None, Some(bytes)) => Some(super::plugin::format_bytes(bytes)),
+            (None, None) => None,
+        };
+
+        let mut left_meta = h_flex()
+            .min_w_0()
+            .gap_2()
+            .items_center()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_none()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .bg(crate::theme::info().opacity(0.14))
+                    .text_color(crate::theme::info())
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .truncate()
+                    .child(format!("🖼️ {}", file_name)),
+            );
+        if let Some(dim_label) = dim_text {
+            left_meta = left_meta.child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(crate::theme::text_muted())
+                    .font_family(crate::fonts::MONO_FAMILY)
+                    .child(dim_label),
+            );
         }
 
         let header = h_flex()
@@ -664,34 +766,7 @@ impl RenderOnce for ImageCard {
             .border_b_1()
             .border_color(crate::theme::border())
             .overflow_hidden()
-            .child(
-                h_flex()
-                    .min_w_0()
-                    .gap_2()
-                    .items_center()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .flex_none()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_md()
-                            .bg(crate::theme::info().opacity(0.14))
-                            .text_color(crate::theme::info())
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .truncate()
-                            .child(format!("🖼️ {}", file_name)),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(crate::theme::text_muted())
-                            .font_family(crate::fonts::MONO_FAMILY)
-                            .child(dim_text),
-                    ),
-            )
+            .child(left_meta)
             .child(
                 h_flex()
                     .flex_none()
@@ -700,6 +775,7 @@ impl RenderOnce for ImageCard {
                     .child(
                         div()
                             .id(SharedString::from(format!("img-open-{hash}")))
+                            .debug_selector(move || format!("img-open-{hash}"))
                             .px_2()
                             .py_0p5()
                             .rounded_md()
@@ -711,8 +787,31 @@ impl RenderOnce for ImageCard {
                             })
                             .hover(|s| s.bg(crate::theme::bg_surface_raised()).text_color(crate::theme::text()))
                             .child("Open")
-                            .on_click(move |_, _window, _cx| {
-                                crate::sys::open_path_or_url(&open_path.display().to_string());
+                            .on_click(move |_, window, cx| {
+                                gpui_base::TextSelection::end(window, cx);
+                                cx.stop_propagation();
+                                crate::sys::open_path_or_url(&open_path_btn);
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("img-folder-{hash}")))
+                            .debug_selector(move || format!("img-folder-{hash}"))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .text_xs()
+                            .text_color(crate::theme::text_muted())
+                            .cursor_pointer()
+                            .tooltip(|window, cx| {
+                                gpui_component::tooltip::Tooltip::new("Reveal in file manager").build(window, cx)
+                            })
+                            .hover(|s| s.bg(crate::theme::bg_surface_raised()).text_color(crate::theme::text()))
+                            .child("Folder")
+                            .on_click(move |_, window, cx| {
+                                gpui_base::TextSelection::end(window, cx);
+                                cx.stop_propagation();
+                                crate::sys::reveal_in_file_manager(&reveal_path);
                             }),
                     )
                     .child(
@@ -729,7 +828,9 @@ impl RenderOnce for ImageCard {
                             })
                             .hover(|s| s.bg(crate::theme::bg_surface_raised()).text_color(crate::theme::text()))
                             .child("Copy")
-                            .on_click(move |_, _window, cx| {
+                            .on_click(move |_, window, cx| {
+                                gpui_base::TextSelection::end(window, cx);
+                                cx.stop_propagation();
                                 crate::sys::copy_to_system_clipboard(&copy_path);
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_path.clone()));
                             }),
@@ -738,17 +839,18 @@ impl RenderOnce for ImageCard {
 
         card = card.child(header);
 
-        // 2. Image Viewport Body (Clean Fit)
+        // 2. Image Viewport Body (Clean Responsive Fit + Click-to-Open)
         let max_height = if let Some(h) = self.data.height {
-            h as f32
+            h.min(520.0)
+        } else if let Some((_, h)) = dims {
+            (h as f32).min(520.0)
         } else {
-            (orig_h as f32).min(520.0)
+            520.0
         };
 
         let mut img_elem = gpui::img(abs_path)
-            .id("img-asset")
+            .id(SharedString::from(format!("img-asset-{hash}")))
             .w_full()
-            .max_w(px(orig_w as f32))
             .max_w_full()
             .min_w_0()
             .max_h(px(max_height))
@@ -756,11 +858,14 @@ impl RenderOnce for ImageCard {
             .object_fit(gpui::ObjectFit::Contain);
 
         if let Some(w) = self.data.width {
+            img_elem = img_elem.max_w(px(w));
+        } else if let Some((w, _)) = dims {
             img_elem = img_elem.max_w(px(w as f32));
         }
 
         let body = v_flex()
             .id(SharedString::from(format!("img-fit-body-{hash}")))
+            .debug_selector(move || format!("img-fit-body-{hash}"))
             .w_full()
             .max_w_full()
             .min_w_0()
@@ -769,6 +874,16 @@ impl RenderOnce for ImageCard {
             .justify_center()
             .bg(crate::theme::field_base())
             .overflow_hidden()
+            .cursor_pointer()
+            .tooltip(|window, cx| {
+                gpui_component::tooltip::Tooltip::new("Click to open in default image viewer")
+                    .build(window, cx)
+            })
+            .on_click(move |_, window, cx| {
+                gpui_base::TextSelection::end(window, cx);
+                cx.stop_propagation();
+                crate::sys::open_path_or_url(&open_path_body);
+            })
             .child(img_elem);
 
         card = card.child(body);
@@ -793,6 +908,194 @@ impl RenderOnce for ImageCard {
         }
 
         card
+    }
+}
+
+#[cfg(all(test, feature = "gui"))]
+mod image_card_tests {
+    use gpui::{
+        div, px, AppContext as _, IntoElement, Modifiers, MouseButton, ParentElement as _, Render,
+        Styled as _, TestAppContext, Window,
+    };
+    use gpui_component::Root;
+
+    struct ImageCardTestView {
+        state: gpui::Entity<gpui_component::text::TextViewState>,
+    }
+
+    impl Render for ImageCardTestView {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            div()
+                .w(px(720.0))
+                .h(px(640.0))
+                .p(px(16.0))
+                .child(
+                    gpui_component::text::TextView::new(&self.state)
+                        .selectable(true)
+                        .markdown_extensions(crate::mermaid::plugin::chamber_markdown_extensions()),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn image_card_open_folder_and_body_clicks_dispatch_normalized_wsl_paths(
+        cx: &mut TestAppContext,
+    ) {
+        let _guard = crate::theme::lock_obsidian_theme();
+        cx.update(gpui_component::init);
+
+        let wsl_root = std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\Jake\dev\hadron");
+        crate::theme::set_active_workspace(Some(wsl_root.join(r".hadron\field.jsonl")));
+        crate::app::set_link_workspace_path(wsl_root.join(r".hadron\field.jsonl"));
+
+        let url1 = ".hadron/screenshots/paste-01.png";
+        let url2 = ".hadron/screenshots/paste-02.png";
+        let expected_abs1 = std::path::PathBuf::from(
+            r"\\wsl.localhost\Ubuntu\home\Jake\dev\hadron\.hadron\screenshots\paste-01.png",
+        );
+        let expected_abs2 = std::path::PathBuf::from(
+            r"\\wsl.localhost\Ubuntu\home\Jake\dev\hadron\.hadron\screenshots\paste-02.png",
+        );
+
+        // Pre-seed in-memory image metadata cache so render does not touch disk and has deterministic height.
+        crate::mermaid::plugin::store_image_meta(
+            expected_abs1.clone(),
+            crate::mermaid::plugin::ImageMeta {
+                dimensions: Some((120, 80)),
+                byte_len: Some(1024),
+            },
+        );
+        crate::mermaid::plugin::store_image_meta(
+            expected_abs2.clone(),
+            crate::mermaid::plugin::ImageMeta {
+                dimensions: Some((120, 80)),
+                byte_len: Some(2048),
+            },
+        );
+
+        let markdown = format!("![shot 1]({url1})\n\n![shot 2]({url2})");
+        let p1_len = format!("![shot 1]({url1})").len();
+        let range1 = 0..p1_len;
+        let range2 = (p1_len + 2)..markdown.len();
+        let hash1 = super::image_card_element_hash(url1, &expected_abs1, Some(&range1));
+        let hash2 = super::image_card_element_hash(url2, &expected_abs2, Some(&range2));
+
+        let (_root, vcx) = cx.add_window_view(|window, app| {
+            let state = app.new(|cx| {
+                gpui_component::text::TextViewState::markdown(&markdown, cx).hit_testable(true)
+            });
+            let view = app.new(|_| ImageCardTestView { state });
+            Root::new(view, window, app)
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, app| {
+            let _ = window.draw(app);
+        });
+        vcx.run_until_parked();
+
+        let open1_sel: &'static str = Box::leak(format!("img-open-{hash1}").into_boxed_str());
+        let folder1_sel: &'static str = Box::leak(format!("img-folder-{hash1}").into_boxed_str());
+        let body2_sel: &'static str = Box::leak(format!("img-fit-body-{hash2}").into_boxed_str());
+        let open1_bounds = vcx
+            .debug_bounds(open1_sel)
+            .expect("first image card Open button bounds");
+        let folder1_bounds = vcx
+            .debug_bounds(folder1_sel)
+            .expect("first image card Folder button bounds");
+        let body2_bounds = vcx
+            .debug_bounds(body2_sel)
+            .expect("second image card body bounds");
+
+        let capture = crate::sys::TestHostActionCapture::start();
+        for bounds in [open1_bounds, folder1_bounds, body2_bounds] {
+            let pt = bounds.center();
+            vcx.simulate_mouse_down(pt, MouseButton::Left, Modifiers::default());
+            vcx.simulate_mouse_up(pt, MouseButton::Left, Modifiers::default());
+            vcx.run_until_parked();
+        }
+
+        assert_eq!(
+            capture.take(),
+            vec![
+                crate::sys::RecordedHostAction::Open(expected_abs1.display().to_string()),
+                crate::sys::RecordedHostAction::Reveal(expected_abs1),
+                crate::sys::RecordedHostAction::Open(expected_abs2.display().to_string()),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn duplicate_image_urls_in_one_message_receive_distinct_clickable_element_ids(
+        cx: &mut TestAppContext,
+    ) {
+        let _guard = crate::theme::lock_obsidian_theme();
+        cx.update(gpui_component::init);
+
+        let wsl_root = std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\Jake\dev\hadron");
+        crate::theme::set_active_workspace(Some(wsl_root.join(r".hadron\field.jsonl")));
+        crate::app::set_link_workspace_path(wsl_root.join(r".hadron\field.jsonl"));
+
+        let url = ".hadron/screenshots/dup-shot.png";
+        let expected_abs = std::path::PathBuf::from(
+            r"\\wsl.localhost\Ubuntu\home\Jake\dev\hadron\.hadron\screenshots\dup-shot.png",
+        );
+        crate::mermaid::plugin::store_image_meta(
+            expected_abs.clone(),
+            crate::mermaid::plugin::ImageMeta {
+                dimensions: Some((100, 60)),
+                byte_len: Some(512),
+            },
+        );
+
+        let single = format!("![dup]({url})");
+        let markdown = format!("{single}\n\n{single}");
+        let range1 = 0..single.len();
+        let range2 = (single.len() + 2)..markdown.len();
+        let hash1 = super::image_card_element_hash(url, &expected_abs, Some(&range1));
+        let hash2 = super::image_card_element_hash(url, &expected_abs, Some(&range2));
+        assert_ne!(hash1, hash2, "duplicate image blocks must have distinct hashes");
+
+        let (_root, vcx) = cx.add_window_view(|window, app| {
+            let state = app.new(|cx| {
+                gpui_component::text::TextViewState::markdown(&markdown, cx).hit_testable(true)
+            });
+            let view = app.new(|_| ImageCardTestView { state });
+            Root::new(view, window, app)
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, app| {
+            let _ = window.draw(app);
+        });
+        vcx.run_until_parked();
+
+        let open1_sel: &'static str = Box::leak(format!("img-open-{hash1}").into_boxed_str());
+        let open2_sel: &'static str = Box::leak(format!("img-open-{hash2}").into_boxed_str());
+        let b1 = vcx
+            .debug_bounds(open1_sel)
+            .expect("first duplicate image Open button bounds");
+        let b2 = vcx
+            .debug_bounds(open2_sel)
+            .expect("second duplicate image Open button bounds");
+        assert_ne!(b1.origin, b2.origin, "two duplicate image cards must render at distinct positions");
+
+        let capture = crate::sys::TestHostActionCapture::start();
+        for bounds in [b1, b2] {
+            let pt = bounds.center();
+            vcx.simulate_mouse_down(pt, MouseButton::Left, Modifiers::default());
+            vcx.simulate_mouse_up(pt, MouseButton::Left, Modifiers::default());
+            vcx.run_until_parked();
+        }
+        assert_eq!(
+            capture.take(),
+            vec![
+                crate::sys::RecordedHostAction::Open(expected_abs.display().to_string()),
+                crate::sys::RecordedHostAction::Open(expected_abs.display().to_string()),
+            ]
+        );
     }
 }
 
