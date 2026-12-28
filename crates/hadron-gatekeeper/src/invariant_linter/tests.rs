@@ -1,7 +1,7 @@
 use super::guards::{
     CANVAS_SIZING_GUARD_RULE, CHAMBER_CANVAS_MOUSEUP_DESELECT_RULE,
     CHAMBER_RENDER_GLOBAL_ATOMIC_RULE, COMMANDS_DOCS_PARITY_RULE, SHELL_PIPEFAIL_GREP_Q_RULE,
-    TEST_FLOCK_UNLOCK_RULE,
+    TEST_FLOCK_UNLOCK_RULE, UNBOUNDED_STREAM_READ_RULE,
 };
 use super::*;
 
@@ -118,7 +118,11 @@ fn test_invariant_linter_catches_ui_render_thread_io_and_allows_background_exec(
          +        let _ = std::fs::read_to_string(\"ok_in_bg\");\n\
          +    }});\n"
     );
-    let violations = linter.lint_diff(&diff);
+    let violations: Vec<_> = linter
+        .lint_diff(&diff)
+        .into_iter()
+        .filter(|v| v.rule_name == "UI Render-Thread I/O Guard")
+        .collect();
     assert_eq!(violations.len(), 2, "expected 2 violations, got: {violations:?}");
     assert!(violations.iter().all(|v| v.rule_name == "UI Render-Thread I/O Guard"));
 }
@@ -230,7 +234,11 @@ fn test_invariant_linter_catches_ui_io_in_settings_widgets_and_app_mod() {
          +    let _ = std::fs::read_to_string(\"ok_pre_window_run\");\n\
          +}}\n"
     );
-    let violations = linter.lint_diff(&diff);
+    let violations: Vec<_> = linter
+        .lint_diff(&diff)
+        .into_iter()
+        .filter(|v| v.rule_name == "UI Render-Thread I/O Guard")
+        .collect();
     assert_eq!(violations.len(), 6, "expected 6 UI I/O violations, got: {violations:?}");
     assert!(violations.iter().all(|v| v.rule_name == "UI Render-Thread I/O Guard"));
     assert_eq!(violations[0].file_path, "crates/hadron-chamber/src/app/settings/identity.rs");
@@ -261,7 +269,11 @@ diff --git a/crates/hadron-chamber/src/app/reload.rs b/crates/hadron-chamber/src
 @@ -50,1 +50,3 @@ fn reload_if_changed(&mut self, cx: &mut Context<Self>)
 +    let _ = fs::metadata(\"bad_reload_stat\");
 ";
-    let violations = linter.lint_diff(diff);
+    let violations: Vec<_> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == "UI Render-Thread I/O Guard")
+        .collect();
     assert_eq!(violations.len(), 2, "expected 2 UI I/O violations, got: {violations:?}");
     assert!(violations.iter().all(|v| v.rule_name == "UI Render-Thread I/O Guard"));
     assert_eq!(violations[0].file_path, "crates/hadron-chamber/src/app/actions.rs");
@@ -283,7 +295,11 @@ diff --git a/crates/hadron-chamber/src/app/actions/eval_cmd.rs b/crates/hadron-c
 +    let _ = std::fs::read_to_string(\"ok_pure_helper\");
 +}
 ";
-    let violations = linter.lint_diff(diff);
+    let violations: Vec<_> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == "UI Render-Thread I/O Guard")
+        .collect();
     assert_eq!(violations.len(), 1, "expected 1 UI I/O violation, got: {violations:?}");
     assert_eq!(violations[0].rule_name, "UI Render-Thread I/O Guard");
     assert_eq!(
@@ -344,8 +360,8 @@ diff --git a/crates/hadron-gluon/src/adapter/cli.rs b/crates/hadron-gluon/src/ad
 +}
 ";
     let violations = linter.lint_diff(diff);
-    assert_eq!(violations.len(), 4, "expected 4 SSOT Atomic Write Guard violations, got: {violations:?}");
-    assert!(violations.iter().all(|v| v.rule_name == "SSOT Atomic Write Guard"));
+    assert_eq!(violations.len(), 7, "expected 7 SSOT Atomic Write Guard violations, got: {violations:?}");
+    assert!(violations.iter().all(|v| v.rule_name == SSOT_ATOMIC_WRITE_RULE));
 }
 
 #[test]
@@ -388,9 +404,9 @@ diff --git a/crates/hadron-gluon/src/foo.rs b/crates/hadron-gluon/src/foo.rs
 +}
 ";
     let violations = linter.lint_diff(diff);
-    assert_eq!(violations.len(), 1, "only prod_after_cfg_test should trigger, got: {violations:?}");
-    assert_eq!(violations[0].rule_name, "SSOT Atomic Write Guard");
-    assert_eq!(violations[0].file_path, "crates/hadron-gluon/src/foo.rs");
+    assert_eq!(violations.len(), 2, "only prod_after_cfg_test write and rename should trigger, got: {violations:?}");
+    assert!(violations.iter().all(|v| v.rule_name == SSOT_ATOMIC_WRITE_RULE));
+    assert!(violations.iter().all(|v| v.file_path == "crates/hadron-gluon/src/foo.rs"));
 }
 
 #[test]
@@ -1224,15 +1240,25 @@ diff --git a/crates/hadron-gluon/tests/smoke.rs b/crates/hadron-gluon/tests/smok
 @@ -5,1 +5,2 @@ fn smoke()
 +    let _ = Command::new(\"git\").status();
 ";
-    let violations = linter.lint_diff(diff);
+    let all_violations = linter.lint_diff(diff);
+    let violations: Vec<&InvariantViolation> = all_violations
+        .iter()
+        .filter(|v| v.rule_name == "Backend Unbounded Subprocess Guard")
+        .collect();
+    let stream_violations: Vec<&InvariantViolation> = all_violations
+        .iter()
+        .filter(|v| v.rule_name == UNBOUNDED_STREAM_READ_RULE)
+        .collect();
+    assert_eq!(
+        stream_violations.len(),
+        3,
+        "expected 3 Unbounded Stream Read Guard violations for .wait_with_output().await, got: {stream_violations:?}"
+    );
     assert_eq!(
         violations.len(),
         9,
-        "expected 9 Backend Unbounded Subprocess Guard violations, got: {violations:?}"
+        "expected 9 Backend Unbounded Subprocess Guard violations, got: {all_violations:?}"
     );
-    assert!(violations
-        .iter()
-        .all(|v| v.rule_name == "Backend Unbounded Subprocess Guard"));
     assert!(violations
         .iter()
         .all(|v| v.snippet.contains("run_bounded")));
@@ -2677,4 +2703,303 @@ diff --git a/crates/hadron-gluon/src/example.rs b/crates/hadron-gluon/src/exampl
     );
     assert!(violations[0].snippet.contains("x.lock"));
     assert!(violations[1].snippet.contains("y.lock"));
+}
+
+#[test]
+fn test_bounded_http_client_guard_blocks_unbounded_reqwest_and_allows_builders_tests_waivers() {
+    let linter = InvariantLinter::new();
+    let diff = "\
+diff --git a/crates/hadron-gluon/src/adapter/example.rs b/crates/hadron-gluon/src/adapter/example.rs
++++ b/crates/hadron-gluon/src/adapter/example.rs
+@@ -1,1 +1,24 @@ fn http_examples()
++    let bad_async = reqwest::Client::new();
++    let bad_default = reqwest::Client::default();
++    let bad_blocking = reqwest::blocking::Client::new();
++    let bad_blocking_default = reqwest::blocking::Client::default();
++    let _bad_get = reqwest::get(\"https://example.test\").await?;
++    let _bad_bget = reqwest::blocking::get(\"https://example.test\")?;
++    let ok_suffix = my_reqwest::get(\"https://example.test\");
++    let ok_builder = reqwest::Client::builder().connect_timeout(d).read_timeout(d).build()?;
++    let ok_blocking = reqwest::blocking::Client::builder().timeout(d).build()?;
++    // reqwest::Client::new() in comment is allowed
++    let _doc = \"reqwest::Client::new()\";
++    let waived = reqwest::Client::new(); // hadron-allow(bounded-http-client-guard): deliberate
++#[cfg(test)]
++mod tests {
++    fn ok_in_test() {
++        let _c = reqwest::Client::new();
++    }
++}
+";
+    let violations: Vec<InvariantViolation> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == "Bounded Http Client Guard")
+        .collect();
+    assert_eq!(violations.len(), 6, "got: {violations:?}");
+    assert!(violations[0].snippet.contains("bad_async"));
+    assert!(violations[1].snippet.contains("bad_default"));
+    assert!(violations[2].snippet.contains("bad_blocking"));
+    assert!(violations[3].snippet.contains("bad_blocking_default"));
+    assert!(violations[4].snippet.contains("_bad_get"));
+    assert!(violations[5].snippet.contains("_bad_bget"));
+}
+
+#[test]
+fn test_backend_unbounded_subprocess_guard_allows_tokio_timeout_child_wait() {
+    let linter = InvariantLinter::new();
+    let diff = "\
+diff --git a/crates/hadron-gluon/src/adapter/runner.rs b/crates/hadron-gluon/src/adapter/runner.rs
++++ b/crates/hadron-gluon/src/adapter/runner.rs
+@@ -220,1 +220,12 @@ async fn wait_example()
++    let ok_direct = tokio::time::timeout(d, child.wait()).await;
++    let ok_async_block = tokio::time::timeout(d, async { child.wait().await }).await;
++    let bad_sync = child.wait()?;
++    let bad_sibling = tokio::time::timeout(d, fut).await; child.wait()?;
++    let bad_unawaited_block = tokio::time::timeout(d, async { child.wait() }).await;
++    let bad_missing_await = tokio::time::timeout(d, child.wait());
+";
+    let violations: Vec<InvariantViolation> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == "Backend Unbounded Subprocess Guard")
+        .collect();
+    assert_eq!(violations.len(), 4, "got: {violations:?}");
+    assert!(violations[0].snippet.contains("bad_sync"));
+    assert!(violations[1].snippet.contains("bad_sibling"));
+    assert!(violations[2].snippet.contains("bad_unawaited_block"));
+    assert!(violations[3].snippet.contains("bad_missing_await"));
+}
+
+#[test]
+fn test_bounded_file_read_guard_blocks_raw_fs_reads_and_respects_exemptions() {
+    let linter = InvariantLinter::new();
+    let diff = "\
+diff --git a/crates/hadron-gluon/src/example.rs b/crates/hadron-gluon/src/example.rs
++++ b/crates/hadron-gluon/src/example.rs
+@@ -1,1 +1,32 @@ async fn read_examples()
++    let bad_std_str = std::fs::read_to_string(&p)?;
++    let bad_fs_str = fs::read_to_string(&p)?;
++    let bad_std_bytes = std::fs::read(&p)?;
++    let bad_fs_bytes = fs::read(&p)?;
++    let bad_tokio_str = tokio::fs::read_to_string(&p).await?;
++    let bad_tokio_bytes = tokio::fs::read(&p).await?;
++    let bad_proc_traversal = std::fs::read_to_string(\"/proc/../etc/passwd\")?;
++    let bad_sibling = std::fs::read_to_string(\"/proc/self/comm\"); let _ = fs::read_to_string(&p);
++    let ok_my_fs = my_fs::read(&p)?;
++    let ok_vfs = vfs::read_to_string(&p)?;
++    let ok_bounded_str = read_bounded_utf8(&p, 8 * 1024 * 1024)?;
++    let ok_bounded_bytes = read_bounded_bytes(&p, 8 * 1024 * 1024)?;
++    let ok_proc = std::fs::read_to_string(\"/proc/sys/kernel/osrelease\");
++    let ok_sec_audit = if trimmed.contains(\"std::fs::read(\") { true } else { false };
++    // std::fs::read_to_string(&p) in comment is allowed
++    let _doc = \"std::fs::read_to_string(&p) and tokio::fs::read(&p)\";
++    let waived = std::fs::read_to_string(&p)?; // hadron-allow(bounded-file-read-guard): deliberate
++#[cfg(test)]
++mod tests {
++    fn ok_in_test() {
++        let _s = std::fs::read_to_string(\"fixture.txt\");
++        let _b = fs::read(\"fixture.bin\");
++        let _t = tokio::fs::read_to_string(\"fixture.txt\");
++    }
++}
+";
+    let violations: Vec<InvariantViolation> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == BOUNDED_FILE_READ_RULE)
+        .collect();
+    assert_eq!(violations.len(), 8, "got: {violations:?}");
+    assert!(violations[0].snippet.contains("bad_std_str"));
+    assert!(violations[1].snippet.contains("bad_fs_str"));
+    assert!(violations[2].snippet.contains("bad_std_bytes"));
+    assert!(violations[3].snippet.contains("bad_fs_bytes"));
+    assert!(violations[4].snippet.contains("bad_tokio_str"));
+    assert!(violations[5].snippet.contains("bad_tokio_bytes"));
+    assert!(violations[6].snippet.contains("bad_proc_traversal"));
+    assert!(violations[7].snippet.contains("bad_sibling"));
+}
+
+fn assert_zero_rule_violations_across_workspace(rule_name: &str) {
+    fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let crates_dir = workspace_root.join("crates");
+    let mut rs_files = Vec::new();
+    collect_rs_files(&crates_dir, &mut rs_files);
+    rs_files.sort();
+
+    let linter = InvariantLinter::new();
+    let mut files_checked = 0usize;
+    let mut unexpected = Vec::new();
+
+    for path in rs_files {
+        let Ok(rel_path) = path.strip_prefix(&workspace_root) else {
+            continue;
+        };
+        let rel = rel_path.to_string_lossy().replace('\\', "/");
+        if is_test_or_build_path(&rel) {
+            continue;
+        }
+        let content = std::fs::read_to_string(&path).expect("read workspace .rs file");
+        let mut full_diff = format!("diff --git a/{rel} b/{rel}\n+++ b/{rel}\n@@ -1,0 +1,1 @@\n");
+        for line in content.lines() {
+            full_diff.push('+');
+            full_diff.push_str(line);
+            full_diff.push('\n');
+        }
+        let found: Vec<_> = linter
+            .lint_diff_split_in_repo(&full_diff, Some(&workspace_root))
+            .blocks
+            .into_iter()
+            .filter(|v| v.rule_name == rule_name)
+            .collect();
+        files_checked += 1;
+        unexpected.extend(found);
+    }
+
+    assert!(files_checked > 50, "expected to scan workspace production .rs files, checked {files_checked}");
+    assert!(
+        unexpected.is_empty(),
+        "expected zero {rule_name} violations across workspace production files, got: {unexpected:#?}"
+    );
+}
+
+#[test]
+fn test_bounded_file_read_guard_zero_false_positives_across_workspace() {
+    assert_zero_rule_violations_across_workspace(BOUNDED_FILE_READ_RULE);
+}
+
+#[test]
+fn test_ssot_atomic_write_guard_blocks_raw_fs_writes_and_respects_exemptions() {
+    let linter = InvariantLinter::new();
+    let diff = "\
+diff --git a/crates/hadron-lattice/src/json_store.rs b/crates/hadron-lattice/src/json_store.rs
++++ b/crates/hadron-lattice/src/json_store.rs
+@@ -140,1 +140,5 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8])
++    std::fs::write(&tmp, bytes)?;
++    fs::write(&tmp, bytes)?;
++    tokio::fs::write(&tmp, bytes).await?;
+diff --git a/crates/hadron-gluon/src/write_example.rs b/crates/hadron-gluon/src/write_example.rs
++++ b/crates/hadron-gluon/src/write_example.rs
+@@ -1,1 +1,22 @@ async fn write_examples()
++    let bad_std = std::fs::write(&p, b\"x\")?;
++    let bad_fs = fs::write(&p, b\"x\")?;
++    let bad_tokio = tokio::fs::write(&p, b\"x\").await?;
++    let ok_my_fs = my_fs::write(&p, b\"x\")?;
++    let ok_vfs = vfs::write(&p, b\"x\")?;
++    let ok_inline_comment = do_work(); // std::fs::write(&p, b\"x\")
++    // fs::write(&p, b\"x\") in comment line is allowed
++    let _doc = \"std::fs::write(&p, b) and tokio::fs::write(&p, b)\";
++    let waived = std::fs::write(&p, b\"x\")?; // hadron-allow(ssot-atomic-write-guard): deliberate
++    let tmp = p.with_extension(\"md.tmp\");
++    let bad_rename = std::fs::rename(&tmp, &p)?;
++#[cfg(test)]
++mod tests {
++    fn ok_in_test() {
++        std::fs::write(\"fixture.txt\", b\"x\").unwrap();
++        fs::write(\"fixture.bin\", b\"x\").unwrap();
++        let _ = tokio::fs::write(\"fixture.txt\", b\"x\");
++    }
++}
+";
+    let violations: Vec<InvariantViolation> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == SSOT_ATOMIC_WRITE_RULE)
+        .collect();
+    assert_eq!(violations.len(), 4, "got: {violations:?}");
+    assert!(violations[0].snippet.contains("bad_std"));
+    assert!(violations[1].snippet.contains("bad_fs"));
+    assert!(violations[2].snippet.contains("bad_tokio"));
+    assert!(violations[3].snippet.contains("bad_rename"));
+}
+
+#[test]
+fn test_ssot_atomic_write_guard_zero_false_positives_across_workspace() {
+    assert_zero_rule_violations_across_workspace(SSOT_ATOMIC_WRITE_RULE);
+}
+
+#[test]
+fn test_unbounded_stream_read_guard_blocks_next_line_bufreader_lines_and_async_wait_output() {
+    let linter = InvariantLinter::new();
+    let diff = "\
+diff --git a/crates/hadron-gluon/src/stream_example.rs b/crates/hadron-gluon/src/stream_example.rs
++++ b/crates/hadron-gluon/src/stream_example.rs
+@@ -1,1 +1,46 @@ async fn stream_examples()
++    let _ = raw_lines.next_line().await;
++    let _ = BufReader::new(pipe).lines();
++    let _ = tokio::io::BufReader::new(pipe)
++        .lines();
++    let _ = BufReader::with_capacity(4096, pipe).lines();
++    let mut br = BufReader::new(pipe);
++    let _ = br.lines();
++    let _ = child.wait_with_output().await?;
++    let _ = child
++        .wait_with_output()
++        .await;
++    // Allowed: str::lines(), bounded BufReader/take, non-BufReader ctor, comments, strings, waivers, tests
++    let s = \"a\\nb\\nc\";
++    let _ = s.lines().count();
++    let _ = MyBufReader::new(pipe).lines();
++    let _ = BufReader::new(pipe.take(MAX_BYTES)).lines();
++    let mut bounded_br = BufReader::new(pipe.take(MAX_BYTES));
++    let _ = bounded_br.lines();
++    let mut capped = BufReader::new(pipe);
++    let _ = capped.take(MAX_BYTES).lines();
++    let mut shadowed = BufReader::new(pipe);
++    let shadowed = String::from(\"x\\ny\");
++    let _ = shadowed.lines();
++    let _ = child.wait_with_output();
++    let _ = child.wait_with_output().await_other();
++    // raw_lines.next_line().await BufReader::new(pipe).lines() child.wait_with_output().await
++    let _doc = \"raw_lines.next_line().await BufReader::new(pipe).lines() child.wait_with_output().await\";
++    let _ = waived.next_line().await; // hadron-allow(unbounded-stream-read-guard): bounded upstream
++    let _ = BufReader::new(waived_pipe).lines(); // hadron-allow(unbounded-stream-read-guard): bounded upstream
++    let _ = waived_child.wait_with_output().await; // hadron-allow(unbounded-stream-read-guard): bounded upstream
++    let _ = BufReader::new(opt.take()).lines();
++#[cfg(test)]
++mod tests {
++    async fn ok_in_test() {
++        let _ = raw_lines.next_line().await;
++        let _ = BufReader::new(pipe).lines();
++        let _ = child.wait_with_output().await;
++    }
++}
+";
+    let violations: Vec<InvariantViolation> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == UNBOUNDED_STREAM_READ_RULE)
+        .collect();
+    assert_eq!(
+        violations.len(),
+        8,
+        "expected 8 unbounded stream read violations, got: {violations:?}"
+    );
+    assert!(violations[0].snippet.contains("raw_lines.next_line()"));
+    assert!(violations[1].snippet.contains("BufReader::new(pipe).lines()"));
+    assert!(violations[2].snippet.contains(".lines()"));
+    assert!(violations[3].snippet.contains("BufReader::with_capacity"));
+    assert!(violations[4].snippet.contains("br.lines()"));
+    assert!(violations[5].snippet.contains("child.wait_with_output().await?"));
+    assert!(violations[6].snippet.contains(".await;"));
+    assert!(violations[7].snippet.contains("opt.take()"));
+}
+
+#[test]
+fn test_unbounded_stream_read_guard_zero_false_positives_across_workspace() {
+    assert_zero_rule_violations_across_workspace(UNBOUNDED_STREAM_READ_RULE);
 }

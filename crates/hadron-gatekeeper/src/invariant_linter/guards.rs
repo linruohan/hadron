@@ -18,7 +18,80 @@ pub(super) const TEST_FLOCK_UNLOCK_RULE: &str = "Test Flock Unlock Guard";
 pub(super) const COMMANDS_DOCS_PARITY_RULE: &str = "CommandsDocsParityGuard";
 pub(super) const UNBOUNDED_STREAM_READ_RULE: &str = "Unbounded Stream Read Guard";
 pub(super) const TOKIO_NOTIFY_WAITERS_RULE: &str = "Tokio Notify::notify_waiters Guard";
+pub(super) const BOUNDED_HTTP_CLIENT_RULE: &str = "Bounded Http Client Guard";
+pub(super) const BOUNDED_FILE_READ_RULE: &str = "Bounded File Read Guard";
+pub(super) const SSOT_ATOMIC_WRITE_RULE: &str = "SSOT Atomic Write Guard";
 pub(super) const RAW_LOCKFILE_CREATE_NEW_RULE: &str = "Raw Lockfile create_new Guard";
+
+/// Blocks raw unbounded `std::fs::read_to_string(`, `fs::read_to_string(`,
+/// `std::fs::read(`, `fs::read(`, `tokio::fs::read_to_string(`, and `tokio::fs::read(`
+/// in production Rust code. Use `hadron_lattice::json_store::{read_bounded_utf8, read_bounded_bytes}`
+/// (or `File::open` + `.take(max + 1)`). Exempts comments/strings, literal `"/proc/..."`
+/// pseudo-file reads without `..`, `#[cfg(test)]`, and `hadron-allow(bounded-file-read-guard)`.
+pub(super) fn has_unbounded_file_read_call(trimmed: &str) -> bool {
+    const PATTERNS: [&str; 6] = [
+        concat!("std::fs::read_to_", "string("),
+        concat!("tokio::fs::read_to_", "string("),
+        concat!("fs::read_to_", "string("),
+        concat!("std::fs::", "read("),
+        concat!("tokio::fs::", "read("),
+        concat!("fs::", "read("),
+    ];
+    let code_masked = mask_line_comments_and_strings(trimmed);
+    let code_no_comments = strip_line_comments_only(trimmed);
+    debug_assert_eq!(code_masked.len(), code_no_comments.len());
+
+    let bytes = code_masked.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let mut matched_len: Option<usize> = None;
+        for pat in PATTERNS {
+            if code_masked[i..].starts_with(pat) {
+                let prev_is_ident = i > 0
+                    && code_masked[..i]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                if !prev_is_ident {
+                    matched_len = Some(pat.len());
+                    break;
+                }
+            }
+        }
+        if let Some(pat_len) = matched_len {
+            let open_paren = i + pat_len - 1;
+            let is_proc_literal = find_matching_delim(&code_no_comments, open_paren, b'(', b')')
+                .map(|close_paren| &code_no_comments[open_paren + 1..close_paren])
+                .and_then(extract_quoted_string_literal)
+                .is_some_and(|s| s.starts_with("/proc/") && !s.contains(".."));
+            if !is_proc_literal {
+                return true;
+            }
+            i += pat_len;
+            continue;
+        }
+        i += code_masked[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+/// Blocks bare unbounded `reqwest` clients/helpers (`reqwest::Client::new()`,
+/// `reqwest::Client::default()`, `reqwest::blocking::Client::new()`,
+/// `reqwest::blocking::Client::default()`, `reqwest::get()`, `reqwest::blocking::get()`)
+/// in production Rust code. Use `reqwest::Client::builder()` (or `blocking::Client::builder()`)
+/// with explicit `connect_timeout` / `read_timeout` / `timeout`.
+pub(super) fn has_unbounded_http_client_call(trimmed: &str) -> bool {
+    const PATTERNS: [&str; 6] = [
+        concat!("reqwest::Client::", "new("),
+        concat!("reqwest::Client::", "default("),
+        concat!("reqwest::blocking::Client::", "new("),
+        concat!("reqwest::blocking::Client::", "default("),
+        concat!("reqwest::", "get("),
+        concat!("reqwest::blocking::", "get("),
+    ];
+    let code = strip_line_comments_and_strings(trimmed);
+    PATTERNS.iter().any(|pat| contains_ident_token(&code, pat))
+}
 
 /// Blocks `.notify_waiters()` in production Rust code because it drops wakeups
 /// when fired before `.notified().await` is registered; use `notify_one()` or
@@ -218,6 +291,63 @@ fn has_sync_wait_with_output(code: &str) -> bool {
     false
 }
 
+/// Returns `true` when the `.wait()` call spanning `wait_idx..=close_paren_idx` is
+/// passed directly as the future argument of `tokio::time::timeout(..., <expr>.wait()).await`.
+/// Rejects sibling statements (`tokio::time::timeout(d, fut).await; child.wait()?;`),
+/// unawaited `async { child.wait() }` blocks, and missing `.await`.
+fn is_direct_tokio_timeout_await(code: &str, wait_idx: usize, close_paren_idx: usize) -> bool {
+    let after_wait = code[close_paren_idx + 1..].trim_start();
+    let Some(after_timeout_close) = after_wait.strip_prefix(')') else {
+        return false;
+    };
+    let is_timeout_awaited = after_timeout_close
+        .trim_start()
+        .strip_prefix(".await")
+        .is_some_and(|tail| {
+            tail.chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+        });
+    if !is_timeout_awaited {
+        return false;
+    }
+    let prefix = &code[..wait_idx];
+    let bytes = prefix.as_bytes();
+    let mut paren_depth: i32 = 0;
+    let mut brace_depth: i32 = 0;
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b')' => paren_depth += 1,
+            b'(' => {
+                if paren_depth == 0 {
+                    if brace_depth != 0 {
+                        return false;
+                    }
+                    let callee = prefix[..i].trim_end();
+                    return callee.ends_with("tokio::time::timeout")
+                        && callee
+                            .strip_suffix("tokio::time::timeout")
+                            .and_then(|before| before.chars().next_back())
+                            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+                }
+                paren_depth -= 1;
+            }
+            b'}' => brace_depth += 1,
+            b'{' => {
+                if brace_depth == 0 {
+                    return false;
+                }
+                brace_depth -= 1;
+            }
+            b';' if paren_depth == 0 && brace_depth == 0 => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn has_sync_wait(code: &str) -> bool {
     if code.contains("tokio::join!") || code.contains("tokio::try_join!") {
         return false;
@@ -229,11 +359,16 @@ fn has_sync_wait(code: &str) -> bool {
         scrubbed = replace_ident_boundary_token(&scrubbed, pat, "__NON_SUBPROCESS_WAIT__(");
     }
     const NEEDLE: &str = ".wait(";
-    let mut rest = scrubbed.as_str();
-    while let Some(idx) = rest.find(NEEDLE) {
-        let after = &rest[idx + NEEDLE.len()..];
+    let mut offset = 0usize;
+    while let Some(rel) = scrubbed[offset..].find(NEEDLE) {
+        let wait_idx = offset + rel;
+        let after_open = wait_idx + NEEDLE.len();
+        let after = &scrubbed[after_open..];
+        let trimmed_after = after.trim_start();
         // Only zero-arg `.wait()` matches `Child::wait()` (ignores `Condvar::wait(guard)`).
-        if let Some(tail) = after.trim_start().strip_prefix(')') {
+        if let Some(tail) = trimmed_after.strip_prefix(')') {
+            let ws_len = after.len() - trimmed_after.len();
+            let close_paren_idx = after_open + ws_len;
             let t = tail.trim_start();
             let is_awaited = t.strip_prefix(".await").is_some_and(|after_await| {
                 after_await
@@ -241,11 +376,11 @@ fn has_sync_wait(code: &str) -> bool {
                     .next()
                     .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
             });
-            if !is_awaited {
+            if !is_awaited && !is_direct_tokio_timeout_await(&scrubbed, wait_idx, close_paren_idx) {
                 return true;
             }
         }
-        rest = after;
+        offset = after_open;
     }
     false
 }
@@ -758,9 +893,19 @@ pub(super) fn has_fs_rename(trimmed: &str) -> bool {
     contains_ident_token(trimmed, FS_RENAME)
 }
 
+/// Blocks raw `std::fs::write(`, `fs::write(`, and `tokio::fs::write(` calls
+/// at identifier boundaries in production Rust code outside
+/// `crates/hadron-lattice/src/json_store.rs`. Exempts comments/strings via
+/// [`mask_line_comments_and_strings`], `#[cfg(test)]`, and
+/// `hadron-allow(ssot-atomic-write-guard)`.
 pub(super) fn has_fs_write(trimmed: &str) -> bool {
-    const FS_WRITE: &str = concat!("fs::", "write(");
-    contains_ident_token(trimmed, FS_WRITE)
+    const PATTERNS: [&str; 3] = [
+        concat!("std::fs::", "write("),
+        concat!("tokio::fs::", "write("),
+        concat!("fs::", "write("),
+    ];
+    let code = mask_line_comments_and_strings(trimmed);
+    PATTERNS.iter().any(|pat| contains_ident_token(&code, pat))
 }
 
 /// Detect ad-hoc temporary-file path construction (e.g. `with_extension("md.tmp")`,
@@ -983,7 +1128,8 @@ pub(super) fn load_repo_sh_has_pipefail(
     if !canon_file.starts_with(&canon_root) {
         return false;
     }
-    let Ok(content) = std::fs::read_to_string(&canon_file) else {
+    let Ok(content) = hadron_lattice::json_store::read_bounded_utf8(&canon_file, 8 * 1024 * 1024)
+    else {
         return false;
     };
     content
@@ -1459,25 +1605,55 @@ fn has_bounded_take(code: &str) -> bool {
     false
 }
 
-/// Tracks `.take(...)` bounds and `stdin()` chains across single- and multi-line Rust
-/// expressions to block newly added unbounded `.read_to_end(`, `.read_line(`, or
-/// `stdin().read_to_string(` calls in production code.
+fn contains_buf_reader_ctor(code: &str) -> bool {
+    const BUF_READER_NEW: &str = concat!("Buf", "Reader::new(");
+    const BUF_READER_WITH_CAPACITY: &str = concat!("Buf", "Reader::with_capacity(");
+    contains_ident_token(code, BUF_READER_NEW)
+        || contains_ident_token(code, BUF_READER_WITH_CAPACITY)
+}
+
+fn contains_await_token(code: &str) -> bool {
+    const AWAIT_TOKEN: &str = concat!(".aw", "ait");
+    let mut rest = code;
+    while let Some(idx) = rest.find(AWAIT_TOKEN) {
+        let after = &rest[idx + AWAIT_TOKEN.len()..];
+        let boundary_ok = after
+            .bytes()
+            .next()
+            .is_none_or(|b| !(b.is_ascii_alphanumeric() || b == b'_'));
+        if boundary_ok {
+            return true;
+        }
+        rest = &rest[idx + AWAIT_TOKEN.len()..];
+    }
+    false
+}
+
+/// Tracks `.take(...)` bounds, `stdin()` chains, `BufReader` bindings, and async
+/// `.wait_with_output()` chains across single- and multi-line Rust expressions to block
+/// newly added unbounded stream reads in production code.
 #[derive(Default)]
 pub(super) struct UnboundedStreamReadTracker {
     in_take_chain: bool,
     in_stdin_chain: bool,
+    in_buf_reader_chain: bool,
+    in_wait_with_output_chain: bool,
     pending_let_var: Option<String>,
     bounded_vars: std::collections::BTreeSet<String>,
     stdin_vars: std::collections::BTreeSet<String>,
+    buf_reader_vars: std::collections::BTreeSet<String>,
 }
 
 impl UnboundedStreamReadTracker {
     pub(super) fn reset(&mut self) {
         self.in_take_chain = false;
         self.in_stdin_chain = false;
+        self.in_buf_reader_chain = false;
+        self.in_wait_with_output_chain = false;
         self.pending_let_var = None;
         self.bounded_vars.clear();
         self.stdin_vars.clear();
+        self.buf_reader_vars.clear();
     }
 
     pub(super) fn process_line(
@@ -1492,6 +1668,9 @@ impl UnboundedStreamReadTracker {
         const READ_LINE_CALL: &str = concat!(".read_", "line(");
         const READ_TO_STRING_CALL: &str = concat!(".read_", "to_string(");
         const STDIN_CALL: &str = concat!("std", "in()");
+        const NEXT_LINE_CALL: &str = concat!(".next_", "line(");
+        const LINES_CALL: &str = concat!(".li", "nes(");
+        const WAIT_WITH_OUTPUT_CALL: &str = concat!(".wait_", "with_output(");
 
         let code = strip_line_comments_and_strings(trimmed);
         let parts: Vec<&str> = code.split(';').collect();
@@ -1503,7 +1682,7 @@ impl UnboundedStreamReadTracker {
             let seg_let_ident = extract_let_binding_ident(seg);
 
             if is_added && !violated {
-                for call in [READ_TO_END_CALL, READ_LINE_CALL] {
+                for call in [READ_TO_END_CALL, READ_LINE_CALL, NEXT_LINE_CALL] {
                     if let Some(pos) = seg.find(call) {
                         let before = &seg[..pos];
                         let crosses_brace = before.contains('{') || before.contains('}');
@@ -1538,6 +1717,46 @@ impl UnboundedStreamReadTracker {
                         }
                     }
                 }
+
+                if !violated {
+                    if let Some(pos) = seg.find(LINES_CALL) {
+                        let before = &seg[..pos];
+                        let crosses_brace = before.contains('{') || before.contains('}');
+                        let expr_prefix = before.rsplit(['{', '}']).next().unwrap_or(before);
+                        let bounded_inline = has_bounded_take(expr_prefix);
+                        let bounded_chain = !crosses_brace && self.in_take_chain;
+                        let bounded_var = extract_receiver_ident(expr_prefix)
+                            .is_some_and(|ident| self.bounded_vars.contains(ident));
+                        let from_buf_reader_inline = contains_buf_reader_ctor(expr_prefix);
+                        let from_buf_reader_chain = !crosses_brace && self.in_buf_reader_chain;
+                        let from_buf_reader_var = extract_receiver_ident(expr_prefix)
+                            .is_some_and(|ident| self.buf_reader_vars.contains(ident));
+                        if (from_buf_reader_inline
+                            || from_buf_reader_chain
+                            || from_buf_reader_var)
+                            && !bounded_inline
+                            && !bounded_chain
+                            && !bounded_var
+                        {
+                            violated = true;
+                        }
+                    }
+                }
+
+                if !violated {
+                    if let Some(pos) = seg.find(WAIT_WITH_OUTPUT_CALL) {
+                        let after = &seg[pos + WAIT_WITH_OUTPUT_CALL.len()..];
+                        if contains_await_token(after) {
+                            violated = true;
+                        }
+                    } else if self.in_wait_with_output_chain
+                        && !seg.contains('{')
+                        && !seg.contains('}')
+                        && contains_await_token(seg)
+                    {
+                        violated = true;
+                    }
+                }
             }
 
             // Update tracker state across both context and added lines.
@@ -1546,35 +1765,54 @@ impl UnboundedStreamReadTracker {
                 .or_else(|| self.pending_let_var.clone());
             let has_take = has_bounded_take(seg);
             let has_stdin = seg.contains(STDIN_CALL);
+            let has_buf_reader = contains_buf_reader_ctor(seg);
+            let has_wait_with_output = seg.contains(WAIT_WITH_OUTPUT_CALL);
 
             if let Some(ref var) = active_let {
                 if has_take || self.in_take_chain {
                     self.bounded_vars.insert(var.clone());
                     self.stdin_vars.remove(var);
+                    self.buf_reader_vars.remove(var);
                 } else if has_stdin || self.in_stdin_chain {
                     self.stdin_vars.insert(var.clone());
                     self.bounded_vars.remove(var);
+                    self.buf_reader_vars.remove(var);
+                } else if has_buf_reader || self.in_buf_reader_chain {
+                    self.buf_reader_vars.insert(var.clone());
+                    self.bounded_vars.remove(var);
+                    self.stdin_vars.remove(var);
                 } else if seg_let_ident.is_some() {
                     self.bounded_vars.remove(var);
                     self.stdin_vars.remove(var);
+                    self.buf_reader_vars.remove(var);
                 }
             }
 
             if ends_stmt {
                 self.in_take_chain = false;
                 self.in_stdin_chain = false;
+                self.in_buf_reader_chain = false;
+                self.in_wait_with_output_chain = false;
                 self.pending_let_var = None;
             } else if seg.contains('{') || seg.contains('}') {
                 let tail = seg.rsplit(['{', '}']).next().unwrap_or(seg);
                 self.in_take_chain = has_bounded_take(tail);
                 self.in_stdin_chain = tail.contains(STDIN_CALL) && !self.in_take_chain;
+                self.in_buf_reader_chain = contains_buf_reader_ctor(tail) && !self.in_take_chain;
+                self.in_wait_with_output_chain = tail.contains(WAIT_WITH_OUTPUT_CALL);
                 self.pending_let_var = extract_let_binding_ident(tail);
             } else {
                 if has_take {
                     self.in_take_chain = true;
                     self.in_stdin_chain = false;
+                    self.in_buf_reader_chain = false;
                 } else if has_stdin {
                     self.in_stdin_chain = true;
+                } else if has_buf_reader {
+                    self.in_buf_reader_chain = true;
+                }
+                if has_wait_with_output {
+                    self.in_wait_with_output_chain = true;
                 }
                 if active_let.is_some() {
                     self.pending_let_var = active_let;
@@ -1592,7 +1830,7 @@ impl UnboundedStreamReadTracker {
                     file_path: file_path.to_string(),
                     line_number,
                     snippet: format!(
-                        "{trimmed} // bound stream reads with `.take(MAX_BYTES)` before calling read_to_end/read_to_string/read_line"
+                        "{trimmed} // bound stream reads with `.take(MAX_BYTES)` or bounded line readers (no unbounded read_to_end/read_to_string/read_line/next_line/BufReader::lines/wait_with_output().await)"
                     ),
                 },
             );

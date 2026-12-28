@@ -198,7 +198,7 @@ pub fn run_flamegraph(
     let content = match (folded_file, folded_content) {
         (Some(file), _) => {
             let abs_path = resolve_jailed_path(root, file)?;
-            fs::read_to_string(&abs_path)
+            crate::file::read_bounded_text(&abs_path, crate::file::MAX_FORGE_FILE_BYTES)
                 .map_err(|e| ForgeError::Io(format!("Failed reading folded stack file {file}: {e}")))?
         }
         (None, Some(text)) => text.to_string(),
@@ -221,7 +221,8 @@ pub fn run_flamegraph(
         if let Some(parent) = abs_svg.parent() {
             fs::create_dir_all(parent).map_err(|e| ForgeError::Io(e.to_string()))?;
         }
-        fs::write(&abs_svg, svg).map_err(|e| ForgeError::Io(e.to_string()))?;
+        hadron_lattice::json_store::write_text_atomic(&abs_svg, &svg)
+            .map_err(ForgeError::Io)?;
         svg_path = Some(target_rel.to_string());
     }
 
@@ -260,5 +261,30 @@ mod tests {
         assert_eq!(hotspots[1].name, "rasterize");
         assert_eq!(hotspots[1].self_samples, 70);
         assert_eq!(hotspots[1].self_percentage, 35.0);
+    }
+
+    #[test]
+    fn run_flamegraph_renders_svg_atomically_without_stray_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::new(dir.path());
+
+        let report = run_flamegraph(
+            &root,
+            FlamegraphAction::RenderSvg,
+            Some("main;work 10\n"),
+            None,
+            Some(".hadron/screenshots/cpu.svg"),
+            Some("Test Profile"),
+        )
+        .unwrap();
+
+        assert_eq!(report.svg_path.as_deref(), Some(".hadron/screenshots/cpu.svg"));
+        let svg_path = dir.path().join(".hadron/screenshots/cpu.svg");
+        assert!(fs::read_to_string(&svg_path).unwrap().contains("Test Profile"));
+        let has_tmp = fs::read_dir(svg_path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tmp"));
+        assert!(!has_tmp, "no .tmp files should remain after flamegraph render");
     }
 }

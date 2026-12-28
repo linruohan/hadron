@@ -5,6 +5,65 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.28] - 2026-12-28
+
+### Added
+- **Expanded `Unbounded Stream Read Guard` in `InvariantLinter` (`hadron-gatekeeper`)**:
+  - Extended `UnboundedStreamReadTracker` to block raw production `.next_line(`, `BufReader::new`/`BufReader::with_capacity` `.lines()` (inline, multi-line chains, and tracked bindings with shadow cleanup), and async `.wait_with_output().await` (inline and multi-line with identifier-boundary `.await` checks), while keeping `str::lines()`, `.take(MAX)` bounds, sync `.wait_with_output()`, comments, strings, `hadron-allow(unbounded-stream-read-guard)` waivers, and `#[cfg(test)]` exempt, backed by unit tests and a workspace-wide zero-false-positive regression scan across all production `.rs` files in `crates/`.
+
+### Fixed
+- **Preserved `ProcessRunner` Stdout/Usage Across Child-Exit Grace & Bounded All Pipe/Output Reads (`hadron-gluon`)**:
+  - Fixed the `tokio::select!` cancellation bug in `ProcessRunner::run` and `ProcessRunner::run_streaming` where a child exiting while a grandchild held stdout open dropped already-collected stdout and token usage; accumulators (`stdout_accumulated`, `usage`, `aborted_early`, `BoundedTailBuffer`) now live outside the cancelled futures and reuse `child_exit` in `finish_child_status`.
+  - Replaced both unbounded streaming `BufReader::new(pipe).lines().next_line().await` loops and the unbounded non-streaming `child.wait_with_output().await` call with bounded readers (`MAX_SUBPROCESS_LINE_BYTES = 16 MiB` per line with `64 KiB` remainder draining, `MAX_SUBPROCESS_STDOUT_BYTES = 32 MiB` UTF-8-safe cap, `MAX_SUBPROCESS_STDERR_BYTES = 256 KiB` tail cap) plus `wait_child_bounded` and `strip_wsl_noise` on all non-zero exits.
+- **Bounded `GossipBus` / `BackgroundProcessManager` Log Readers & Atomic `field.jsonl` Creation (`hadron-lattice`, `hadron-forge`, `hadron-chamber`)**:
+  - Replaced `writeln!` in `GossipBus::publish` with a single `write_all` call including trailing `\n` (atomic line append), removed the `is_file()` TOCTOU check in `read_messages` (returning empty only on `ErrorKind::NotFound`), and replaced unbounded `BufReader::lines()` with a `1 MiB` per-line bounded reader (`MAX_GOSSIP_LINE_BYTES`) with zero-allocation remainder draining.
+  - Replaced both unbounded `BufReader::new(pipe).lines().next_line().await` loops in `BackgroundProcessManager` (`hadron-forge/src/process.rs`) with a shared `256 KiB` per-line bounded async reader (`MAX_LOG_LINE_BYTES`) so newline-less bursts cannot OOM.
+  - Replaced all 3 startup `if !field.exists() { File::create(&field) }` sites in `hadron-chamber/src/launcher.rs` with SSOT `ensure_field_file_exists` (`OpenOptions::create_new(true).write(true)`, ignoring `ErrorKind::AlreadyExists`), eliminating concurrent startup `field.jsonl` truncation races.
+
+## [0.34.27] - 2026-12-28
+
+### Added
+- **Upgraded `SSOT Atomic Write Guard` in `InvariantLinter` (`hadron-gatekeeper`)**:
+  - Extended `SSOT Atomic Write Guard` (`has_fs_write`) to block all raw production `std::fs::write`, `fs::write`, and `tokio::fs::write` calls at identifier boundaries outside SSOT `crates/hadron-lattice/src/json_store.rs` (preserving ad-hoc `.tmp` `fs::rename` detection and exempting comments/strings, `#[cfg(test)]`, and `hadron-allow(ssot-atomic-write-guard)` waivers), backed by unit tests and a workspace-wide zero-false-positive regression scan across all production `.rs` files in `crates/`.
+
+### Fixed
+- **Zero-Non-Atomic-Write Closure Across All Workspace Crates (`hadron-forge`, `hadron-gluon`, `hadron-chamber`)**:
+  - Migrated all 17 remaining non-atomic production `fs::write` sites across `hadron-forge` (`ast_rewrite.rs`, `flamegraph.rs`, `profile_runner.rs`, `research.rs`, `scaffold.rs`, `screenshot.rs`, `spec_compiler.rs`), `hadron-gluon` (`adapter/bridge.rs` eliminating concurrent `agy_acp.py`/`requirements.txt` truncation races, `merge/ast_healer.rs`, `sliding_pruner.rs`), and `hadron-chamber` (`app/update.rs`, `vcs/mod.rs`) onto SSOT `hadron_lattice::json_store::{write_text_atomic, write_bytes_atomic}`, verified with unit tests proving zero stray `.tmp` files remain.
+- **Panic-Free Mention Parsing (`hadron-chamber`)**:
+  - Replaced the last 2 production `.unwrap()` calls in `crates/hadron-chamber/src/app/mentions.rs` with `if let Some` and `while let Some` pattern matches.
+
+## [0.34.26] - 2026-12-28
+
+### Added
+- **Promoted `Bounded File Read Guard` in `InvariantLinter` (`hadron-gatekeeper`)**:
+  - Promoted `Bounded File Read Guard` (`has_unbounded_file_read_call`) blocking raw `std::fs::read*`, `fs::read*`, and `tokio::fs::read*` calls in added production Rust code (exempting comments/strings via `mask_line_comments_and_strings`, `#[cfg(test)]`, `hadron-allow(bounded-file-read-guard): ...` waivers, and literal `"/proc/..."` calls without `..`), backed by unit tests and a workspace-wide zero-false-positive regression scan across all production `.rs` files in `crates/`.
+
+### Changed
+- **Semver Dependency Refresh & `RUSTSEC-2026-0724` Remediation (`Cargo.lock`)**:
+  - Refreshed 32 semver-compatible dependencies (`gpui-component`/`gpui-base`/`gpui-kit-assets 1.1.0 → 1.2.0`, `tokio 1.55.0 → 1.55.1`, `thiserror 2.0.24 → 2.0.27`, `flate2 1.1.11 → 1.2.0`, `syn 3.0.10 → 3.0.12`, `proc-macro2 1.0.107 → 1.0.113`, `zbus 6.8.0 → 6.9.0` and `5.19.0 → 5.19.1`) while preserving exact `0.3.0` pins on `gpui`, `gpui_platform`, and `gpui_renderer_wgpu`. Both `zbus 6.9.0` and `5.19.1` contain the upstream fix for `RUSTSEC-2026-0724`.
+
+### Fixed
+- **Zero-Unbounded-File-Read Closure Across All 6 Workspace Crates (`hadron-lattice`, `hadron-forge`, `hadron-gatekeeper`, `hadron-gluon`, `hadron-chamber`)**:
+  - Migrated all remaining production `fs::read` / `fs::read_to_string` sites (52 files across all 6 workspace crates, including `/proc` reads in `hadron-lattice/src/sys/inspect.rs` bounded to `64 KiB` metadata / `8 MiB` `cmdline`/`environ`) onto SSOT `hadron_lattice::json_store::{read_bounded_utf8, read_bounded_bytes}` and deduplicated `gluon.lock` PID reads onto `hadron_chamber::sys::read_lock_pid` (`MAX_LOCK_PID_BYTES = 64`).
+  - Eliminated `metadata.len()` / `exists()` TOCTOU races in `wire/protocol.rs`, `artifacts.rs`, `templates.rs`, `schedules.rs`, `nucleus_distill.rs`, `cas.rs`, `engine.rs`, and `vcs/mod.rs` while preserving `is_not_found()` semantics and fail-closed oversize/IO error propagation.
+  - Replaced full-binary reads for 4-byte ELF magic (`hadron-forge/src/binary_bloat.rs`) and 8-byte `.rlib` archive headers (`hadron-gatekeeper/src/cache_guard.rs`) with fixed `File::open` + `.take(4)` / `.take(8)` header reads.
+
+## [0.34.25] - 2026-12-28
+
+### Added
+- **Live Merge-Gate Capsule Transparency & Long-Wait Warnings (`hadron-chamber`)**:
+  - Surfaced the gated quark name directly on `Doing::Gating` live capsules in Chamber's chat live strip and appended non-blocking long-wait indicators when a gate remains `"queued for merge gate"` past 180s or actively running past 900s (pure display helper with zero render-thread disk I/O).
+- **Promoted `Bounded Http Client Guard` & Per-Call Timeout Subprocess Check (`hadron-gatekeeper`)**:
+  - Promoted `Bounded Http Client Guard` in `InvariantLinter` blocking unbounded `reqwest` clients/helpers (`Client::new`, `Client::default`, `get`) in added production Rust code (requiring builder timeouts), and tightened `Backend Unbounded Subprocess Guard` to allow per-call direct `tokio::time::timeout(..., <expr>.wait()).await` while still blocking sibling `.wait()` calls and unawaited `async` blocks.
+
+### Fixed
+- **Superseded-Branch Merge-Gate Self-Deadlock & Non-Blocking Gate Dispatch (`hadron-gluon`)**:
+  - Eliminated a permanent self-deadlock on 1-permit `gate_semaphore` repositories where inline superseded-branch `merge_gate` calls inside `run_until_quiesce` waited for a permit held by a completed sibling gate waiting unread in `gates: JoinSet`. All superseded-branch gates now execute asynchronously on `gates` (`GateTaskKind::Superseded`), with parked continuations flowing back through every standard dispatch guard (`max_concurrent_turns`, session cost budget, exchange backstop, enabled/depleted/skill/ledger gates, and orchestrator deferral).
+  - Offloaded synchronous git/AST gate operations (`runner.sync`, `audit_branch_diff`, `forge_block_conflicts`, `runner.land_with_strategy`) onto `tokio::task::spawn_blocking`, bounded `detect_cross_worktree_conflicts` to 15s, and emitted terminal `QuarkState::Error` + `Severity::Error` + `live::clear` on `prepare_async_gate`, `StepEvent::Gate`, `finish_turn_with_gate`, and superseded gate errors so quarks never stay stranded as `Excited`.
+- **Progress-Tied CLI/ACP Heartbeats, Error-State Watchdog & Bounded Local/Runner Timeouts (`hadron-gluon`)**:
+  - Bounded CLI background heartbeats (`CLI_SILENT_HEARTBEAT_GRACE_SECS = 180s` since last real stdout) and removed unconditional `_`/unchanged-`UsageUpdate` ACP heartbeats so silent hung subprocesses trip the 15m silence watchdog instead of running to the 4h wall-clock ceiling.
+  - Fixed `until_silent_with_error_grace` so repeating error-state live updates pin `error_started` without resetting `last_sign` (and ignore stale non-error timestamps), replaced bare `reqwest::Client::new()` in `adapter/local.rs` with bounded `30s` connect / `300s` read timeouts, and bounded post-select `ProcessRunner` child waits to `10s` (`wait_child_bounded`) with forced process-group teardown on expiry.
+
 ## [0.34.24] - 2026-12-24
 
 ### Added
