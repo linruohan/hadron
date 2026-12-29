@@ -62,15 +62,7 @@ pub fn is_process_alive(pid: u32, expected_name: &str) -> bool {
 
             if success != 0 {
                 let path_str = String::from_utf16_lossy(&buf[..size as usize]);
-<<<<<<< HEAD
-                let clean_path = path_str
-                    .trim_start_matches("\\?\\")
-                    .trim_start_matches("//?/");
-||||||| 382afc75
-                let clean_path = path_str.trim_start_matches("\\?\\").trim_start_matches("//?/");
-=======
                 let clean_path = strip_windows_verbatim_prefix(&path_str);
->>>>>>> hadron/main
                 return matches_process_image_name(clean_path, expected_name);
             }
             false
