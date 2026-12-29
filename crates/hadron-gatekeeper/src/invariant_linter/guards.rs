@@ -22,6 +22,7 @@ pub(super) const BOUNDED_HTTP_CLIENT_RULE: &str = "Bounded Http Client Guard";
 pub(super) const BOUNDED_FILE_READ_RULE: &str = "Bounded File Read Guard";
 pub(super) const SSOT_ATOMIC_WRITE_RULE: &str = "SSOT Atomic Write Guard";
 pub(super) const RAW_LOCKFILE_CREATE_NEW_RULE: &str = "Raw Lockfile create_new Guard";
+pub(super) const FORGE_ROOT_JAIL_RULE: &str = "Forge Root Jail Guard";
 
 /// Blocks raw unbounded `std::fs::read_to_string(`, `fs::read_to_string(`,
 /// `std::fs::read(`, `fs::read(`, `tokio::fs::read_to_string(`, and `tokio::fs::read(`
@@ -979,6 +980,31 @@ pub(super) fn has_unjailed_mcp_root_join(trimmed: &str) -> bool {
     code.contains("self.root.join(") || code.contains("self.root.path().join(")
 }
 
+/// Detect raw `root.path().join(...)` / `self.root.path().join(...)` / `self.root.join(...)`
+/// in `crates/hadron-forge/src/` outside `file.rs` SSOT. Allowlists constant `.hadron/screenshots`
+/// directory getter (without trailing `.join(...)`) and hardcoded project marker `.is_file()` probes.
+pub(super) fn has_unjailed_forge_root_join(trimmed: &str) -> bool {
+    let no_comments = strip_line_comments_only(trimmed);
+    let sanitized = no_comments
+        .replace(
+            "self.root.path().join(\".hadron\").join(\"screenshots\")",
+            "__ALLOWLISTED_SCREENSHOTS_DIR__",
+        )
+        .replace(
+            "root.path().join(\"Cargo.toml\").is_file()",
+            "__ALLOWLISTED_MARKER__",
+        )
+        .replace(
+            "markers.iter().any(|m| root.path().join(m).is_file())",
+            "__ALLOWLISTED_MARKER__",
+        );
+    let code = strip_line_comments_and_strings(&sanitized);
+    code.contains("__ALLOWLISTED_SCREENSHOTS_DIR__.join(")
+        || contains_ident_token(&code, "root.path().join(")
+        || code.contains("self.root.path().join(")
+        || code.contains("self.root.join(")
+}
+
 pub(super) fn has_prod_danger_token_call(trimmed: &str) -> bool {
     const DANGER_CALL: &str = concat!("theme::", "danger(");
     let code = strip_line_comments_and_strings(trimmed);
@@ -1705,6 +1731,8 @@ impl UnboundedStreamReadTracker {
                         let expr_prefix = before.rsplit(['{', '}']).next().unwrap_or(before);
                         let bounded_inline = has_bounded_take(expr_prefix);
                         let bounded_chain = !crosses_brace && self.in_take_chain;
+                        let bounded_var = extract_receiver_ident(expr_prefix)
+                            .is_some_and(|ident| self.bounded_vars.contains(ident));
                         let from_stdin_inline = expr_prefix.contains(STDIN_CALL);
                         let from_stdin_chain = !crosses_brace && self.in_stdin_chain;
                         let from_stdin_var = extract_receiver_ident(expr_prefix)
@@ -1712,6 +1740,7 @@ impl UnboundedStreamReadTracker {
                         if (from_stdin_inline || from_stdin_chain || from_stdin_var)
                             && !bounded_inline
                             && !bounded_chain
+                            && !bounded_var
                         {
                             violated = true;
                         }
@@ -1767,6 +1796,14 @@ impl UnboundedStreamReadTracker {
             let has_stdin = seg.contains(STDIN_CALL);
             let has_buf_reader = contains_buf_reader_ctor(seg);
             let has_wait_with_output = seg.contains(WAIT_WITH_OUTPUT_CALL);
+            let has_unawaited_wait_with_output = |text: &str| -> bool {
+                text.rfind(WAIT_WITH_OUTPUT_CALL).is_some_and(|pos| {
+                    !contains_await_token(&text[pos + WAIT_WITH_OUTPUT_CALL.len()..])
+                })
+            };
+            let unawaited_wait_with_output = has_unawaited_wait_with_output(seg);
+            let consumes_await =
+                !seg.contains('{') && !seg.contains('}') && contains_await_token(seg);
 
             if let Some(ref var) = active_let {
                 if has_take || self.in_take_chain {
@@ -1799,7 +1836,7 @@ impl UnboundedStreamReadTracker {
                 self.in_take_chain = has_bounded_take(tail);
                 self.in_stdin_chain = tail.contains(STDIN_CALL) && !self.in_take_chain;
                 self.in_buf_reader_chain = contains_buf_reader_ctor(tail) && !self.in_take_chain;
-                self.in_wait_with_output_chain = tail.contains(WAIT_WITH_OUTPUT_CALL);
+                self.in_wait_with_output_chain = has_unawaited_wait_with_output(tail);
                 self.pending_let_var = extract_let_binding_ident(tail);
             } else {
                 if has_take {
@@ -1811,8 +1848,10 @@ impl UnboundedStreamReadTracker {
                 } else if has_buf_reader {
                     self.in_buf_reader_chain = true;
                 }
-                if has_wait_with_output {
+                if unawaited_wait_with_output {
                     self.in_wait_with_output_chain = true;
+                } else if has_wait_with_output || consumes_await {
+                    self.in_wait_with_output_chain = false;
                 }
                 if active_let.is_some() {
                     self.pending_let_var = active_let;

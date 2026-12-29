@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use serde::{Deserialize, Serialize};
 
-use crate::file::{resolve_jailed_path, ForgeError, Root};
+use crate::file::{resolve_jailed_path, resolve_jailed_path_for_write, ForgeError, Root};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -115,6 +115,22 @@ pub fn calculate_hotspots(
     hotspots
 }
 
+/// Escape XML special characters before embedding untrusted text in SVG elements.
+fn escape_xml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Render lightweight standalone SVG flamegraph.
 pub fn generate_flamegraph_svg(
     stacks: &BTreeMap<Vec<String>, u64>,
@@ -142,9 +158,10 @@ pub fn generate_flamegraph_svg(
     svg.push_str("  rect:hover { opacity: 0.8; cursor: pointer; }\n");
     svg.push_str("</style>\n");
     svg.push_str("<rect width=\"100%\" height=\"100%\" fill=\"#f9fafb\"/>\n");
+    let escaped_title = escape_xml(title);
     svg.push_str(&format!(
         "<text x=\"20\" y=\"25\" font-weight=\"bold\" font-size=\"14px\">{} (Total Samples: {})</text>\n",
-        title, total_samples
+        escaped_title, total_samples
     ));
 
     // Simple flame visualizer
@@ -163,18 +180,21 @@ pub fn generate_flamegraph_svg(
 
             let label = if stack_width > 40.0 {
                 let max_chars = (stack_width / 7.0) as usize;
-                if frame.len() > max_chars && max_chars > 3 {
-                    format!("{}…", &frame[..max_chars - 1])
+                if max_chars > 3 && frame.chars().count() > max_chars {
+                    let prefix: String = frame.chars().take(max_chars - 1).collect();
+                    format!("{prefix}…")
                 } else {
                     frame.clone()
                 }
             } else {
                 String::new()
             };
+            let escaped_frame = escape_xml(frame);
+            let escaped_label = escape_xml(&label);
 
             svg.push_str(&format!(
-                r#"<rect x="{x_offset:.1}" y="{y:.1}" width="{stack_width:.1}" height="{row_height}" fill="{color}"><title>{frame} ({count} samples)</title></rect>
-<text x="{:.1}" y="{:.1}">{label}</text>
+                r#"<rect x="{x_offset:.1}" y="{y:.1}" width="{stack_width:.1}" height="{row_height}" fill="{color}"><title>{escaped_frame} ({count} samples)</title></rect>
+<text x="{:.1}" y="{:.1}">{escaped_label}</text>
 "#,
                 x_offset + 3.0,
                 y + 14.0
@@ -217,7 +237,7 @@ pub fn run_flamegraph(
         let svg_title = title.unwrap_or("CPU Flamegraph Profile");
         let svg = generate_flamegraph_svg(&stacks, total_samples, svg_title);
         let target_rel = output_svg_rel.unwrap_or(".hadron/screenshots/flamegraph.svg");
-        let abs_svg = resolve_jailed_path(root, target_rel)?;
+        let abs_svg = resolve_jailed_path_for_write(root, target_rel)?;
         if let Some(parent) = abs_svg.parent() {
             fs::create_dir_all(parent).map_err(|e| ForgeError::Io(e.to_string()))?;
         }
@@ -286,5 +306,59 @@ mod tests {
             .flatten()
             .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tmp"));
         assert!(!has_tmp, "no .tmp files should remain after flamegraph render");
+    }
+
+    #[test]
+    fn generate_flamegraph_svg_truncates_utf8_safely_and_escapes_xml() {
+        let mut stacks = BTreeMap::new();
+        // Narrow bar (~58px -> max_chars == 8) with multi-byte UTF-8 and XML metacharacters.
+        stacks.insert(vec!["main".to_string()], 95);
+        stacks.insert(
+            vec!["<script>alert('x\"&éééééééééé')</script>".to_string()],
+            5,
+        );
+        let svg = generate_flamegraph_svg(&stacks, 100, "CPU <script>&\"' Profile");
+
+        assert!(svg.contains("CPU &lt;script&gt;&amp;&quot;&apos; Profile"));
+        assert!(svg.contains("&lt;script&gt;alert(&apos;x&quot;&amp;éééééééééé&apos;)&lt;/script&gt;"));
+        assert!(!svg.contains("<script>"), "raw XML tags must be escaped in SVG output");
+        assert!(svg.contains("…"), "long UTF-8 frame label should be truncated with ellipsis");
+    }
+
+    #[test]
+    fn run_flamegraph_allows_reading_readonly_external_root_but_blocks_svg_write() {
+        let ext_dir = tempfile::tempdir().unwrap();
+        let folded = ext_dir.path().join("stacks.folded");
+        fs::write(&folded, "main;work 42\n").unwrap();
+        let out_svg = ext_dir.path().join("out.svg");
+
+        let repo = tempfile::tempdir().unwrap();
+        let ext = crate::file::ExternalRoot::new(ext_dir.path(), crate::file::ExternalAccess::ReadOnly).unwrap();
+        let root = Root::new(repo.path()).allowing(ext);
+
+        // Reading folded file from ReadOnly external root works.
+        let report = run_flamegraph(
+            &root,
+            FlamegraphAction::TopHotspots,
+            None,
+            Some(folded.to_str().unwrap()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(report.total_samples, 42);
+
+        // Writing SVG into ReadOnly external root is blocked.
+        let err = run_flamegraph(
+            &root,
+            FlamegraphAction::RenderSvg,
+            Some("main;work 42\n"),
+            None,
+            Some(out_svg.to_str().unwrap()),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err, ForgeError::OutsideRoot);
+        assert!(!out_svg.exists());
     }
 }

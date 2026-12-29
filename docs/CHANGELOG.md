@@ -5,6 +5,47 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.31] - 2026-12-28
+
+### Added
+- **`Forge Root Jail Guard` in `InvariantLinter` (`hadron-gatekeeper`)**:
+  - Promoted `Forge Root Jail Guard` (`crates/hadron-gatekeeper/src/invariant_linter/{mod,guards,tests}.rs`) blocking raw `root.path().join(`, `self.root.path().join(`, and `self.root.join(` across `crates/hadron-forge/src/` outside SSOT `file.rs` and allowlisted hardcoded marker probes, backed by unit tests and a workspace-wide zero-false-positive regression scan.
+
+### Fixed
+- **Bounded Daemon Caches, Channels, ACP Streaming Dedup/Buffers & Rewrite Detection (`hadron-gluon`, `hadron-lattice`, `hadron-chamber`)**:
+  - Added SSOT `hadron_lattice::io::read_event_count` (zero-clone incremental count) and `read_first_line_fingerprint` (`64 KiB` bounded probe) with an LRU-capped `field_cache` (`16` entries); wired `daemon.rs` and `rpc_server/dispatcher.rs` count reads to it and tracked `first_line` fingerprints in `daemon.rs::poll_field_append_for_bridge` so same-or-larger `replace_events` rewrites reset `last_offset = 0`.
+  - Throttled ACP streaming draft dedup (`200ms`) outside `transcript.lock()` (skipping when `live` is `None`), capped streaming `buf` to `MAX_TRANSCRIPT_BYTES` (`16 MiB`, UTF-8-safe head+tail preserving final `@mention`/reports), capped Pass 3 lookback in `adapter/telemetry.rs::deduplicate_turn_message` to `256` lines, and replaced unbounded `turns`/`cancels` channels with bounded `channel(4)` / coalesced `channel(1)` + `try_send`.
+  - Converted `engine/nucleus.rs` `NOTE_CACHE` to `Arc<ParsedNote>` with entry/byte LRU caps (`512` entries / `32 MiB`), skipped sticky-caching empty notes on transient read errors, and eliminated double `read_and_parse_note` per non-pinned lesson in `rank_lessons`.
+  - Switched `watch.rs` to `sync_channel(1)` + `try_send(())`, capped `snapshot.rs` `main_repo_root` cache (`128` entries + missing-`.git` eviction) and `hadron-chamber/src/vcs/diff.rs` `MERGED_CACHE` (`2048` entries), and stabilized `rpc_server` `ECONNRESET` cap-test and Windows CI `engine::tests` timing flakes.
+- **Final `hadron-forge` Root-Jail Closure & Comment-Safe `RedTeamAuditor` (`hadron-forge`, `hadron-gatekeeper`)**:
+  - Enforced `resolve_jailed_path` / `resolve_jailed_path_for_write`, `Component::Prefix` rejection, strict `.hadron/screenshots` and `.hadron/docs/{specs,plans}` canonical containment, `symlink_metadata` symlink-skipping, and `fs::remove_file` error propagation across `screenshot.rs` and `spec_compiler.rs`, and removed dead unjailed `research_dir_of` from `research.rs`.
+  - Stripped `//` and inline `/* ... */` comments (preserving string literals) in `RedTeamAuditor` before Checks 2, 3, 4, 6, and 7 while keeping raw secret scanning and `hadron-allow(...)` waiver checks intact.
+
+## [0.34.30] - 2026-12-28
+
+### Fixed
+- **Forge Root-Jail Hardening, Symlink Containment & Template Validation (`hadron-forge`, `hadron-chamber`)**:
+  - Enforced `resolve_jailed_path` / `resolve_jailed_path_for_write` and `symlink_metadata` symlink-skipping across `research.rs` (`read_research`, `list_research`, `write_research` with slug validation), `scaffold.rs` (`detect_project_stack`, `audit_manifest_dependencies`, `add_dependencies`, `init_template_files` replacing the bypassable lexical `starts_with` check, plus `validate_project_name` and `validate_dependency_spec` against TOML/JSON/HTML/JS injection), `tree_checkpoint.rs` (`validate_checkpoint_id`, `resolve_checkpoint_dir`, `meta.id == dir_name` verification, symlink-safe `collect_files`/`restore_checkpoint`, and error-propagating `prune_checkpoints`), `security_audit.rs` (`target_paths` & recursive scan), and `gate.rs` (`verify_screenshots.check_dir`).
+  - Switched mutated/output file targets in `ast_rewrite.rs`, `flamegraph.rs`, and `profile_runner.rs` onto `resolve_jailed_path_for_write` so `ReadOnly` external roots cannot be written while preserving read-only scans and dry-runs.
+  - Replaced remaining 8-byte hash slices in `hadron-forge/src/git_bisect.rs` and `hadron-chamber/src/vcs/branches.rs` with UTF-8-safe `.chars().take(8)`.
+- **Waiver Raw-String Parsing, Linter SSOT, Bounded Subprocess Pipes & Daemon Bounds (`hadron-gatekeeper`, `hadron-lattice`, `hadron-gluon`)**:
+  - Updated `waiver.rs::extract_line_comment` to skip Rust raw string literals (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`, including unclosed multi-line openings) so `#`/`//` inside raw strings cannot spoof `hadron-allow(...)` waivers while preserving genuine trailing comments, and gated `InvariantLinter` Rule 2 (`One Font Family`) on `is_prod_rs` reusing `red_team::has_css_font_family_stack`.
+  - Hardened `hadron-lattice/src/sys/process.rs::run_bounded_inner` with a `16 MiB` per-pipe capture cap (`MAX_BOUNDED_OUTPUT_BYTES`) with remainder draining to prevent pipe deadlocks and replaced the detached `wait_with_output()` thread with `try_wait()` polling + `kill_process_group` + `reap_child_bounded`; fixed the Windows verbatim prefix typo (`r"\\?\"`) in `sys/inspect.rs`.
+  - Bounded `RpcServer` (`rpc_server/server.rs`) with `MAX_RPC_CONNECTIONS = 64`, a `60s` unsubscribed idle read timeout, and `10s` write/flush timeouts while keeping subscribed heartbeat connections alive; capped `adapter/local.rs::fetch_models` responses to `8 MiB` via `read_bounded_json`; reset `FieldWatcher` bridge `last_offset` to `0` on `field.jsonl` truncation in `daemon.rs`; and made `cli/mod.rs` `gluon.lock` PID writes single-`write_all` with a kept lock handle and Windows non-WSL-UNC `FILE_SHARE_READ` writer exclusivity.
+
+## [0.34.29] - 2026-12-28
+
+### Fixed
+- **Bounded Local HTTP Streams/Errors, Atomic Sweep Logs & Stream Guard Tightening (`hadron-gluon`, `hadron-gatekeeper`)**:
+  - Bounded `adapter/local.rs` `for_each_line` with explicit per-line (`MAX_HTTP_STREAM_LINE_BYTES = 16 MiB`) and total-body (`MAX_HTTP_STREAM_TOTAL_BYTES = 64 MiB`) caps checked via `checked_add` before buffering, and replaced unbounded `resp.text().await` in `ensure_chat_ok` with chunked `read_bounded_error_body` capped to `MAX_HTTP_ERROR_BODY_BYTES = 64 KiB` (`bytes_stream()`).
+  - Replaced unbuffered `writeln!` in `worktree.rs` `record_artifact_sweep` with a single newline-terminated `write_all` call (verified under 16-thread concurrent appends).
+  - Cleared `UnboundedStreamReadTracker::in_wait_with_output_chain` whenever `.await` is consumed on comma-ended/multi-line expressions (match arms/tuples) and added `bounded_var` exemption to `READ_TO_STRING_CALL` in `crates/hadron-gatekeeper/src/invariant_linter/guards.rs`.
+- **UTF-8 Slice Panic, SVG XML Escaping, Git Porcelain Parsing & Mock/VCR/Lock Hardening (`hadron-forge`, `hadron-chamber`, `hadron-lattice`)**:
+  - Fixed `git status --porcelain` parsing in `hadron-forge/src/blast_radius.rs` and `hadron-chamber/src/vcs/mod.rs` to preserve leading status spaces (`" M foo.rs"`), validate the ASCII separator at byte 2, handle `R`/`C` renames, and slice exclusively via UTF-8-safe `.get()`.
+  - Fixed UTF-8 label truncation (`chars().take(...)`) and added XML escaping (`& < > " '`) for SVG `title`, `<title>`, and `<text>` in `hadron-forge/src/flamegraph.rs`, plus char-safe 7-char hash truncation in `hadron-forge/src/release_sync.rs`.
+  - Added a `10s` read timeout (`MOCK_CLIENT_READ_TIMEOUT`) and 1000-entry FIFO cap (`MAX_RECORDED_REQUESTS`) to `hadron-forge/src/mock.rs`, bounded per-read slices in `hadron-forge/src/vcr.rs` (`read_http_request_bounded`) to prevent `MAX_HTTP_MESSAGE` overshoot, and switched `hadron-lattice/src/locks.rs` PID writes to a single `write_all` call.
+  - Eliminated UTF-8 slice panics across `hadron-chamber` in `config.rs::parse_hex_color` (rejecting non-ASCII hex strings), `app/input.rs::splice_completion_utf8_safe` (clamping both `start` and `cursor` to char boundaries), and `mermaid/parser.rs` (ASCII case-insensitive prefix/find helpers avoiding Unicode case-folding length mismatches and overlapping bracket bounds).
+
 ## [0.34.28] - 2026-12-28
 
 ### Added

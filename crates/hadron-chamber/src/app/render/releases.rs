@@ -23,6 +23,38 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.31",
+        date: Some("2026-12-28"),
+        added: &[
+            "Forge Root Jail Guard (hadron-gatekeeper): Promoted Forge Root Jail Guard in InvariantLinter blocking raw root.path().join( / self.root.join( across crates/hadron-forge/src/ outside file.rs SSOT and allowlisted marker probes, backed by unit tests and a workspace-wide zero-false-positive scan",
+        ],
+        changed: &[],
+        fixed: &[
+            "Bounded Daemon Caches, Channels, ACP Streaming & Rewrite Detection (hadron-gluon, hadron-lattice, hadron-chamber): Added zero-clone read_event_count, read_first_line_fingerprint rewrite reset in FieldWatcher, 16-entry LRU field_cache, 512/32 MiB Arc<ParsedNote> NOTE_CACHE (no error sticky-caching, single parse per lesson), 200ms out-of-lock ACP draft dedup, 16 MiB UTF-8 head+tail transcript cap, 256-line lookback cap, bounded turns/cancels/watch channels, 128-entry main_repo_root & 2048-entry MERGED_CACHE caps, plus rpc_server & Windows CI test timing fixes",
+            "Final Forge Root-Jail Closure & Comment-Safe RedTeamAuditor (hadron-forge, hadron-gatekeeper): Enforced resolve_jailed_path_for_write, canonical dir containment, symlink_metadata skipping, and remove_file error propagation in screenshot.rs & spec_compiler.rs, removed dead unjailed research_dir_of, and stripped comments before RedTeamAuditor Checks 2/3/4/6/7 while preserving secret & waiver checks",
+        ],
+    },
+    Release {
+        version: "0.34.30",
+        date: Some("2026-12-28"),
+        added: &[],
+        changed: &[],
+        fixed: &[
+            "Forge Root-Jail Hardening, Symlink Containment & Template Validation (hadron-forge, hadron-chamber): Enforced resolve_jailed_path / resolve_jailed_path_for_write and symlink_metadata skipping across research, scaffold (removing bypassable lexical starts_with and adding project/dependency injection validation), tree_checkpoint (ID validation, symlink-safe restore, error-propagating prune), security_audit, gate, ast_rewrite, flamegraph, and profile_runner, plus UTF-8-safe 8-char hash slicing in git_bisect.rs and vcs/branches.rs",
+            "Waiver Raw-String Parsing, Linter SSOT, Bounded Subprocess Pipes & Daemon Bounds (hadron-gatekeeper, hadron-lattice, hadron-gluon): Blocked raw-string hadron-allow spoofing in waiver.rs, gated InvariantLinter One Font Family on is_prod_rs via red_team::has_css_font_family_stack, capped run_bounded pipes to 16 MiB with draining and try_wait reaping, fixed inspect.rs Windows verbatim prefix typo, added RpcServer limits (64 conns, 60s idle, 10s write), capped fetch_models to 8 MiB, reset FieldWatcher offset on truncation, and hardened gluon.lock writes & Windows exclusivity",
+        ],
+    },
+    Release {
+        version: "0.34.29",
+        date: Some("2026-12-28"),
+        added: &[],
+        changed: &[],
+        fixed: &[
+            "Bounded Local HTTP Streams/Errors, Atomic Sweep Logs & Stream Guard Tightening (hadron-gluon, hadron-gatekeeper): Bounded adapter/local.rs for_each_line (16 MiB/line, 64 MiB total) and ensure_chat_ok error bodies (64 KiB chunked bytes_stream), switched worktree.rs record_artifact_sweep to single write_all, and cleared UnboundedStreamReadTracker wait_with_output chains on comma-ended .await plus bounded_var stdin read_to_string checks",
+            "UTF-8 Slice Safety, SVG XML Escaping, Git Porcelain Parsing & Mock/VCR/Lock Bounds (hadron-forge, hadron-chamber, hadron-lattice): Preserved leading porcelain status spaces and UTF-8 slicing in blast_radius.rs and vcs/mod.rs, XML-escaped and char-truncated SVG flamegraphs, added 10s read timeout & 1000-entry FIFO cap to mock.rs, bounded VCR per-read slices, switched locks.rs PID writes to single write_all, and eliminated UTF-8 slice panics in config.rs, app/input.rs, release_sync.rs, and mermaid/parser.rs",
+        ],
+    },
+    Release {
         version: "0.34.28",
         date: Some("2026-12-28"),
         added: &[

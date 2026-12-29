@@ -1504,6 +1504,35 @@ diff --git a/crates/hadron-chamber/src/theme.rs b/crates/hadron-chamber/src/them
 }
 
 #[test]
+fn test_one_font_family_ignores_tests_and_rust_signatures() {
+    let linter = InvariantLinter::new();
+    let diff = "\
+diff --git a/crates/hadron-chamber/src/theme.rs b/crates/hadron-chamber/src/theme.rs
++++ b/crates/hadron-chamber/src/theme.rs
+@@ -1,0 +1,6 @@
++fn apply_font(font_family: &str, size: f32) {}
++let _ = Style { font_family: theme.font_family.clone(), size: 12.0 };
++let bad = \"unused\"; let font_family = \"Inter, sans-serif\";
++#[cfg(test)]
++mod tests {
++    let font_family = \"Inter, sans-serif\";
++}
+diff --git a/crates/hadron-chamber/tests/theme_test.rs b/crates/hadron-chamber/tests/theme_test.rs
++++ b/crates/hadron-chamber/tests/theme_test.rs
+@@ -1,0 +1,1 @@
++let font_family = \"Inter, sans-serif\";
+";
+    let violations: Vec<InvariantViolation> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == "One Font Family")
+        .collect();
+    assert_eq!(violations.len(), 1, "expected only prod CSS stack: {violations:?}");
+    assert_eq!(violations[0].file_path, "crates/hadron-chamber/src/theme.rs");
+    assert_eq!(violations[0].line_number, 3);
+}
+
+#[test]
 fn test_ui_render_thread_guard_blocks_list_installed_wsl_distros_outside_background_executor() {
     let linter = InvariantLinter::new();
     let diff = "\
@@ -3002,4 +3031,130 @@ diff --git a/crates/hadron-gluon/src/stream_example.rs b/crates/hadron-gluon/src
 #[test]
 fn test_unbounded_stream_read_guard_zero_false_positives_across_workspace() {
     assert_zero_rule_violations_across_workspace(UNBOUNDED_STREAM_READ_RULE);
+}
+
+#[test]
+fn test_unbounded_stream_read_guard_clears_wait_chain_on_comma_lines_and_respects_bounded_stdin_var() {
+    let linter = InvariantLinter::new();
+    let diff = "\
+diff --git a/crates/hadron-gluon/src/comma_and_stdin.rs b/crates/hadron-gluon/src/comma_and_stdin.rs
++++ b/crates/hadron-gluon/src/comma_and_stdin.rs
+@@ -1,1 +1,29 @@ async fn cases()
++    let _ = match kind {
++        A => child.wait_with_output().await,
++        B => sibling_fut.await,
++    };
++    let _ = match kind {
++        A => child
++            .wait_with_output()
++            .await,
++        B => sibling_after_multiline.await,
++    };
++    let _ = (
++        first_child.wait_with_output().await,
++        second_sibling.await,
++    );
++    let _ = (
++        done_child.wait_with_output().await, pending_child.wait_with_output()
++            .await,
++        after_pair.await,
++    );
++    let mut limited = std::io::stdin().take(MAX_BYTES);
++    limited.read_to_string(&mut buf)?;
++    let _ = (
++        std::io::stdin(),
++        limited.read_to_string(&mut buf),
++    );
++    let _ = (
++        std::io::stdin(),
++        raw_stdin.read_to_string(&mut buf),
++    );
+";
+    let violations: Vec<InvariantViolation> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == UNBOUNDED_STREAM_READ_RULE)
+        .collect();
+    assert_eq!(
+        violations.len(),
+        6,
+        "expected only the 5 wait_with_output awaits and 1 unbounded stdin chain read, got: {violations:?}"
+    );
+    assert!(violations[0].snippet.contains("child.wait_with_output().await,"));
+    assert!(violations[1].snippet.contains(".await,"));
+    assert!(violations[2].snippet.contains("first_child.wait_with_output().await,"));
+    assert!(violations[3].snippet.contains("done_child.wait_with_output().await,"));
+    assert!(violations[4].snippet.contains(".await,"));
+    assert!(violations[5].snippet.contains("raw_stdin.read_to_string(&mut buf)"));
+
+    // Context line `.wait_with_output().await,` must not taint a newly added sibling `.await,`.
+    let context_diff = "\
+diff --git a/crates/hadron-gluon/src/context_comma.rs b/crates/hadron-gluon/src/context_comma.rs
++++ b/crates/hadron-gluon/src/context_comma.rs
+@@ -1,3 +1,4 @@ async fn ctx_case()
+     let _ = match kind {
+         A => child.wait_with_output().await,
++        B => new_sibling.await,
+     };
+";
+    let ctx_violations: Vec<InvariantViolation> = linter
+        .lint_diff(context_diff)
+        .into_iter()
+        .filter(|v| v.rule_name == UNBOUNDED_STREAM_READ_RULE)
+        .collect();
+    assert!(
+        ctx_violations.is_empty(),
+        "context wait_with_output().await, must not flag added sibling .await: {ctx_violations:?}"
+    );
+}
+
+#[test]
+fn test_forge_root_jail_guard_blocks_unjailed_root_joins_and_respects_exemptions() {
+    let linter = InvariantLinter::new();
+    let diff = "\
+diff --git a/crates/hadron-forge/src/file.rs b/crates/hadron-forge/src/file.rs
++++ b/crates/hadron-forge/src/file.rs
+@@ -188,1 +188,2 @@ fn resolve()
++    let full_path = root.path().join(rel_path);
+diff --git a/crates/hadron-forge/src/spec_compiler.rs b/crates/hadron-forge/src/spec_compiler.rs
++++ b/crates/hadron-forge/src/spec_compiler.rs
+@@ -355,1 +355,20 @@ pub fn compile_spec_and_plan()
++    let bad_root = root.path().join(&spec_rel);
++    let bad_self_path = self.root.path().join(&plan_rel);
++    let bad_self = self.root.join(&plan_rel);
++    let bad_chained = self.root.path().join(\".hadron\").join(\"screenshots\").join(name);
++    let ok_getter = self.root.path().join(\".hadron\").join(\"screenshots\");
++    let ok_cargo = root.path().join(\"Cargo.toml\").is_file();
++    let ok_markers = markers.iter().any(|m| root.path().join(m).is_file());
++    let ok_other = dir.path().join(rel);
++    // root.path().join(rel) in comment is ignored
++    let _msg = \"never call root.path().join(rel)\";
++    let waived = root.path().join(rel); // hadron-allow(forge-root-jail-guard): intentional
++#[cfg(test)]
++mod tests {
++    fn ok_in_test() {
++        let _ = root.path().join(\"fixture.md\");
++        let _ = self.root.join(\"fixture.md\");
++    }
++}
+";
+    let violations: Vec<InvariantViolation> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == FORGE_ROOT_JAIL_RULE)
+        .collect();
+    assert_eq!(
+        violations.len(),
+        4,
+        "expected 4 Forge Root Jail Guard violations, got: {violations:?}"
+    );
+    assert!(violations[0].snippet.contains("bad_root"));
+    assert!(violations[1].snippet.contains("bad_self_path"));
+    assert!(violations[2].snippet.contains("bad_self"));
+    assert!(violations[3].snippet.contains("bad_chained"));
+}
+
+#[test]
+fn test_forge_root_jail_guard_zero_false_positives_across_workspace() {
+    assert_zero_rule_violations_across_workspace(FORGE_ROOT_JAIL_RULE);
 }

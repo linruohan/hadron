@@ -204,6 +204,23 @@ struct OpenAiModelEntry {
     id: String,
 }
 
+const MAX_MODELS_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+fn read_bounded_json<T: serde::de::DeserializeOwned>(
+    resp: reqwest::blocking::Response,
+    max_bytes: usize,
+    label: &str,
+) -> anyhow::Result<T> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    resp.take(limit).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        anyhow::bail!("{label} response exceeded {max_bytes} byte limit");
+    }
+    serde_json::from_slice(&buf).map_err(Into::into)
+}
+
 /// List the models this server currently has available. Blocking, deliberately:
 /// mirrors `adapter::acp::probe_selectors` (also a plain blocking fn), so the
 /// chamber's Connect button can run it via `cx.background_spawn` with no tokio
@@ -214,7 +231,8 @@ pub fn fetch_models(target: &HttpTarget) -> anyhow::Result<Vec<LocalModel>> {
         HttpVendor::Ollama => {
             let resp = client.get(target.url("/api/tags")).send()?;
             anyhow::ensure!(resp.status().is_success(), "Ollama returned {}", resp.status());
-            let body: OllamaTagsResponse = resp.json()?;
+            let body: OllamaTagsResponse =
+                read_bounded_json(resp, MAX_MODELS_RESPONSE_BYTES, "Ollama /api/tags")?;
             Ok(body.models.into_iter().map(|m| LocalModel { id: m.name }).collect())
         }
         HttpVendor::LmStudio | HttpVendor::OpenAiCompatible => {
@@ -224,7 +242,9 @@ pub fn fetch_models(target: &HttpTarget) -> anyhow::Result<Vec<LocalModel>> {
             }
             let resp = req.send()?;
             anyhow::ensure!(resp.status().is_success(), "{} returned {}", target.vendor.display_name(), resp.status());
-            let body: OpenAiModelsResponse = resp.json()?;
+            let label = format!("{} /models", target.vendor.display_name());
+            let body: OpenAiModelsResponse =
+                read_bounded_json(resp, MAX_MODELS_RESPONSE_BYTES, &label)?;
             if let Some(msg) = body.error_message() {
                 anyhow::bail!("{} returned: {msg}", target.vendor.display_name());
             }
@@ -429,25 +449,82 @@ impl ToolCallAccumulator {
     }
 }
 
+const MAX_HTTP_STREAM_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HTTP_STREAM_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+const MAX_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
+
 /// Read `resp`'s body as a byte stream and hand each newline-terminated line to
 /// `on_line`, buffering across chunk boundaries — an HTTP chunk has no reason to
 /// end on a line boundary. Shared by both vendors: Ollama's raw NDJSON and LM
 /// Studio's SSE (`data: {...}`) are both, at this layer, just lines.
+///
+/// Enforces explicit per-line ([`MAX_HTTP_STREAM_LINE_BYTES`]) and total-body
+/// ([`MAX_HTTP_STREAM_TOTAL_BYTES`]) caps so a newline-less or runaway stream
+/// cannot OOM the daemon.
 async fn for_each_line(
     resp: reqwest::Response,
+    on_line: impl FnMut(&str),
+) -> anyhow::Result<()> {
+    for_each_line_bounded(
+        resp,
+        MAX_HTTP_STREAM_LINE_BYTES,
+        MAX_HTTP_STREAM_TOTAL_BYTES,
+        on_line,
+    )
+    .await
+}
+
+async fn for_each_line_bounded(
+    resp: reqwest::Response,
+    max_line_bytes: usize,
+    max_total_bytes: usize,
     mut on_line: impl FnMut(&str),
 ) -> anyhow::Result<()> {
     let mut stream = resp.bytes_stream();
     let mut buf: Vec<u8> = Vec::new();
+    let mut total_bytes: usize = 0;
     while let Some(chunk) = stream.next().await {
-        buf.extend_from_slice(&chunk?);
-        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = buf.drain(..=pos).collect();
-            let line = String::from_utf8_lossy(&line);
-            let line = line.trim();
-            if !line.is_empty() {
-                on_line(line);
+        let chunk = chunk?;
+        total_bytes = total_bytes
+            .checked_add(chunk.len())
+            .filter(|&n| n <= max_total_bytes)
+            .ok_or_else(|| {
+                anyhow::anyhow!("HTTP stream body exceeded {max_total_bytes} byte limit")
+            })?;
+        let mut rest = chunk.as_ref();
+        while let Some(pos) = rest.iter().position(|&b| b == b'\n') {
+            let segment = &rest[..pos];
+            let line_len = buf.len().checked_add(segment.len()).ok_or_else(|| {
+                anyhow::anyhow!("HTTP stream line exceeded {max_line_bytes} byte limit")
+            })?;
+            if line_len > max_line_bytes {
+                anyhow::bail!("HTTP stream line exceeded {max_line_bytes} byte limit");
             }
+            if buf.is_empty() {
+                let line = String::from_utf8_lossy(segment);
+                let line = line.trim();
+                if !line.is_empty() {
+                    on_line(line);
+                }
+            } else {
+                buf.extend_from_slice(segment);
+                let line = String::from_utf8_lossy(&buf);
+                let line = line.trim();
+                if !line.is_empty() {
+                    on_line(line);
+                }
+                buf.clear();
+            }
+            rest = &rest[pos + 1..];
+        }
+        if !rest.is_empty() {
+            let pending_len = buf.len().checked_add(rest.len()).ok_or_else(|| {
+                anyhow::anyhow!("HTTP stream line exceeded {max_line_bytes} byte limit")
+            })?;
+            if pending_len > max_line_bytes {
+                anyhow::bail!("HTTP stream line exceeded {max_line_bytes} byte limit");
+            }
+            buf.extend_from_slice(rest);
         }
     }
     if !buf.is_empty() {
@@ -469,15 +546,53 @@ fn present(field: &Option<String>) -> Option<&str> {
     field.as_deref().filter(|s| !s.is_empty())
 }
 
+async fn read_bounded_error_body(resp: reqwest::Response, max_bytes: usize) -> String {
+    let mut stream = resp.bytes_stream();
+    let mut buf: Vec<u8> = Vec::with_capacity(max_bytes.min(4096));
+    let mut truncated = false;
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else {
+            break;
+        };
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            if !chunk.is_empty() {
+                truncated = true;
+                break;
+            }
+            continue;
+        }
+        if chunk.len() > remaining {
+            buf.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+            break;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if truncated {
+        text.push_str(" [truncated]");
+    }
+    text
+}
+
 /// Fail with the server's OWN explanation, not just its status line. A bare
 /// `403 Forbidden` names neither the model nor the key that was refused, and the
 /// body always does.
 async fn ensure_chat_ok(resp: reqwest::Response, vendor: HttpVendor) -> anyhow::Result<reqwest::Response> {
+    ensure_chat_ok_bounded(resp, vendor, MAX_HTTP_ERROR_BODY_BYTES).await
+}
+
+async fn ensure_chat_ok_bounded(
+    resp: reqwest::Response,
+    vendor: HttpVendor,
+    max_error_bytes: usize,
+) -> anyhow::Result<reqwest::Response> {
     let status = resp.status();
     if status.is_success() {
         return Ok(resp);
     }
-    let body = resp.text().await.unwrap_or_default();
+    let body = read_bounded_error_body(resp, max_error_bytes).await;
     let detail = body.trim();
     anyhow::bail!(
         "{} chat request failed: {status}{}",
@@ -1892,8 +2007,164 @@ mod tests {
     fn build_streaming_http_client_succeeds_with_bounded_timeouts() {
         assert_eq!(super::HTTP_CONNECT_TIMEOUT, Duration::from_secs(30));
         assert_eq!(super::HTTP_READ_TIMEOUT, Duration::from_secs(300));
+        assert_eq!(super::MAX_HTTP_STREAM_LINE_BYTES, 16 * 1024 * 1024);
+        assert_eq!(super::MAX_HTTP_STREAM_TOTAL_BYTES, 64 * 1024 * 1024);
+        assert_eq!(super::MAX_HTTP_ERROR_BODY_BYTES, 64 * 1024);
         super::build_streaming_http_client()
             .expect("bounded streaming HTTP client must build cleanly");
+    }
+
+    fn serve_once_chunks(status: &'static str, chunks: Vec<Vec<u8>>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                );
+                if stream.write_all(header.as_bytes()).is_err() {
+                    return;
+                }
+                for chunk in chunks {
+                    if stream.write_all(&chunk).is_err() {
+                        break;
+                    }
+                    let _ = stream.flush();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    #[tokio::test]
+    async fn for_each_line_bounded_accepts_exact_cap_and_rejects_oversized_line_and_total() {
+        let client = build_streaming_http_client().unwrap();
+
+        // Exact line cap across chunks + trailing chunk without newline succeeds.
+        let url = serve_once_chunks(
+            "200 OK",
+            vec![b"123".to_vec(), b"45\nab".to_vec(), b"cde".to_vec()],
+        );
+        let resp = client.get(&url).send().await.unwrap();
+        let mut lines = Vec::new();
+        for_each_line_bounded(resp, 5, 11, |l| lines.push(l.to_string()))
+            .await
+            .expect("exact-cap lines must succeed");
+        assert_eq!(lines, vec!["12345".to_string(), "abcde".to_string()]);
+
+        // Oversized line split across chunks fails before completing.
+        let url = serve_once_chunks("200 OK", vec![b"1234".to_vec(), b"56\n".to_vec()]);
+        let resp = client.get(&url).send().await.unwrap();
+        let err = for_each_line_bounded(resp, 5, 64, |_| {}).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("HTTP stream line exceeded 5 byte limit"),
+            "unexpected error: {err:#}"
+        );
+
+        // Oversized newline-less single chunk fails immediately.
+        let url = serve_once_chunks("200 OK", vec![b"123456789".to_vec()]);
+        let resp = client.get(&url).send().await.unwrap();
+        let err = for_each_line_bounded(resp, 5, 64, |_| {}).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("HTTP stream line exceeded 5 byte limit"),
+            "unexpected error: {err:#}"
+        );
+
+        // Individually valid lines whose total body exceeds max_total_bytes fail.
+        let url = serve_once_chunks("200 OK", vec![b"aaaa\nbbbb\n".to_vec(), b"cccc\n".to_vec()]);
+        let resp = client.get(&url).send().await.unwrap();
+        let err = for_each_line_bounded(resp, 8, 12, |_| {}).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("HTTP stream body exceeded 12 byte limit"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_bounded_error_body_and_ensure_chat_ok_cap_oversized_responses() {
+        let client = build_streaming_http_client().unwrap();
+
+        // Exact cap is not spuriously marked truncated.
+        let url = serve_once_chunks("500 Internal Server Error", vec![b"1234".to_vec(), b"56".to_vec()]);
+        let resp = client.get(&url).send().await.unwrap();
+        assert_eq!(read_bounded_error_body(resp, 6).await, "123456");
+
+        // Multi-chunk overflow stops at cap and marks truncation without panicking on UTF-8.
+        let url = serve_once_chunks("500 Internal Server Error", vec![b"abcd".to_vec(), "éfg".as_bytes().to_vec()]);
+        let resp = client.get(&url).send().await.unwrap();
+        let body = read_bounded_error_body(resp, 5).await;
+        assert!(body.ends_with(" [truncated]"), "expected truncated marker: {body:?}");
+        assert!(body.starts_with("abcd"), "expected prefix preserved: {body:?}");
+
+        // Exact-length first chunk followed by extra chunk marks truncation.
+        let url = serve_once_chunks("500 Internal Server Error", vec![b"12345".to_vec(), b"67".to_vec()]);
+        let resp = client.get(&url).send().await.unwrap();
+        assert_eq!(read_bounded_error_body(resp, 5).await, "12345 [truncated]");
+
+        // ensure_chat_ok handles a >64 KiB error body cleanly and bounds detail output.
+        let oversized = vec![b'X'; MAX_HTTP_ERROR_BODY_BYTES + 8192];
+        let url = serve_once_chunks("502 Bad Gateway", vec![oversized]);
+        let resp = client.get(&url).send().await.unwrap();
+        let err = ensure_chat_ok(resp, HttpVendor::Ollama).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("502"), "missing status: {msg}");
+        let detail = msg.split(" — ").nth(1).expect("expected error detail");
+        assert_eq!(detail.chars().count(), 400, "detail must remain capped to 400 chars");
+    }
+
+    #[test]
+    fn read_bounded_json_and_fetch_models_cap_responses() {
+        assert_eq!(MAX_MODELS_RESPONSE_BYTES, 8 * 1024 * 1024);
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        let exact_json = br#"{"models":[{"name":"qwen"}]}"#;
+        let url = serve_once_chunks("200 OK", vec![exact_json.to_vec()]);
+        let resp = client.get(&url).send().unwrap();
+        let parsed: OllamaTagsResponse =
+            read_bounded_json(resp, exact_json.len(), "Ollama /api/tags").unwrap();
+        assert_eq!(parsed.models.len(), 1);
+        assert_eq!(parsed.models[0].name, "qwen");
+
+        // Cap - 1 rejects cleanly before parsing JSON.
+        let url = serve_once_chunks("200 OK", vec![exact_json.to_vec()]);
+        let resp = client.get(&url).send().unwrap();
+        let err = read_bounded_json::<OllamaTagsResponse>(
+            resp,
+            exact_json.len() - 1,
+            "Ollama /api/tags",
+        )
+        .err()
+        .expect("oversized JSON response must fail");
+        assert!(format!("{err:#}").contains("byte limit"), "unexpected error: {err:#}");
+
+        // End-to-end fetch_models works for both Ollama and OpenAI-compatible vendors.
+        let ollama_url = serve_once_chunks("200 OK", vec![exact_json.to_vec()]);
+        let models = fetch_models(&HttpTarget {
+            vendor: HttpVendor::Ollama,
+            base_url: ollama_url,
+            api_key: None,
+        })
+        .unwrap();
+        assert_eq!(models, vec![LocalModel { id: "qwen".into() }]);
+
+        let openai_url = serve_once_chunks(
+            "200 OK",
+            vec![br#"{"data":[{"id":"gpt-local"}]}"#.to_vec()],
+        );
+        let models = fetch_models(&HttpTarget {
+            vendor: HttpVendor::OpenAiCompatible,
+            base_url: openai_url,
+            api_key: Some("k".into()),
+        })
+        .unwrap();
+        assert_eq!(models, vec![LocalModel { id: "gpt-local".into() }]);
     }
 }
 
